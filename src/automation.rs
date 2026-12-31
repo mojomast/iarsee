@@ -47,6 +47,9 @@ pub struct Automation {
 enum LocalAction {
     Notice(String),
     Inc(String),
+    Dec(String),
+    Set(String, i64),
+    Unset(String),
     If(String, Comparison, i64, Box<LocalAction>),
     Run(String),
 }
@@ -80,9 +83,25 @@ fn local_action(s: &str, allow_run: bool) -> Result<LocalAction, String> {
         .ok_or("Expected notice, inc, if, or run action")?;
     let value = value.trim();
     match op {
-        "notice" if safe(value, MAX_TEXT) => Ok(LocalAction::Notice(value.into())),
+        "notice" | "echo" if safe(value, MAX_TEXT) => Ok(LocalAction::Notice(value.into())),
         "inc" if value.starts_with('%') && identifier(&value[1..]) => {
             Ok(LocalAction::Inc(value[1..].to_ascii_lowercase()))
+        }
+        "dec" if value.starts_with('%') && identifier(&value[1..]) => {
+            Ok(LocalAction::Dec(value[1..].to_ascii_lowercase()))
+        }
+        "unset" if value.starts_with('%') && identifier(&value[1..]) => {
+            Ok(LocalAction::Unset(value[1..].to_ascii_lowercase()))
+        }
+        "set" => {
+            let (name, number) = value
+                .split_once(char::is_whitespace)
+                .ok_or("Usage: set %name <integer>")?;
+            if !name.starts_with('%') || !identifier(&name[1..]) {
+                return Err("Invalid variable name".into());
+            }
+            let number = number.trim().parse().map_err(|_| "Invalid integer")?;
+            Ok(LocalAction::Set(name[1..].to_ascii_lowercase(), number))
         }
         "run" if allow_run && identifier(value) => Ok(LocalAction::Run(value.to_ascii_lowercase())),
         "if" => {
@@ -104,8 +123,11 @@ fn local_action(s: &str, allow_run: bool) -> Result<LocalAction, String> {
             };
             let number = parts[2].parse().map_err(|_| "Invalid counter value")?;
             // A condition can contain only one primitive action, never another condition or call.
-            if !matches!(body.split_whitespace().next(), Some("notice" | "inc")) {
-                return Err("Condition must contain notice or inc".into());
+            if !matches!(
+                body.split_whitespace().next(),
+                Some("notice" | "echo" | "inc" | "dec" | "set" | "unset")
+            ) {
+                return Err("Condition must contain a primitive local action".into());
             }
             let action = local_action(body, false)?;
             Ok(LocalAction::If(
@@ -334,6 +356,25 @@ impl Automation {
                 *value = value.checked_add(1).ok_or("Counter overflow")?;
                 Ok(format!("%{name} = {value}"))
             }
+            LocalAction::Dec(name) => {
+                if !self.variables.contains_key(name) && self.variables.len() >= LIMIT {
+                    return Err("Variable limit reached".into());
+                }
+                let value = self.variables.entry(name.clone()).or_default();
+                *value = value.checked_sub(1).ok_or("Counter overflow")?;
+                Ok(format!("%{name} = {value}"))
+            }
+            LocalAction::Set(name, number) => {
+                if !self.variables.contains_key(name) && self.variables.len() >= LIMIT {
+                    return Err("Variable limit reached".into());
+                }
+                self.variables.insert(name.clone(), *number);
+                Ok(format!("%{name} = {number}"))
+            }
+            LocalAction::Unset(name) => {
+                self.variables.remove(name);
+                Ok(format!("%{name} unset"))
+            }
             LocalAction::If(name, cmp, rhs, action) => {
                 let lhs = self.variables.get(name).copied().unwrap_or(0);
                 let matched = match cmp {
@@ -544,6 +585,71 @@ impl Automation {
     }
 }
 
+/// A self-contained Studio debugger. It never has access to the application's
+/// automation state, a connection, incoming chat, or the command dispatcher.
+pub struct ScriptDebug {
+    engine: Automation,
+    steps: Vec<(usize, String, LocalAction)>,
+    next: usize,
+    pub trace: Vec<String>,
+}
+
+impl ScriptDebug {
+    pub fn compile(source: &str) -> Result<Self, String> {
+        if source.len() > 8192 {
+            return Err("Script exceeds 8192 bytes".into());
+        }
+        let mut steps = Vec::new();
+        for (index, line) in source.lines().enumerate() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with(';') {
+                continue;
+            }
+            if steps.len() >= 64 {
+                return Err("Use at most 64 script steps".into());
+            }
+            let command = line.strip_prefix('/').unwrap_or(line);
+            let action = local_action(command, false)
+                .map_err(|error| format!("Line {}: {error}", index + 1))?;
+            steps.push((index + 1, line.to_owned(), action));
+        }
+        Ok(Self {
+            engine: Automation::default(),
+            steps,
+            next: 0,
+            trace: Vec::new(),
+        })
+    }
+
+    pub fn step(&mut self) -> bool {
+        let Some((line, source, action)) = self.steps.get(self.next) else {
+            return false;
+        };
+        self.next += 1;
+        match self.engine.run_action(action) {
+            Ok(result) => self.trace.push(if result.is_empty() {
+                format!("{line}: {source} → skipped")
+            } else {
+                format!("{line}: {source} → {result}")
+            }),
+            Err(error) => {
+                self.trace
+                    .push(format!("{line}: {source} → error: {error}"));
+                self.next = self.steps.len();
+            }
+        }
+        true
+    }
+
+    pub fn run(&mut self) {
+        while self.step() {}
+    }
+
+    pub fn finished(&self) -> bool {
+        self.next >= self.steps.len()
+    }
+}
+
 /// Compose local transforms. The operation list is separate from the data;
 /// output is displayed as a notice and never parsed as another command.
 fn script(operations: &str, input: &str, channel: &str) -> Result<String, String> {
@@ -702,6 +808,31 @@ pub fn notify_desktop() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn studio_debugger_is_isolated_bounded_and_traced() {
+        let mut debug = ScriptDebug::compile(
+            "; example\n/set %n 2\ninc %n\nif %n >= 3 then echo value %n\ndec %n\nunset %n",
+        )
+        .unwrap();
+        assert!(debug.step());
+        assert_eq!(debug.trace[0], "2: /set %n 2 → %n = 2");
+        debug.run();
+        assert!(debug.finished());
+        assert!(debug.trace[2].ends_with("value 3"));
+        assert!(!debug.step());
+        let mut fresh = ScriptDebug::compile("echo %n").unwrap();
+        fresh.run();
+        assert!(fresh.trace[0].ends_with("→ 0"));
+        assert!(ScriptDebug::compile("echo harmless\n/msg #x nope").is_err());
+        assert!(ScriptDebug::compile(&"inc %n\n".repeat(65)).is_err());
+        assert!(ScriptDebug::compile(&"x".repeat(8193)).is_err());
+        let mut overflow =
+            ScriptDebug::compile("set %n 9223372036854775807\ninc %n\necho unreachable").unwrap();
+        overflow.run();
+        assert_eq!(overflow.trace.len(), 2);
+        assert!(overflow.trace[1].contains("overflow"));
+    }
+
     #[test]
     fn scripts_only_transform_local_text() {
         assert_eq!(

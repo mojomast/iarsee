@@ -16,6 +16,16 @@ pub const COMMANDS: &[&str] = &[
     "detach",
     "catalog",
     "peers",
+    "friends",
+    "studio",
+    "list",
+    "links",
+    "desktop",
+    "avatars",
+    "keys",
+    "unread",
+    "nextunread",
+    "mentions",
     "app",
     "join",
     "j",
@@ -247,11 +257,11 @@ fn parse_inner(
     match name.as_str() {
         "highlight" | "ignore" | "notify" | "popup" | "timer" | "script" | "alias" | "unalias"
         | "theme" | "split" | "close" | "clear" | "search" | "plugin" | "history" | "palette"
-        | "demo" | "reload" | "users" | "next" | "prev" => {
+        | "demo" | "reload" | "users" | "next" | "prev" | "nextunread" | "mentions" => {
             Ok(vec![Action::Local(name, rest.to_string())])
         }
         "help" => Ok(vec![Action::Print(format!(
-            "Commands: {}. Try /script help for local routines and events.",
+            "Commands: {}. Try /studio for scripts, /list for channels or /keys for shortcuts.",
             COMMANDS.join(", ")
         ))]),
         "server" | "connect" => {

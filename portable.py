@@ -6,7 +6,7 @@ import subprocess
 from zipfile import ZipFile, ZIP_DEFLATED
 
 
-NAME = "iarsee-0.1.3-Vermont-Windows-x64"
+NAME = "iarsee-0.1.4-Ritz-Windows-x64"
 
 
 def files():
@@ -54,6 +54,19 @@ def main():
             if home.encode() in data or home.encode("utf-16le") in data:
                 raise ValueError(f"Local build paths in {name}; run build_preview.py")
         names.add(name.lower())
+    required = {
+        *(f"themes/{theme}.json" for theme in
+          ("aurora", "ember", "graphite", "orbit", "paper", "vermont", "ritz")),
+        *(f"plugins/{app}/plugin.toml" for app in
+          ("message-counter", "pulse", "tally", "quiz", "traffic", "studio", "faq",
+           "poll", "spark", "beacon")),
+        *(f"catalog/maple/{leaf}" for leaf in ("plugin.toml", "package.toml", "maple.wat")),
+    }
+    missing = required - names
+    if missing:
+        raise ValueError(f"Missing release resources: {sorted(missing)}")
+    if any(name.startswith("plugins/maple/") for name in names):
+        raise ValueError("Maple must remain an optional catalog package")
     with ZipFile(dest, "w", compression=ZIP_DEFLATED, compresslevel=9) as archive:
         for name, src in sources:
             archive.write(src, f"{folder}/{name}")

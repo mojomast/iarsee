@@ -44,6 +44,18 @@ for the tests and packaging process.
 - [Linux and macOS integration](PORTING.md): platform storage, native menus,
   notifications, worker supervision, build scripts and staging checks.
 
+## 0.1.4 · Ritz
+
+- [IRC directory and nickname cards](CHANNELS.md), with Lab fixtures.
+- [Script Studio](AUTOMATION.md) for testing local scripts line by line.
+- [Marketplace](PACKAGES.md) with manual online checks and signed packages.
+- [Friends and groups](PEERS.md) with local bookmarks and verified device keys.
+- [Ritz desktop](DESKTOP.md): animated skyline, theme overrides, unread widget
+  and [pixel portraits](themes/README.md).
+- [Unread navigation, function keys and filtered history](GUIDE.md#ritz-shortcuts),
+  plus explicit HTTPS link review and image previews.
+- [Desktop package builds](PORTING.md) with separate release approval.
+
 ## Next · everyday use
 
 | Work | What would demonstrate readiness |

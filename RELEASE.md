@@ -1,3 +1,34 @@
+## iarsee 0.1.4 · Ritz — desktop build candidate
+
+**Windows x64:** compare `Get-FileHash .\iarsee-0.1.4-Ritz-Windows-x64.zip`
+with the adjacent `.sha256` file. Extract the complete archive to a fresh
+writable folder and run `iarsee.exe`. Keep your previous installation and
+data. The executable is unsigned. Linux and macOS candidates have separate
+[native checks](PORTING.md); macOS ad-hoc signing does not provide notarization.
+
+### Try Ritz in the offline Lab
+
+1. Press **F4** to browse channels or enter `/whois fern`.
+2. Press **F6** to step through a local example in Script Studio.
+3. Press **F9** to change the palette or add the draggable unread widget.
+   Open `/avatars` to draw nickname portraits and **F1** for the new reel.
+4. Try `/search from:fern tea`, `/unread` and `/keys` for [shortcuts](GUIDE.md#ritz-shortcuts).
+
+### Before going online
+
+Connections, logging and plugin activation remain opt-in. `/catalog` can
+check a GitHub-hosted index on request. Verify publishers independently.
+`/links` requests an image only when you choose **Load image**; the site
+receives your IP address. Browser navigation follows the browser's own rules.
+
+`/friends` includes experimental three- and four-person Tailcat rooms.
+Everyone must verify device keys separately. The host reads and forwards
+messages and controls attribution. Keep invitations out of IRC. Public relay,
+physical multi-monitor and native credential-store testing remain open.
+See [peer limits](PEERS.md), [links](LINKS.md) and [package trust](PACKAGES.md).
+
+---
+
 ## iarsee 0.1.3 · Vermont — Windows x64 preview
 
 Press **F1** for Vermont’s animated changelog and credits. **Space** pauses the reel, **Left/Right** jump between sections, and **Replay** starts over. Turn off motion in `/effects` for a scrollable reader.

@@ -1,4 +1,4 @@
-# Using iarsee 0.1.3 · Vermont
+# Using iarsee 0.1.4 · Ritz
 
 iarsee is a desktop IRC client with a command-driven workspace.
 It starts in an offline sample workspace, iarsee Lab; it does not connect to a
@@ -12,6 +12,29 @@ demoscene-style changelog and credits. Left/Right select Changelog/Credits;
 Space pauses or resumes, and **Replay** restarts the reel. With motion disabled
 or reduced motion requested, use Up/Down or **Page up/Page down** to read.
 Escape or **Close** returns to chat.
+
+## Ritz shortcuts
+
+In chat, `/keys` lets you reassign **F2–F9** or leave a key unassigned.
+Your choices stay on this computer. These are the defaults:
+
+| Key | Command | What to try |
+| --- | --- | --- |
+| F2 | `/nextunread` | Jump to an unread conversation, prioritizing mentions. |
+| F3 | `/unread` | Pick a conversation from the inbox. |
+| F4 | `/list` | Filter channels by name or topic. Try `/whois fern` for a nickname card. |
+| F5 | `/friends` | Save nicknames and see presence in shared channels. Read [device and group limits](PEERS.md) before pairing. |
+| F6 | `/studio` | Step through the example and compare the syntax preview and trace. This is separate from `/demos studio`. |
+| F7 | `/links` | Review recent HTTPS links. Image previews require a separate request that reveals your IP to the image host. |
+| F8 | `/catalog` | Inspect signed local packages or explicitly check the online marketplace. |
+| F9 | `/desktop` | Preview a color, save overrides or show the draggable unread widget. Open `/avatars` to draw a portrait. |
+
+Use `/history` for the latest 200 matches, 25 at a time. **Older** and
+**Newer** change pages. **Refine** restores your query. Try
+`/search from:fern is:mention coffee` or `/mentions`. `from:` matches an
+exact nickname ignoring ASCII case. `is:mention` includes configured
+highlights. In-memory search matches substrings; logged channel search
+uses SQLite full-text terms. The filters work in either mode.
 
 ## Build and run on Windows
 
@@ -129,7 +152,7 @@ in a Lab channel, then `/script test kettle` and `/script get %tea`.
 Remove it with `/script off bell`. The test updates real session counters
 without sending anything. See [routines and conditions](AUTOMATION.md#local-scripting).
 
-Open the [plugin browser](docs/screenshots/catalog.png) with `/catalog`.
+Open the [plugin marketplace](PACKAGES.md) with `/catalog`.
 Select **Maple tea break**, review its key and channel access, then choose
 **Install / update**. This stops running apps and expires grants. In `#lounge`,
 enter `/demos maple`, approve access, choose **Open** and then **Dock**.
@@ -166,9 +189,9 @@ and [widgets](WIDGETS.md).
 
 Open `/effects` to switch between Phosphor, Hybrid and Smooth. Customize pixel
 labels, chat, controls, lighting, scanlines, header artwork and motion independently.
-The About reel and Vermont scenery respect the motion switch and system
+The About reel and the Ritz and Vermont scenes respect the motion switch and system
 reduced motion. Scenery pauses in the background. The header is hidden in
-narrow panes. Use `/theme Vermont` to try the new look with a saved profile.
+narrow panes. Use `/theme Ritz` to try the theater with a saved profile.
 Use `/theme` to choose a palette, `/theme Ember` to switch directly and
 `/reload` after editing a pack. See [theme inheritance and validation](themes/README.md).
 
@@ -183,7 +206,9 @@ The portable version requires no system font installation.
 
 [Getting started](docs/screenshots/welcome.png) · [Credits](docs/screenshots/credits.png) · [Plugin manager](docs/screenshots/plugins.png)
 
-![Vermont About reel](docs/screenshots/vermont.png)
+![Ritz About reel](docs/screenshots/ritz.png)
+
+[Directory](docs/screenshots/ritz-directory.png) · [WHOIS card](docs/screenshots/ritz-whois.png) · [Script Studio](docs/screenshots/ritz-studio.png) · [Desktop](docs/screenshots/ritz-desktop.png) · [Shortcuts](docs/screenshots/ritz-keys.png) · [Unread inbox](docs/screenshots/ritz-unread.png)
 
 [Themes](docs/screenshots/themes.png) · [Detached chat](docs/screenshots/detached.png) · [Local scripting](docs/screenshots/scripting.png) · [Trusted contacts](docs/screenshots/peers.png)
 

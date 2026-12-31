@@ -125,7 +125,18 @@ impl Menu {
                     Open(Overlay::Palette),
                 ),
                 (Puzzle, "Extensions", "/plugin", Open(Overlay::Plugins)),
-                (Puzzle, "Plugin browser", "/catalog", Open(Overlay::Catalog)),
+                (
+                    Puzzle,
+                    "Plugin marketplace",
+                    "/catalog",
+                    Open(Overlay::Catalog),
+                ),
+                (
+                    SquareTerminal,
+                    "Script Studio",
+                    "/studio",
+                    Open(Overlay::Studio),
+                ),
                 (LayoutGrid, "App demos", "/demos", Open(Overlay::Demos)),
                 (
                     Settings2,
@@ -143,7 +154,16 @@ impl Menu {
                     if mac { "⌘T" } else { "Ctrl T" },
                     Open(Overlay::Join),
                 ),
+                (Hash, "Channel browser", "/list", Open(Overlay::Directory)),
+                (Users, "Friends", "/friends", Open(Overlay::Friends)),
                 (Users, "Trusted contacts", "/peers", Open(Overlay::Peers)),
+                (
+                    MessagesSquare,
+                    "Unread inbox",
+                    "/unread",
+                    Open(Overlay::Unread),
+                ),
+                (Search, "Conversation links", "/links", Open(Overlay::Links)),
                 (
                     MessagesSquare,
                     "Open in new window",
@@ -186,6 +206,19 @@ impl Menu {
                 (LayoutGrid, "Float or dock", "/float", Choice::Float),
                 (Users, "Toggle members", "/users", Run("/users".into())),
                 (Palette, "Theme gallery", "/theme", Open(Overlay::Themes)),
+                (
+                    Palette,
+                    "Desktop & colors",
+                    "/desktop",
+                    Open(Overlay::Desktop),
+                ),
+                (Users, "Pixel portraits", "/avatars", Open(Overlay::Avatars)),
+                (
+                    SquareTerminal,
+                    "Keyboard shortcuts",
+                    "/keys",
+                    Open(Overlay::Shortcuts),
+                ),
                 (
                     Settings2,
                     "Type & effects",
@@ -308,6 +341,15 @@ impl Iarsee {
                         [5., 8., 11., 8., 5.].map(|v| div().w(px(1.)).h(px(v)).bg(rgb(t.border))),
                     ),
             )
+            .when_some(self.friends.indicator(), |s, label| {
+                s.child(
+                    self.tap("group-status", Choice::Open(Overlay::Friends), cx)
+                        .px_2()
+                        .gap_1()
+                        .child(dot(t.secondary))
+                        .child(tag(label, t.secondary)),
+                )
+            })
             .when_some(self.contacts.indicator(), |s, label| {
                 s.child(
                     self.tap("peer-status", Choice::Open(Overlay::Peers), cx)

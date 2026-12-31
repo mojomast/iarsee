@@ -4,8 +4,8 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT"
 
-VERSION="0.1.3"
-CODENAME="Vermont"
+VERSION="0.1.4"
+CODENAME="Ritz"
 DEB_VERSION="${VERSION}-1"
 ARCH="$(uname -m)"
 DEB_ARCH="$(dpkg --print-architecture)"
@@ -66,7 +66,7 @@ mkdir -p \
   "$PREFIX/share"/{applications,metainfo,icons/hicolor/scalable/apps}
 
 install -m 0755 target/release/iarsee "$PREFIX/bin/iarsee"
-install -m 0644 themes/{aurora,ember,graphite,orbit,paper,vermont}.json \
+install -m 0644 themes/{aurora,ember,graphite,orbit,paper,vermont,ritz}.json \
   themes/README.md "$RESOURCES/themes/"
 
 install -m 0644 plugins/README.md plugins/*.wit "$RESOURCES/plugins/"
@@ -98,16 +98,26 @@ install -m 0644 "$RESOURCES/plugins/beacon/plugin.toml" "$RESOURCES/sdk/beacon/p
 install -m 0644 demos/duet/{README.md,go.mod,go.sum} demos/duet/*.go "$RESOURCES/demos/duet/"
 stage_native_manifest demos/duet/plugin.toml "$RESOURCES/demos/duet/plugin.toml" duet
 
-install -m 0644 \
-  AUTOMATION.md CHANNELS.md CHAT-WINDOWS.md CREDENTIALS.md DEVELOPMENT.md \
-  GUIDE.md LAYOUT.md LINUX.md MACOS.md PACKAGES.md PEERS.md PLAN.md PLUGIN-RESEARCH.md \
-  PORTING.md README.md RELEASE.md UNIX-WORKERS.md WIDGETS.md "$RESOURCES/"
+# Mirror tracked documentation and screenshots, including newly added files.
+python3 - "$RESOURCES" <<'PY'
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+destination = Path(sys.argv[1])
+tracked = subprocess.check_output(
+    ["git", "ls-files", "-z", "--", "*.md", "docs/screenshots"]
+).decode().split("\0")
+for name in filter(None, tracked):
+    source = Path(name)
+    if not source.is_file() or source.is_symlink():
+        raise SystemExit(f"Missing or linked release resource: {source}")
+    target = destination / source
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(source, target)
+PY
 install -m 0644 assets/iarsee.png assets/OFL.txt "$RESOURCES/assets/"
-install -m 0644 docs/screenshots/*.png "$RESOURCES/docs/screenshots/"
-if [[ -d docs/screenshots/linux ]]; then
-  mkdir -p "$RESOURCES/docs/screenshots/linux"
-  install -m 0644 docs/screenshots/linux/*.png "$RESOURCES/docs/screenshots/linux/"
-fi
 install -m 0644 assets/OFL.txt "$RESOURCES/docs/OFL.txt"
 install -m 0644 "$NOTICES" "$RESOURCES/docs/NOTICES.txt"
 install -m 0644 sdk/beacon/THIRD_PARTY_NOTICES.md "$RESOURCES/docs/BEACON-THIRD-PARTY-NOTICES.md"
@@ -156,9 +166,9 @@ Depends: libc6, libfontconfig1, libx11-6, libxcb1, libxkbcommon0, libxkbcommon-x
 Recommends: libwayland-client0, xdg-desktop-portal, libsecret-tools, bubblewrap, libnotify-bin
 Description: Native IRC client with pixel typography and channel apps
  iarsee ${VERSION} ${CODENAME} is a native Rust IRC client featuring custom
- pixel typography, tiled and floating conversation panes, six live-reloading
+  pixel typography, tiled and floating conversation panes, seven live-reloading
  themes, automation, and opt-in WebAssembly and native ELF channel apps.
- Vermont adds a local plugin catalog and private Tailcat Contacts sessions.
+  Includes a local plugin catalog and private Tailcat Contacts sessions.
 EOF
 dpkg-deb --root-owner-group --build "$DEB_ROOT" "$DIST/$RELEASE_BASE.deb"
 ARTIFACTS+=("$RELEASE_BASE.deb")

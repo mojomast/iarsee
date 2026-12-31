@@ -2,7 +2,7 @@ use super::*;
 use gpui_kit::component::menu::ContextMenuExt;
 use gpui_kit::component::{Theme as KitTheme, ThemeMode};
 
-use crate::portraits::avatar;
+use crate::portraits::avatar_with_custom;
 
 impl Iarsee {
     fn sidebar(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -141,7 +141,14 @@ impl Iarsee {
                             .when(!direct, |r| {
                                 r.child(self.icon(Glyph::Hash, self.metric(13., 15.), color))
                             })
-                            .when(direct, |r| r.child(avatar(&label, t, self.ws.compact)))
+                            .when(direct, |r| {
+                                r.child(avatar_with_custom(
+                                    &label,
+                                    t,
+                                    self.ws.compact,
+                                    self.avatars.get(&label),
+                                ))
+                            })
                             .child(div().flex_1().truncate().child(label))
                             .when(buf.unread > 0, |r| {
                                 r.child(
@@ -194,10 +201,11 @@ impl Iarsee {
                     .flex_none()
                     .px(px(self.metric(7., 12.)))
                     .gap(px(self.metric(2., 4.)))
-                    .child(avatar(
+                    .child(avatar_with_custom(
                         &self.ws.links[network].session.nick,
                         t,
                         self.ws.compact,
+                        self.avatars.get(&self.ws.links[network].session.nick),
                     ))
                     .child(
                         div()
@@ -259,7 +267,12 @@ impl Iarsee {
                                     .rounded(px(t.radius.min(this.metric(3., 32.))))
                                     .px_2()
                                     .hover(move |s| s.bg(rgb(bg)))
-                                    .child(avatar(nick, t, this.ws.compact))
+                                    .child(avatar_with_custom(
+                                        nick,
+                                        t,
+                                        this.ws.compact,
+                                        this.avatars.get(nick),
+                                    ))
                                     .child(
                                         div()
                                             .text_size(px(this.metric(12., 13.)))
@@ -628,6 +641,36 @@ impl Render for Iarsee {
             .text_size(px(self.metric(12., 14.)))
             .text_color(rgb(t.text))
             .capture_key_down(cx.listener(Self::key))
+            .on_action(cx.listener(|this, _: &menu_actions::Directory, w, cx| {
+                this.act(Choice::Open(Overlay::Directory), w, cx);
+            }))
+            .on_action(cx.listener(|this, _: &menu_actions::Friends, w, cx| {
+                this.act(Choice::Open(Overlay::Friends), w, cx);
+            }))
+            .on_action(cx.listener(|this, _: &menu_actions::Contacts, w, cx| {
+                this.act(Choice::Open(Overlay::Peers), w, cx);
+            }))
+            .on_action(cx.listener(|this, _: &menu_actions::Links, w, cx| {
+                this.act(Choice::Open(Overlay::Links), w, cx);
+            }))
+            .on_action(cx.listener(|this, _: &menu_actions::Desktop, w, cx| {
+                this.act(Choice::Open(Overlay::Desktop), w, cx);
+            }))
+            .on_action(cx.listener(|this, _: &menu_actions::Avatars, w, cx| {
+                this.act(Choice::Open(Overlay::Avatars), w, cx);
+            }))
+            .on_action(cx.listener(|this, _: &menu_actions::Shortcuts, w, cx| {
+                this.act(Choice::Open(Overlay::Shortcuts), w, cx);
+            }))
+            .on_action(cx.listener(|this, _: &menu_actions::NextUnread, w, cx| {
+                this.act(Choice::NextUnread, w, cx);
+            }))
+            .on_action(cx.listener(|this, _: &menu_actions::Marketplace, w, cx| {
+                this.act(Choice::Open(Overlay::Catalog), w, cx);
+            }))
+            .on_action(cx.listener(|this, _: &menu_actions::ScriptStudio, w, cx| {
+                this.act(Choice::Open(Overlay::Studio), w, cx);
+            }))
             .on_action(cx.listener(|this, _: &menu_actions::About, w, cx| {
                 this.act(Choice::Open(Overlay::About), w, cx);
             }))
@@ -702,7 +745,8 @@ impl Render for Iarsee {
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, _, _| {
+                cx.listener(|this, _, _, cx| {
+                    this.desktop_mouse_up(cx);
                     this.resizing = false;
                     this.titlebar_drag = false;
                     if let Some(f) = &mut this.floating {
@@ -711,6 +755,7 @@ impl Render for Iarsee {
                 }),
             )
             .on_mouse_move(cx.listener(move |this, e: &MouseMoveEvent, window, cx| {
+                this.desktop_mouse_move(e, window, cx);
                 if let Some(f) = &mut this.floating
                     && let Some((resize, dx, dy)) = f.drag
                 {
@@ -762,7 +807,8 @@ impl Render for Iarsee {
                         )
                     }),
             )
-            .child(self.switchbar(cx));
+            .child(self.switchbar(cx))
+            .child(self.desktop_widgets(window, cx));
         if let Some(menu) = self.menu {
             app = app.child(self.dropdown(menu, window.is_fullscreen(), cx));
         }

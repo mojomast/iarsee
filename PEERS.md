@@ -1,5 +1,61 @@
 # Trusted contacts and peer-to-peer transport
 
+## Ritz: friends, trusted devices, and group chat
+
+Open **Friends** with `/friends`. The **Friend list** saves an IRC nickname
+for the selected live server endpoint and transport (TLS or plain IRC) when
+you choose **Save friend locally**. Presence means the nickname is visible
+in a shared, joined channel on a matching live connection. “Not seen”
+doesn't mean offline. Presence uses channel membership the client already
+receives; it does not send queries, track renames, or identify the person
+behind a nickname. The demo and disconnected sessions do not count.
+
+Under **Trusted devices**, copy your current public key and compare full keys
+with each participant through a separate authenticated channel. A local label
+and **Key matches · save locally** pin that exact key. IRC nicknames and
+saved friends never establish device trust. iarsee's private identity stays
+in memory and changes every time it starts. Verify and save a restarted
+device's new key explicitly, and forget its old pin. Saving a pin does not
+connect to anyone or change `/peers` pairing and file consent.
+
+### Start or join a group
+
+1. The host selects two or three trusted guest keys in **Group chat** and
+   chooses **Host this roster · connect**. The host shares each guest's
+   separate, single-use invitation privately with that guest. Keep all
+   invitations out of IRC.
+2. Each guest pastes their invitation into the masked field and chooses
+   **Inspect group invitation**. Compare the displayed host and every other
+   key to the independently verified roster. Everyone must pin all the other
+   participants' current keys. **Accept roster · connect** starts that guest's
+   connection; inspecting or declining does not connect.
+3. The host verifies each guest on a separate encrypted Tailcat stream and
+   checks each recipient's invitation. Guests compare the complete roster sent
+   over the encrypted connection to the one they approved. The room waits for
+   every participant. **End group**, a participant disconnecting, or forgetting a
+   device in the current roster ends the room. Changing its membership requires
+   a fresh room and fresh consent.
+
+**The room host can read and relay every message** and is trusted by guests
+to report who sent it. Guests do not connect directly to each other, and
+sender attribution from the host is not independently authenticated by other
+guests. Tailcat encrypts each host–guest link. As with `/peers`, the fixed
+NYC relay can see connecting IP addresses and connection metadata.
+
+The books are stored in a local SQLite file, `social/ritz.sqlite3` under
+iarsee's data directory (`IARSEE_DATA_DIR` when set), without cloud sync. The
+database contains readable local nicknames, endpoints, labels and pinned
+public keys. Presence, messages, private keys and invitations are never
+saved there. The IRC composer's existing invitation guard also recognizes
+Ritz invitations. Clear clipboard and clipboard history after sharing.
+
+One room or `/peers` connection can use the current identity at a time.
+Group invitations expire after two minutes, rooms after 30 minutes. Group
+messages are limited to 4 KiB each and a room relays at most 1,024 messages
+or 1 MiB of text. There are no group file transfers, saved conversations,
+offline delivery, or automatic reconnections. Public-relay use and the full
+native UI workflow still need testing on separate machines.
+
 ## Vermont: trusted contacts
 
 The native Contacts panel in **iarsee 0.1.3 Vermont** opens one temporary, encrypted Tailcat session for two people who already trust each other. It uses `tailcat-rust` 0.2.2 and Tokio in the desktop host. Chat and files stay in this panel, separate from IRC and extensions. Closing a session discards its in-memory state; there is no peer history, offline delivery, or automatic session reconnect.

@@ -1,16 +1,15 @@
-//! Local catalog: signatures establish integrity, never publisher identity.
+//! Local browser and explicitly requested online marketplace.
 use super::*;
-use crate::plugins::packages::{self, CatalogEntry};
-use std::path::PathBuf;
-
-// Public verification key for the one bundled Maple demo, independent of the
-// selected folder. The private fixture key was discarded at packaging time.
-const MAPLE_KEY: &str = "caaSP0FeG17HSX11i8xH9wofHz6x5bdZzBlYIgTEX08=";
+use crate::plugins::packages::{self, CatalogEntry, MAPLE_KEY, marketplace};
+use std::{path::PathBuf, sync::Arc};
 
 pub(super) struct Catalog {
     folder: Entity<InputState>,
     key: Entity<InputState>,
     entries: Vec<CatalogEntry>,
+    online_entries: Vec<marketplace::Entry>,
+    online: bool,
+    screenshot: Option<(Arc<RenderImage>, u32, u32)>,
     errors: Vec<String>,
     selected: Option<usize>,
     status: String,
@@ -37,11 +36,21 @@ impl Catalog {
             folder,
             key,
             entries: Vec::new(),
+            online_entries: Vec::new(),
+            online: false,
+            screenshot: None,
             errors: Vec::new(),
             selected: None,
             status: "Enter a local catalog folder and select Refresh.".into(),
             busy: false,
         }
+    }
+
+    fn selected_online(&self) -> Option<&marketplace::Entry> {
+        self.online
+            .then_some(self.selected)
+            .flatten()
+            .and_then(|index| self.online_entries.get(index))
     }
 }
 
@@ -66,7 +75,7 @@ impl Iarsee {
     }
 
     pub(super) fn open_catalog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.catalog.folder.read(cx).value().trim().is_empty() && !self.catalog.busy {
+        if !self.catalog.online && !self.catalog.folder.read(cx).value().trim().is_empty() {
             self.refresh_catalog(window, cx);
         }
     }
@@ -75,6 +84,7 @@ impl Iarsee {
         if self.catalog.busy {
             return;
         }
+        self.catalog.online = false;
         let folder = self.catalog.folder.read(cx).value().trim().to_owned();
         self.catalog.selected = None;
         self.catalog.entries.clear();
@@ -109,19 +119,103 @@ impl Iarsee {
         }).detach();
     }
 
+    fn check_marketplace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.catalog.busy {
+            return;
+        }
+        self.catalog.online = true;
+        self.catalog.selected = None;
+        self.catalog.screenshot = None;
+        self.catalog.online_entries.clear();
+        self.catalog.errors.clear();
+        self.catalog.busy = true;
+        self.catalog.status = "Checking the official Ritz marketplace…".into();
+        cx.notify();
+        let task = self.runtime.spawn(marketplace::check());
+        cx.spawn_in(window, async move |weak, cx| {
+            let result = task
+                .await
+                .unwrap_or_else(|_| Err("Marketplace check stopped.".into()));
+            let _ = weak.update_in(cx, |this, _, cx| {
+                this.catalog.busy = false;
+                this.catalog.status = match result {
+                    Ok((entries, errors)) => {
+                        let empty = entries.is_empty();
+                        this.catalog.online_entries = entries;
+                        this.catalog.errors = errors;
+                        if empty {
+                            "No reviewable releases found.".into()
+                        } else {
+                            "Select a release to review its version, publisher and permissions."
+                                .into()
+                        }
+                    }
+                    Err(error) => format!("Cannot check the marketplace: {error}"),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn preview_marketplace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.catalog.busy {
+            return;
+        }
+        let Some(entry) = self.catalog.selected_online().cloned() else {
+            return;
+        };
+        self.catalog.busy = true;
+        self.catalog.status = "Loading the marketplace screenshot…".into();
+        cx.notify();
+        let task = self.runtime.spawn(marketplace::screenshot(entry));
+        cx.spawn_in(window, async move |weak, cx| {
+            let result = task
+                .await
+                .unwrap_or_else(|_| Err("Screenshot request stopped.".into()));
+            let _ = weak.update_in(cx, |this, _, cx| {
+                this.catalog.busy = false;
+                match result {
+                    Ok(mut pixels) => {
+                        let (width, height) = pixels.dimensions();
+                        for pixel in pixels.pixels_mut() {
+                            pixel.0.swap(0, 2);
+                        }
+                        let image = Arc::new(RenderImage::new([image::Frame::new(pixels)]));
+                        this.catalog.screenshot = Some((image, width, height));
+                        this.catalog.status.clear();
+                    }
+                    Err(error) => this.catalog.status = format!("Cannot load screenshot: {error}"),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn install_catalog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.catalog.busy {
             return;
         }
-        let Some(entry) = self
-            .catalog
-            .selected
-            .and_then(|i| self.catalog.entries.get(i))
+        let online = self.catalog.selected_online().cloned();
+        if online.as_ref().is_some_and(|entry| !entry.can_install) {
+            return;
+        }
+        let Some(entry) = online
+            .as_ref()
+            .map(|entry| &entry.details)
+            .or_else(|| {
+                self.catalog
+                    .selected
+                    .and_then(|i| self.catalog.entries.get(i))
+            })
             .cloned()
         else {
             return;
         };
-        let key = if entry.id == "maple" && entry.publisher == MAPLE_KEY {
+        let key = if let Some(key) = online.as_ref().and_then(|entry| entry.trusted_key.clone()) {
+            key
+        } else if entry.id == "maple" && entry.publisher == MAPLE_KEY {
             MAPLE_KEY.to_owned()
         } else {
             self.catalog.key.read(cx).value().trim().to_owned()
@@ -136,11 +230,22 @@ impl Iarsee {
         self.docked = None;
         self.ws.plugins.command("reload");
         self.catalog.busy = true;
-        self.catalog.status = "Verifying and installing…".into();
+        self.catalog.status = if online.is_some() {
+            "Downloading, verifying and installing…".into()
+        } else {
+            "Verifying and installing…".into()
+        };
         cx.notify();
-        let task = cx
-            .background_executor()
-            .spawn(async move { packages::install_reviewed(&entry, &key) });
+        let runtime = self.runtime.clone();
+        let task = cx.background_executor().spawn(async move {
+            match online {
+                Some(entry) => runtime
+                    .spawn(marketplace::install(entry, key))
+                    .await
+                    .unwrap_or_else(|_| Err("Marketplace install stopped.".into())),
+                None => packages::install_reviewed(&entry, &key),
+            }
+        });
         cx.spawn_in(window, async move |weak, cx| {
             let result = task.await;
             let _ = weak.update_in(cx, |this, _, cx| {
@@ -148,10 +253,14 @@ impl Iarsee {
                 this.docked = None;
                 this.ws.plugins.command("reload");
                 this.catalog.selected = None;
+                this.catalog.screenshot = None;
                 this.catalog.entries.clear();
+                this.catalog.online_entries.clear();
+                this.catalog.errors.clear();
+                let refresh = if this.catalog.online { "Check releases" } else { "Refresh" };
                 this.catalog.status = match result {
-                    Ok(message) => format!("{message}. Grants expired; review and enable separately. Refresh to update the catalog."),
-                    Err(error) => format!("Install failed: {error}. Grants expired; refresh before retrying."),
+                    Ok(message) => format!("{message}. Grants expired; review and enable separately. Select {refresh} to see the installed state."),
+                    Err(error) => format!("Install failed: {error}. Grants expired; select {refresh} before retrying."),
                 };
                 cx.notify();
             });
@@ -172,12 +281,15 @@ impl Iarsee {
                 .hover(move |s| s.border_color(rgb(t.accent)))
                 .child(label)
         };
-        if let Some(entry) = self
-            .catalog
-            .selected
-            .and_then(|i| self.catalog.entries.get(i))
-        {
+        let online = self.catalog.selected_online();
+        if let Some(entry) = online.map(|entry| &entry.details).or_else(|| {
+            self.catalog
+                .selected
+                .and_then(|i| self.catalog.entries.get(i))
+        }) {
             let sample = entry.id == "maple" && entry.publisher == MAPLE_KEY;
+            let pinned = online.is_some_and(|entry| entry.trusted_key.is_some()) && !sample;
+            let can_install = online.is_none_or(|entry| entry.can_install);
             return col().flex_none().gap_2()
                 .child(row().gap_2()
                     .child(self.icon(Glyph::Puzzle,18.,t.accent))
@@ -186,6 +298,7 @@ impl Iarsee {
                     .child(tag(entry.installed.clone(),t.secondary)))
                 .child(col().flex_none().gap_1().p_2().bg(rgb(t.bg)).border_l_2().border_color(rgb(t.accent))
                     .child(tag(format!("{}  /  {}",entry.id,entry.runtime),t.accent))
+                    .child(self.catalog_note(entry.version.clone()))
                     .child(self.catalog_note(format!("Publisher · {}",entry.fingerprint)))
                     .child(self.catalog_note(entry.publisher.clone()))
                     .child(tag("Requested permissions", t.text))
@@ -193,19 +306,39 @@ impl Iarsee {
                         entry.permissions.iter().map(|p| self.catalog_note(p.clone())).collect()
                     }))
                 .when(sample,|s|s.child(tag("Signed demo · matches the Maple key built into iarsee",t.accent)))
-                .when(!sample,|s|s.child(self.catalog_field("Paste the full key verified independently of this folder", &self.catalog.key)))
+                .when(pinned, |s| s.child(tag("Matches the installed publisher pin", t.accent)))
+                .when(can_install && !sample && !pinned,|s|s.child(self.catalog_field("Paste the full key verified independently of this catalog", &self.catalog.key)))
+                .when_some(self.catalog.screenshot.as_ref(), |s, (image, width, height)| {
+                    s.child(self.catalog_note("Marketplace screenshot"))
+                        .child(img(image.clone()).w(px(*width as f32)).h(px(*height as f32)))
+                })
                 .child(self.catalog_note("Installing stops running apps and expires grants. Review access again in Plugins."))
                 .when(!self.catalog.status.is_empty(),|s|s.child(self.catalog_note(self.catalog.status.clone()).text_color(rgb(t.warning))))
                 .child(row().gap_2()
-                    .child(button("catalog-back","Back").on_click(cx.listener(|this,_,w,cx|this.refresh_catalog(w,cx))))
-                    .when(!self.catalog.busy,|s|s.child(button("catalog-install","Install / update").bg(rgb(t.accent)).text_color(rgb(t.bg))
-                        .on_click(cx.listener(|this,_,w,cx|this.install_catalog(w,cx))))));
+                    .when(!self.catalog.busy, |s| s
+                        .child(button("catalog-back","Back").on_click(cx.listener(|this,_,w,cx| {
+                            if this.catalog.online {
+                                this.catalog.selected = None;
+                                this.catalog.screenshot = None;
+                                this.catalog.status = "Select a release to review it.".into();
+                                cx.notify();
+                            } else {
+                                this.refresh_catalog(w,cx);
+                            }
+                        })))
+                        .when(online.is_some_and(|entry| entry.has_screenshot()) && self.catalog.screenshot.is_none(), |s| {
+                            s.child(button("marketplace-screenshot", "Load screenshot")
+                                .on_click(cx.listener(|this, _, w, cx| this.preview_marketplace(w,cx))))
+                        })
+                        .when(can_install,|s|s.child(button("catalog-install", if online.is_some() { "Download & install" } else { "Install / update" })
+                            .bg(rgb(t.accent)).text_color(rgb(t.bg))
+                            .on_click(cx.listener(|this,_,w,cx|this.install_catalog(w,cx)))))));
         }
         let mut panel =
             col()
                 .flex_none()
                 .gap_2()
-                .child(
+                .when(!self.catalog.online, |s| s.child(
                     row()
                         .gap_2()
                         .child(div().flex_1().child(
@@ -214,7 +347,15 @@ impl Iarsee {
                         .child(button("catalog-refresh", "Refresh").mt_4().on_click(
                             cx.listener(|this, _, window, cx| this.refresh_catalog(window, cx)),
                         )),
-                )
+                ))
+                .child(self.catalog_note("Browse online contacts the official Ritz catalog on raw.githubusercontent.com only when requested."))
+                .when(!self.catalog.busy, |s| s.child(row().gap_2()
+                    .when(self.catalog.online, |r| r.child(button("catalog-local", "Local browser").on_click(
+                        cx.listener(|this, _, w, cx| this.refresh_catalog(w, cx)),
+                    )))
+                    .child(button("catalog-online", if self.catalog.online { "Check releases" } else { "Browse online" }).on_click(
+                        cx.listener(|this, _, w, cx| this.check_marketplace(w, cx)),
+                    ))))
                 .child(self.catalog_note(self.catalog.status.clone()));
         for error in &self.catalog.errors {
             panel = panel.child(
@@ -222,36 +363,48 @@ impl Iarsee {
                     .text_color(rgb(t.warning)),
             );
         }
-        for (index, entry) in self.catalog.entries.iter().enumerate() {
-            panel =
-                panel.child(
-                    row()
-                        .id(("catalog-entry", index))
-                        .cursor_pointer()
-                        .p_3()
-                        .gap_3()
-                        .border_1()
-                        .border_color(rgb(t.border))
-                        .hover(move |s| s.border_color(rgb(t.accent)))
-                        .bg(rgb(t.bg))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            if this.catalog.busy {
-                                return;
-                            }
-                            this.catalog
-                                .key
-                                .update(cx, |s, cx| s.set_value("", window, cx));
-                            this.catalog.status.clear();
-                            this.catalog.selected = Some(index);
-                            cx.notify();
-                        }))
-                        .child(self.icon(Glyph::Puzzle, 20., t.accent))
-                        .child(col().flex_1().gap_1().child(entry.title.clone()).child(
-                            self.catalog_note(format!("{} · {}", entry.id, entry.installed)),
-                        ))
-                        .child(tag(entry.runtime.clone(), t.secondary))
-                        .child(self.icon(Glyph::ChevronRight, 14., t.muted)),
-                );
+        let entries: Vec<_> = if self.catalog.online {
+            self.catalog
+                .online_entries
+                .iter()
+                .map(|entry| &entry.details)
+                .collect()
+        } else {
+            self.catalog.entries.iter().collect()
+        };
+        for (index, entry) in entries.into_iter().enumerate() {
+            panel = panel.child(
+                row()
+                    .id(("catalog-entry", index))
+                    .cursor_pointer()
+                    .p_3()
+                    .gap_3()
+                    .border_1()
+                    .border_color(rgb(t.border))
+                    .hover(move |s| s.border_color(rgb(t.accent)))
+                    .bg(rgb(t.bg))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if this.catalog.busy {
+                            return;
+                        }
+                        this.catalog
+                            .key
+                            .update(cx, |s, cx| s.set_value("", window, cx));
+                        this.catalog.status.clear();
+                        this.catalog.screenshot = None;
+                        this.catalog.selected = Some(index);
+                        cx.notify();
+                    }))
+                    .child(self.icon(Glyph::Puzzle, 20., t.accent))
+                    .child(col().flex_1().gap_1().child(entry.title.clone()).child(
+                        self.catalog_note(format!(
+                            "{} · {} · {}",
+                            entry.id, entry.version, entry.installed
+                        )),
+                    ))
+                    .child(tag(entry.runtime.clone(), t.secondary))
+                    .child(self.icon(Glyph::ChevronRight, 14., t.muted)),
+            );
         }
         panel.child(self.catalog_note(
             "Use a key from a trusted source. Installing a package never enables it.",

@@ -2,12 +2,17 @@ use crate::{
     model::{Session, Wire},
     plugins::{Scope, unsafe_display_char},
 };
-use std::time::{Duration, Instant};
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
 
 const MAX_LINE: usize = 510; // IRC's 512 bytes include the terminating CRLF.
 const MAX_BANS: usize = 128;
 const MAX_QUERIES: usize = 16;
 const QUERY_TIMEOUT: Duration = Duration::from_secs(12);
+const MAX_CHANNELS: usize = 1024;
+const DIRECTORY_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Target {
@@ -28,6 +33,13 @@ pub(crate) enum Tab {
     Bans,
     Topic,
     Modes,
+    Members,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum MemberAction {
+    Kick(String),
+    Prefix { add: bool, mode: char },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,9 +54,35 @@ pub(crate) enum Change {
         mode: char,
         value: Option<String>,
     },
+    Member {
+        nick: String,
+        action: MemberAction,
+    },
 }
 
 impl Change {
+    pub fn member(input: &str) -> Result<Self, String> {
+        if input.chars().any(unsafe_display_char) {
+            return Err("Member action contains an unsupported character.".into());
+        }
+        let (verb, rest) = split_word(input.trim());
+        let (nick, reason) = split_word(rest);
+        let action = match verb.to_ascii_lowercase().as_str() {
+            "kick" => MemberAction::Kick(reason.into()),
+            verb @ ("op" | "deop" | "voice" | "devoice") if reason.is_empty() => {
+                MemberAction::Prefix {
+                    add: !verb.starts_with("de"),
+                    mode: if verb.ends_with("op") { 'o' } else { 'v' },
+                }
+            }
+            _ => return Err("Enter kick, op, deop, voice or devoice followed by a nick.".into()),
+        };
+        Ok(Self::Member {
+            nick: nick.into(),
+            action,
+        })
+    }
+
     pub fn mode(input: &str) -> Result<Self, String> {
         if input.chars().any(unsafe_display_char) {
             return Err("Mode input contains an unsupported character.".into());
@@ -130,9 +168,48 @@ impl Change {
                 let suffix = value.as_ref().map_or_else(String::new, |v| format!(" {v}"));
                 format!("MODE {channel} {}{mode}{suffix}", sign(*add))
             }
+            Self::Member { nick, action } => {
+                whois_line(session, nick)?;
+                let index = target.scope.key.1;
+                let member = session
+                    .buffers
+                    .get(index)
+                    .filter(|buffer| rules.same(channel, &buffer.name))
+                    .and_then(|buffer| {
+                        buffer.users.iter().find_map(|user| {
+                            let member = session.member_nick(user);
+                            rules.same(member, nick).then_some(member)
+                        })
+                    })
+                    .ok_or("The nickname is not in the current member list.")?;
+                whois_line(session, member)?;
+                match action {
+                    MemberAction::Kick(reason) => {
+                        if reason.chars().any(unsafe_display_char) {
+                            return Err("Kick reason contains an unsupported character.".into());
+                        }
+                        if reason.is_empty() {
+                            format!("KICK {channel} {member}")
+                        } else {
+                            format!("KICK {channel} {member} :{reason}")
+                        }
+                    }
+                    MemberAction::Prefix { add, mode } => {
+                        if !matches!(mode, 'o' | 'v') || !rules.prefixes.contains(*mode) {
+                            return Err("This server does not advertise that member mode.".into());
+                        }
+                        format!("MODE {channel} {}{mode} {member}", sign(*add))
+                    }
+                }
+            }
         };
         checked_line(line)
     }
+}
+
+fn split_word(input: &str) -> (&str, &str) {
+    let (word, rest) = input.split_once(char::is_whitespace).unwrap_or((input, ""));
+    (word, rest.trim_start())
 }
 
 fn checked_line(line: String) -> Result<String, String> {
@@ -219,6 +296,396 @@ impl<'a> Rules<'a> {
 
 pub(crate) fn supports_flag(session: &Session, mode: char) -> bool {
     Rules::new(session).group(mode) == Some(3)
+}
+
+pub(crate) fn join_line(session: &Session, channel: &str) -> Result<String, String> {
+    if !atom(channel)
+        || channel.chars().count() < 2
+        || session.channel_target(channel) != Some(channel)
+    {
+        return Err("Invalid channel name.".into());
+    }
+    checked_line(format!("JOIN {channel}"))
+}
+
+pub(crate) fn whois_line(session: &Session, nick: &str) -> Result<String, String> {
+    if !atom(nick)
+        || nick.starts_with(['-', '/'])
+        || nick.contains(['*', '?', '!', '@', ':'])
+        || session.channel_target(nick).is_some()
+    {
+        return Err("Enter one nickname without wildcards.".into());
+    }
+    checked_line(format!("WHOIS {nick}"))
+}
+
+pub(crate) struct ListedChannel {
+    pub name: String,
+    pub users: u32,
+    pub topic: String,
+}
+
+#[derive(Default)]
+pub(crate) struct ChannelList {
+    rows: BTreeMap<String, ListedChannel>,
+    pub truncated: bool,
+}
+
+impl ChannelList {
+    fn add(&mut self, session: &Session, name: &str, users: u32, topic: &str) {
+        let key = session.casefold(name);
+        if self.rows.contains_key(&key) {
+            return;
+        }
+        if self.rows.len() == MAX_CHANNELS {
+            self.truncated = true;
+            return;
+        }
+        self.rows.insert(
+            key,
+            ListedChannel {
+                name: name.into(),
+                users,
+                topic: visible(topic),
+            },
+        );
+    }
+
+    pub fn search(&self, session: &Session, query: &str) -> Vec<&ListedChannel> {
+        let name = session.casefold(query);
+        let topic = query.to_lowercase();
+        let mut rows: Vec<_> = self
+            .rows
+            .iter()
+            .filter(|(key, row)| key.contains(&name) || row.topic.to_lowercase().contains(&topic))
+            .map(|(_, row)| row)
+            .collect();
+        rows.sort_by_key(|row| std::cmp::Reverse(row.users));
+        rows
+    }
+
+    pub fn contains(&self, session: &Session, channel: &str) -> bool {
+        self.rows.contains_key(&session.casefold(channel))
+    }
+}
+
+pub(crate) struct WhoisCard {
+    pub nick: String,
+    pub fields: BTreeMap<&'static str, String>,
+}
+
+impl WhoisCard {
+    fn new(nick: String) -> Self {
+        Self {
+            nick,
+            fields: BTreeMap::new(),
+        }
+    }
+
+    fn field(&mut self, name: &'static str, value: &str) {
+        if !value.is_empty() {
+            self.fields.insert(name, visible(value));
+        }
+    }
+
+    fn channels(&mut self, channels: &str) {
+        let field = self.fields.entry("Channels").or_default();
+        if field.len() < MAX_LINE {
+            if !field.is_empty() {
+                field.push(' ');
+            }
+            field.push_str(channels);
+            *field = visible(field);
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) enum ReplyStatus {
+    #[default]
+    Idle,
+    Waiting(Instant),
+    Complete,
+    Error(String),
+}
+
+impl ReplyStatus {
+    pub fn notice(&self) -> &str {
+        match self {
+            Self::Idle => "",
+            Self::Waiting(time) if time.elapsed() >= DIRECTORY_TIMEOUT => {
+                "No end reply yet. A new request can start once this reply ends or you reconnect."
+            }
+            Self::Waiting(_) => "Waiting for the server…",
+            Self::Complete => "",
+            Self::Error(error) => error,
+        }
+    }
+
+    /// Used by the UI timer to repaint when the deadline expires.
+    pub fn deadline(&self) -> Option<Instant> {
+        match self {
+            Self::Waiting(time) => Some(*time + DIRECTORY_TIMEOUT),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) enum DirectoryData {
+    List(ChannelList),
+    Whois(WhoisCard),
+}
+
+pub(crate) struct DirectoryView {
+    network: usize,
+    pub data: DirectoryData,
+    pub status: ReplyStatus,
+    serial: u64,
+}
+
+struct DirectoryRequest {
+    network: usize,
+    recipient: String,
+    nick: Option<String>,
+    serial: u64,
+}
+
+#[derive(Default)]
+pub(crate) struct DirectoryReplies {
+    pub view: Option<DirectoryView>,
+    pending: Vec<DirectoryRequest>,
+    serial: u64,
+}
+
+impl DirectoryReplies {
+    pub fn view(&self, network: usize) -> Option<&DirectoryView> {
+        self.view.as_ref().filter(|view| view.network == network)
+    }
+
+    pub fn can_request(
+        &self,
+        network: usize,
+        session: &Session,
+        nick: Option<&str>,
+    ) -> Result<(), String> {
+        if self.pending.iter().any(|request| {
+            request.network == network
+                && match (request.nick.as_deref(), nick) {
+                    (None, None) => true,
+                    (Some(pending), Some(nick)) => session.same_name(pending, nick),
+                    _ => false,
+                }
+        }) {
+            return Err("A request of this type is still open on this connection.".into());
+        }
+        if self.pending.len() >= MAX_QUERIES {
+            return Err("Too many outstanding directory requests.".into());
+        }
+        Ok(())
+    }
+
+    pub fn open(&mut self, network: usize, nick: Option<&str>) {
+        self.serial = self.serial.wrapping_add(1);
+        let data = match nick {
+            Some(nick) => DirectoryData::Whois(WhoisCard::new(nick.into())),
+            None => DirectoryData::List(ChannelList::default()),
+        };
+        self.view = Some(DirectoryView {
+            network,
+            data,
+            status: ReplyStatus::Idle,
+            serial: self.serial,
+        });
+    }
+
+    pub fn clear(&mut self) {
+        self.view = None;
+    }
+
+    pub fn sent(&mut self, recipient: &str) {
+        let Some(view) = self.view.as_mut() else {
+            return;
+        };
+        let nick = match &view.data {
+            DirectoryData::List(_) => None,
+            DirectoryData::Whois(card) => Some(card.nick.clone()),
+        };
+        self.pending.push(DirectoryRequest {
+            network: view.network,
+            recipient: recipient.into(),
+            nick,
+            serial: view.serial,
+        });
+        view.status = ReplyStatus::Waiting(Instant::now());
+    }
+
+    pub fn lab(&mut self, session: &Session) {
+        let Some(view) = self.view.as_mut() else {
+            return;
+        };
+        match &mut view.data {
+            DirectoryData::List(list) => {
+                for buffer in &session.buffers {
+                    if join_line(session, &buffer.name).is_ok() {
+                        list.add(
+                            session,
+                            &buffer.name,
+                            buffer.users.len() as u32,
+                            &buffer.topic,
+                        );
+                    }
+                }
+            }
+            DirectoryData::Whois(card) => {
+                let mut found = session.same_name(&session.nick, &card.nick);
+                for buffer in &session.buffers {
+                    if join_line(session, &buffer.name).is_ok()
+                        && buffer
+                            .users
+                            .iter()
+                            .any(|user| session.same_name(session.member_nick(user), &card.nick))
+                    {
+                        found = true;
+                        card.channels(&buffer.name);
+                    }
+                }
+                if !found {
+                    view.status = ReplyStatus::Error("No such nickname in the Lab.".into());
+                    return;
+                }
+                card.field("Server", "iarsee Lab · local preview");
+                card.field("Real name", "Sample Lab participant");
+            }
+        }
+        view.status = ReplyStatus::Complete;
+    }
+
+    fn disconnect(&mut self, network: usize) {
+        self.pending.retain(|request| request.network != network);
+        if self
+            .view
+            .as_ref()
+            .is_some_and(|view| view.network == network)
+        {
+            self.clear();
+        }
+    }
+
+    fn receive(&mut self, network: usize, session: &Session, wire: &Wire) -> bool {
+        let command = wire.command.as_str();
+        let list = matches!(command, "321" | "322" | "323");
+        let whois = matches!(
+            command,
+            "276"
+                | "301"
+                | "307"
+                | "311"
+                | "312"
+                | "313"
+                | "317"
+                | "318"
+                | "319"
+                | "320"
+                | "330"
+                | "335"
+                | "338"
+                | "378"
+                | "379"
+                | "401"
+                | "402"
+                | "671"
+        );
+        let arg = |i| wire.params.get(i).map_or("", String::as_str);
+        let failed_command = matches!(command, "421" | "461" | "263" | "FAIL");
+        let failed_list = failed_command
+            && (arg(1).eq_ignore_ascii_case("LIST")
+                || command == "FAIL" && arg(0).eq_ignore_ascii_case("LIST"));
+        let failed_whois = failed_command
+            && (arg(1).eq_ignore_ascii_case("WHOIS")
+                || command == "FAIL" && arg(0).eq_ignore_ascii_case("WHOIS"));
+        if !list && !whois && !failed_list && !failed_whois {
+            return false;
+        }
+        let Some(index) = self.pending.iter().position(|request| {
+            request.network == network
+                && (command == "FAIL"
+                    || session.same_name(&request.recipient, arg(0))
+                    || session.same_name(&session.nick, arg(0)))
+                && match &request.nick {
+                    Some(nick) => failed_whois || whois && session.same_name(nick, arg(1)),
+                    None => failed_list || list,
+                }
+        }) else {
+            return false;
+        };
+        let failed = failed_list || failed_whois || matches!(command, "401" | "402");
+        // A WHOIS error commonly precedes 318. Drain that terminator rather
+        // than letting it finish a newer card for the same nick.
+        let finished = failed_list || failed_whois || matches!(command, "318" | "323");
+        let serial = self.pending[index].serial;
+        if finished {
+            self.pending.remove(index);
+        }
+        let Some(view) = self.view.as_mut().filter(|view| view.serial == serial) else {
+            return true;
+        };
+        if failed {
+            view.status = ReplyStatus::Error(visible(
+                wire.params
+                    .last()
+                    .map_or("The server rejected the request.", String::as_str),
+            ));
+            return true;
+        }
+        if finished {
+            if !matches!(view.status, ReplyStatus::Error(_)) {
+                view.status = ReplyStatus::Complete;
+            }
+            return true;
+        }
+        match &mut view.data {
+            DirectoryData::List(rows) => {
+                if command == "322"
+                    && join_line(session, arg(1)).is_ok()
+                    && let Ok(users) = arg(2).parse()
+                {
+                    rows.add(session, arg(1), users, arg(3));
+                }
+            }
+            DirectoryData::Whois(card) => match command {
+                "311" if wire.params.len() >= 6 => {
+                    card.nick = visible(arg(1));
+                    card.field("User and host", &format!("{}@{}", arg(2), arg(3)));
+                    card.field("Real name", arg(5));
+                }
+                "301" => card.field("Away", arg(2)),
+                "307" => card.field("Account", "Identified"),
+                "312" => card.field("Server", arg(2)),
+                "313" => card.field("IRC operator", arg(2)),
+                "317" => {
+                    if let Ok(seconds) = arg(2).parse::<u64>() {
+                        card.field("Idle", &format!("{seconds} seconds"));
+                    }
+                    if let Ok(seconds) = arg(3).parse::<i64>()
+                        && let Some(date) = chrono::DateTime::from_timestamp(seconds, 0)
+                    {
+                        card.field(
+                            "Signed on",
+                            &date
+                                .with_timezone(&chrono::Local)
+                                .format("%Y-%m-%d %H:%M")
+                                .to_string(),
+                        );
+                    }
+                }
+                "319" => card.channels(arg(2)),
+                "330" => card.field("Account", arg(2)),
+                "671" => card.field("Connection", arg(2)),
+                _ => {}
+            },
+        }
+        true
+    }
 }
 
 #[derive(Clone)]
@@ -351,6 +818,7 @@ impl Editor {
                 .modes
                 .get_or_insert_with(Modes::default)
                 .apply(add, mode, value.as_deref()),
+            Change::Member { .. } => {}
         }
         self.notice = "Applied in the Lab.".into();
     }
@@ -367,6 +835,7 @@ struct BanQuery {
 #[derive(Default)]
 pub(crate) struct Manager {
     pub editor: Option<Editor>,
+    pub directory: DirectoryReplies,
     queries: Vec<BanQuery>,
     serial: u64,
 }
@@ -388,6 +857,7 @@ impl Manager {
     }
 
     pub fn disconnect(&mut self, network: usize) {
+        self.directory.disconnect(network);
         self.queries.retain(|q| q.target.scope.key.0 != network);
         if self
             .editor
@@ -463,6 +933,9 @@ impl Manager {
         if network == 0 || wire.prefix.is_empty() || wire.tags.contains_key("batch") {
             return false;
         }
+        if self.directory.receive(network, session, wire) {
+            return true;
+        }
         let rules = Rules::new(session);
         let command = wire.command.as_str();
         let arg = |i: usize| wire.params.get(i).map_or("", String::as_str);
@@ -482,7 +955,11 @@ impl Manager {
         }
 
         let numeric = command.len() == 3 && command.bytes().all(|b| b.is_ascii_digit());
-        let channel = arg(usize::from(numeric));
+        let channel = arg(if command == "441" {
+            2
+        } else {
+            usize::from(numeric)
+        });
         if !atom(channel) || session.channel_target(channel) != Some(channel) {
             return false;
         }
@@ -594,7 +1071,7 @@ impl Manager {
                 editor.topic_setter = visible(arg(2));
                 editor.topic_timestamp = arg(3).parse().ok();
             }
-            "403" | "442" | "467" | "477" | "478" | "482" | "489" | "696" => {
+            "403" | "441" | "442" | "467" | "477" | "478" | "482" | "489" | "696" => {
                 let detail = wire.params.last().map_or("", String::as_str);
                 editor.notice = format!("Server {command}: {}", visible(detail));
                 if matches!(command, "403" | "442" | "477" | "482" | "489") {
@@ -906,5 +1383,127 @@ mod tests {
         }
         assert_eq!(list.rows.len(), MAX_BANS);
         assert!(list.truncated);
+    }
+
+    #[test]
+    fn list_search_is_bounded_and_keeps_one_row_per_channel() {
+        let session = session();
+        let mut replies = DirectoryReplies::default();
+        replies.open(1, None);
+        replies.sent(&session.nick);
+        let row = wire("322", &["IrcNick", "#Test[", "42", "Solar radio"]);
+        assert!(!replies.receive(2, &session, &row));
+        assert!(replies.receive(1, &session, &row));
+        assert!(replies.receive(
+            1,
+            &session,
+            &wire("322", &["ircnick", "#test{", "10", "Duplicate"])
+        ));
+        for i in 0..MAX_CHANNELS {
+            assert!(replies.receive(
+                1,
+                &session,
+                &wire("322", &["IrcNick", &format!("#room-{i}"), "1", "other"])
+            ));
+        }
+        assert!(replies.receive(1, &session, &wire("323", &["IrcNick", "end"])));
+        let view = replies.view(1).unwrap();
+        let DirectoryData::List(list) = &view.data else {
+            panic!("expected LIST");
+        };
+        assert!(matches!(view.status, ReplyStatus::Complete));
+        assert_eq!(list.search(&session, "").len(), MAX_CHANNELS);
+        assert!(list.truncated);
+        assert_eq!(list.search(&session, "TEST{")[0].users, 42);
+        assert_eq!(list.search(&session, "RADIO")[0].name, "#Test[");
+        assert!(join_line(&session, "#Test[,#else").is_err());
+        assert!(join_line(&session, "@#test").is_err());
+    }
+
+    #[test]
+    fn whois_cards_match_the_nickname_and_drain_abandoned_results() {
+        let session = session();
+        let mut manager = Manager::default();
+        manager.directory.open(1, Some("Rook["));
+        manager.directory.sent(&session.nick);
+        assert!(
+            manager
+                .directory
+                .can_request(1, &session, Some("rook{"))
+                .is_err()
+        );
+        assert!(
+            manager
+                .directory
+                .can_request(1, &session, Some("Fern"))
+                .is_ok()
+        );
+        manager.directory.open(1, Some("Fern"));
+        manager.directory.sent(&session.nick);
+        assert!(manager.receive(
+            1,
+            &session,
+            &wire("311", &["IrcNick", "rook{", "u", "h", "*", "Old card"])
+        ));
+        let mut card = wire(
+            "311",
+            &["IrcNick", "FERN", "~u", "example.org", "*", "Fern"],
+        );
+        card.tags.insert("batch".into(), "old".into());
+        assert!(!manager.receive(1, &session, &card));
+        card.tags.clear();
+        assert!(manager.receive(1, &session, &card));
+        assert!(manager.receive(
+            1,
+            &session,
+            &wire("330", &["IrcNick", "Fern", "fern_1", "account"])
+        ));
+        assert!(manager.receive(1, &session, &wire("318", &["IrcNick", "Fern", "end"])));
+        let view = manager.directory.view(1).unwrap();
+        let DirectoryData::Whois(card) = &view.data else {
+            panic!("expected WHOIS");
+        };
+        assert!(matches!(view.status, ReplyStatus::Complete));
+        assert_eq!(card.fields["User and host"], "~u@example.org");
+        assert_eq!(card.fields["Account"], "fern_1");
+        assert!(whois_line(&session, "Fern,Other").is_err());
+        manager.disconnect(1);
+        assert!(manager.directory.view(1).is_none());
+        assert!(
+            manager
+                .directory
+                .can_request(1, &session, Some("rook{"))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn moderation_revalidates_the_member_and_advertised_mode() {
+        let mut session = session();
+        session.buffers[1].users.push("+Fern".into());
+        let target = target(1);
+        let change = Change::member("kick fern Please slow down").unwrap();
+        assert_eq!(
+            change.line(&target, &session).unwrap(),
+            "KICK #Test[ Fern :Please slow down"
+        );
+        assert_eq!(
+            Change::member("devoice fern")
+                .unwrap()
+                .line(&target, &session)
+                .unwrap(),
+            "MODE #Test[ -v Fern"
+        );
+        assert!(Change::member("kick fern\r\nJOIN #else").is_err());
+        session.support.insert("PREFIX".into(), "(o)@".into());
+        session.buffers[1].users[0] = "@Fern".into();
+        assert!(
+            Change::member("voice fern")
+                .unwrap()
+                .line(&target, &session)
+                .is_err()
+        );
+        session.buffers[1].users.clear();
+        assert!(change.line(&target, &session).is_err());
     }
 }

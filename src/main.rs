@@ -26,7 +26,7 @@ mod workspace;
 use gpui_kit::{component::TitleBar, *};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const CODENAME: &str = "Vermont";
+const CODENAME: &str = "Ritz";
 
 fn spawn_main_window(handle: tokio::runtime::Handle, cx: &mut App) {
     let bounds = ui::layout::startup_bounds(cx)
@@ -99,6 +99,9 @@ fn install_macos_menus(cx: &mut App) {
             items: vec![
                 MenuItem::action("Connect to Network…", Connect),
                 MenuItem::action("Join Channel…", Join),
+                MenuItem::action("Channel Browser…", Directory),
+                MenuItem::action("Friends…", Friends),
+                MenuItem::action("Trusted Contacts…", Contacts),
                 MenuItem::separator(),
                 MenuItem::action("Close Conversation", CloseConversation),
                 MenuItem::action("Close Window", CloseWindow),
@@ -117,6 +120,7 @@ fn install_macos_menus(cx: &mut App) {
                 MenuItem::os_action("Select All", SelectAll, OsAction::SelectAll),
                 MenuItem::separator(),
                 MenuItem::action("Find in Channel…", Search),
+                MenuItem::action("Conversation Links…", Links),
             ],
             disabled: false,
         },
@@ -131,6 +135,10 @@ fn install_macos_menus(cx: &mut App) {
                 MenuItem::separator(),
                 MenuItem::action("Theme Gallery…", Themes),
                 MenuItem::action("Type & Effects…", Appearance),
+                MenuItem::action("Desktop & Theme Editor…", Desktop),
+                MenuItem::action("Pixel Portraits…", Avatars),
+                MenuItem::action("Keyboard Shortcuts…", Shortcuts),
+                MenuItem::action("Next Unread", NextUnread),
                 MenuItem::action("Toggle Compact Layout", ToggleCompact),
                 MenuItem::separator(),
                 MenuItem::action("Toggle Full Screen", ToggleFullscreen),
@@ -154,6 +162,8 @@ fn install_macos_menus(cx: &mut App) {
                 MenuItem::action("Command Help", CommandHelp),
                 MenuItem::action("App Demos", Demos),
                 MenuItem::action("Extensions", Plugins),
+                MenuItem::action("Plugin Marketplace…", Marketplace),
+                MenuItem::action("Script Studio…", ScriptStudio),
                 MenuItem::separator(),
                 MenuItem::action("About iarsee", About),
             ],

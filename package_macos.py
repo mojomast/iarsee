@@ -11,10 +11,10 @@ import sys
 import tempfile
 import tomllib
 
-VERSION = "0.1.3"
-BUILD_VERSION = "0.1.3"
-CODENAME = "Vermont"
-CODENAME_SLUG = "Vermont"
+VERSION = "0.1.4"
+BUILD_VERSION = "0.1.4"
+CODENAME = "Ritz"
+CODENAME_SLUG = "Ritz"
 BUNDLE_ID = "com.mojomast.iarsee"
 BASE_NAME = f"iarsee-{VERSION}-{CODENAME_SLUG}-macos"
 
@@ -300,7 +300,7 @@ def copy_tracked_resources(resources_dir: Path) -> None:
     )
     # Required release inputs may not yet be tracked in a development checkout.
     required = (
-        "themes/vermont.json", "catalog/maple/package.toml",
+        "themes/vermont.json", "themes/ritz.json", "catalog/maple/package.toml",
         "catalog/maple/plugin.toml", "catalog/maple/maple.wat",
         "MACOS.md", "PORTING.md", "UNIX-WORKERS.md", "CHAT-WINDOWS.md",
     )

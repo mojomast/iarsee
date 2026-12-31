@@ -3853,7 +3853,7 @@ dependencies = [
 
 [[package]]
 name = "iarsee"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3870,6 +3870,7 @@ dependencies = [
  "rand 0.8.8",
  "raw-window-handle",
  "rcgen",
+ "reqwest",
  "ring",
  "rusqlite",
  "rustls",
@@ -3881,6 +3882,7 @@ dependencies = [
  "tokio-rustls",
  "toml 0.9.12+spec-1.1.0",
  "tracing",
+ "url",
  "wasmtime",
  "webpki-roots",
  "windows-sys 0.61.2",

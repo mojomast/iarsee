@@ -45,10 +45,10 @@ fn with_relay(region: &Region) -> (PeerService, PeerEvents) {
     (service, events)
 }
 
-struct TestDirectory(PathBuf);
+pub(super) struct TestDirectory(pub(super) PathBuf);
 
 impl TestDirectory {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let path = std::env::current_dir()
             .unwrap()
             .join("target")
@@ -236,4 +236,115 @@ fn invitation_parser_rejects_unbounded_and_invalid_input_offline() {
         invitation_peer("tcanything"),
         Err(PeerError::InvalidInvitation)
     );
+}
+
+async fn next_group(events: &mut group::GroupEvents) -> group::GroupEvent {
+    timeout(Duration::from_secs(30), events.recv())
+        .await
+        .expect("timed out waiting for a room event")
+        .expect("room event queue closed")
+}
+
+#[tokio::test]
+async fn fixed_roster_waits_for_consent_relays_verified_senders_and_ends_on_departure() {
+    use group::GroupEvent;
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let (region, _relay) = relay::start_local_relay().await.unwrap();
+    let (host, _host_contact) = with_relay(&region);
+    let (first, _first_contact) = with_relay(&region);
+    let (second, _second_contact) = with_relay(&region);
+    let (host_room, mut host_events) = host.group_service();
+    let (first_room, mut first_events) = first.group_service();
+    let (second_room, mut second_events) = second.group_service();
+    let guests = [first.public_key(), second.public_key()];
+    let roster = [host.public_key(), first.public_key(), second.public_key()];
+    assert_eq!(
+        host_room.host(&[guests[0].clone(), guests[0].clone()]),
+        Err(PeerError::InvalidRoster)
+    );
+    host_room.host(&guests).unwrap();
+    assert_eq!(host.invite(&guests[0]), Err(PeerError::Busy));
+    let GroupEvent::Invitations(invites) = next_group(&mut host_events).await else {
+        panic!("expected two room invitations");
+    };
+    assert_eq!(invites.len(), 2);
+    assert_eq!(invites[0].0, guests[0]);
+    assert_eq!(invites[1].0, guests[1]);
+    assert!(matches!(
+        second_room.inspect(invites[0].1.expose_secret()),
+        Err(PeerError::WrongRecipient)
+    ));
+    assert_eq!(
+        first.join(invites[0].1.expose_secret()),
+        Err(PeerError::InvalidInvitation)
+    );
+    let first_invite = first_room.inspect(invites[0].1.expose_secret()).unwrap();
+    let second_invite = second_room.inspect(invites[1].1.expose_secret()).unwrap();
+    assert_eq!(first_invite.participants(), roster);
+    assert_eq!(second_invite.participants(), roster);
+
+    first_room.join(first_invite).unwrap();
+    assert!(
+        timeout(Duration::from_millis(350), first_events.recv())
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        first_room.send("Too early".into()),
+        Err(PeerError::NotConnected)
+    );
+    assert_eq!(
+        host_room.send("Too early".into()),
+        Err(PeerError::NotConnected)
+    );
+    second_room.join(second_invite).unwrap();
+    for events in [&mut host_events, &mut first_events, &mut second_events] {
+        assert!(matches!(next_group(events).await, GroupEvent::Ready(keys) if keys == roster));
+    }
+    first_room.send("Hello room".into()).unwrap();
+    for events in [&mut host_events, &mut first_events, &mut second_events] {
+        assert!(matches!(next_group(events).await,
+            GroupEvent::Message { sender, text } if sender == guests[0] && text == "Hello room"));
+    }
+    second_room.end();
+    for events in [&mut second_events, &mut host_events, &mut first_events] {
+        assert!(matches!(next_group(events).await, GroupEvent::Ended(_)));
+    }
+    assert_eq!(
+        host_room.send("Room is over".into()),
+        Err(PeerError::NotConnected)
+    );
+}
+
+#[tokio::test]
+async fn room_rejects_tampered_roster_before_chat() {
+    use group::GroupEvent;
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let (region, _relay) = relay::start_local_relay().await.unwrap();
+    let (host, _host_contact) = with_relay(&region);
+    let (guest, _guest_contact) = with_relay(&region);
+    let (second, _second_contact) = with_relay(&region);
+    let (host_room, mut host_events) = host.group_service();
+    let (guest_room, mut guest_events) = guest.group_service();
+    host_room
+        .host(&[guest.public_key(), second.public_key()])
+        .unwrap();
+    let GroupEvent::Invitations(invites) = next_group(&mut host_events).await else {
+        panic!("expected two room invitations");
+    };
+    let secret = invites[0].1.expose_secret();
+    let (before, _) = secret.rsplit_once('.').unwrap();
+    let fake_guest = format_key(Identity::generate().public_key());
+    let modified = guest_room
+        .inspect(&format!("{before}.{fake_guest}"))
+        .unwrap();
+    guest_room.join(modified).unwrap();
+    assert!(matches!(
+        next_group(&mut guest_events).await,
+        GroupEvent::Ended(EndReason::Failed(PeerError::Protocol))
+    ));
+    assert!(matches!(
+        next_group(&mut host_events).await,
+        GroupEvent::Ended(_)
+    ));
 }

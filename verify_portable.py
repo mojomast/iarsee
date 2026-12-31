@@ -21,7 +21,8 @@ def wasm(exe, root):
     for path in (root / "plugins").glob("*/plugin.toml"):
         spec = tomllib.loads(path.read_text(encoding="utf-8"))
         component = path.parent / spec["component"]
-        if component.suffix == ".exe":
+        if spec["id"] in ("poll", "spark", "beacon") and component.name in (
+                spec["id"], spec["id"] + ".exe"):
             continue
         version = spec["version"]
         event = {1: ["#lab", "Ada", "Hello", False], 2: "A", 3: {"type": "open"}}[version]

@@ -108,6 +108,7 @@ def run(exe, args, cwd=None):
         keys = {"F1": wc.VK_F1, "F10": wc.VK_F10, "ESC": wc.VK_ESCAPE, "RIGHT": wc.VK_RIGHT,
                 "DOWN": wc.VK_DOWN, "ENTER": wc.VK_RETURN, "UP": wc.VK_UP,
                 "SPACE": wc.VK_SPACE, "LEFT": wc.VK_LEFT}
+        keys.update({f"F{n}": wc.VK_F1 + n - 1 for n in range(2, 10)})
         for i, command in enumerate(args):
             if command in ("POPOUT", "DETACHED"):
                 windows.clear()

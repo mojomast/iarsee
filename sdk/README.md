@@ -1,4 +1,4 @@
-# Native plugin SDK for iarsee 0.1.3
+# Native plugin SDK for iarsee 0.1.4
 
 `iarsee-sdk` is a standalone Rust crate for native iarsee plugins. From a
 neighboring crate, add `iarsee-sdk = { path = "../sdk" }` to `[dependencies]`.

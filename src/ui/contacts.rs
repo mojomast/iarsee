@@ -52,6 +52,19 @@ pub(super) struct Contacts {
 }
 
 impl Contacts {
+    pub(super) fn group_service(
+        &self,
+    ) -> (
+        crate::peers::group::GroupService,
+        crate::peers::group::GroupEvents,
+    ) {
+        self.service.group_service()
+    }
+
+    pub(super) fn public_key(&self) -> String {
+        self.service.public_key()
+    }
+
     pub(super) fn new(
         runtime: &tokio::runtime::Handle,
         window: &mut Window,

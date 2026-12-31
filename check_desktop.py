@@ -9,7 +9,7 @@ import tomllib
 import xml.etree.ElementTree as ET
 
 
-THEMES = ("aurora", "ember", "graphite", "orbit", "paper", "vermont")
+THEMES = ("aurora", "ember", "graphite", "orbit", "paper", "vermont", "ritz")
 PLUGINS = ("message-counter", "pulse", "tally", "quiz", "traffic", "studio", "faq",
            "poll", "spark", "beacon")
 MACHO = {bytes.fromhex(value) for value in
@@ -89,7 +89,7 @@ def check(root, platform, version):
         regular(resources / "iarsee.icns")
         regular(resources / "NOTICES.txt")
 
-    for theme in THEMES:
+    for theme in THEMES if version != "0.1.3" else THEMES[:-1]:
         path = resources / "themes" / f"{theme}.json"
         if regular(path):
             try:
@@ -140,7 +140,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("platform", choices=("linux", "macos"))
     parser.add_argument("root", type=Path, help="Linux prefix containing bin/ and share/, or .app")
-    parser.add_argument("--version", default="0.1.3", help="expected release version (default: 0.1.3)")
+    parser.add_argument("--version", default="0.1.4", help="expected release version (default: 0.1.4)")
     args = parser.parse_args()
     try:
         errors = check(args.root, args.platform, args.version)

@@ -27,6 +27,18 @@ impl Iarsee {
             ("Connect to a server", "/connect /server", Overlay::Connect),
             ("Saved profiles", "/profiles networks", Overlay::Profiles),
             ("Join a channel", "/join /j", Overlay::Join),
+            ("Channel browser", "/list directory", Overlay::Directory),
+            ("Script Studio", "/studio debugger editor", Overlay::Studio),
+            ("Friends", "/friends presence", Overlay::Friends),
+            (
+                "Desktop & colors",
+                "/desktop widgets theme editor",
+                Overlay::Desktop,
+            ),
+            ("Pixel portraits", "/avatars nick", Overlay::Avatars),
+            ("Conversation links", "/links previews", Overlay::Links),
+            ("Keyboard shortcuts", "/keys bindings", Overlay::Shortcuts),
+            ("Unread inbox", "/unread mentions", Overlay::Unread),
             ("Search messages", "/search /find", Overlay::Search),
             ("Change theme", "/theme appearance", Overlay::Themes),
             (
@@ -37,8 +49,8 @@ impl Iarsee {
             ("Settings", "/settings preferences", Overlay::Settings),
             ("App demos", "/demos examples showcase", Overlay::Demos),
             (
-                "Plugin browser",
-                "/catalog signed install updates",
+                "Plugin marketplace",
+                "/catalog browser signed install updates",
                 Overlay::Catalog,
             ),
             (
@@ -53,7 +65,7 @@ impl Iarsee {
             ),
             (
                 "About iarsee",
-                "/about Vermont version credits changelog",
+                "/about Ritz version credits changelog",
                 Overlay::About,
             ),
         ]
@@ -61,9 +73,12 @@ impl Iarsee {
         .filter(|(title, keywords, _)| matches(&format!("{title} {keywords}")))
         .map(|(title, _, overlay)| (title.into(), Choice::Open(overlay)));
         let actions = [
+            ("Look up a nickname", "/whois"),
             ("Toggle split view", "/split"),
             ("Toggle member list", "/users"),
             ("Show recent history", "/history"),
+            ("Next unread conversation", "/nextunread"),
+            ("Search mentions", "/mentions"),
             ("Next buffer", "/next"),
             ("Previous buffer", "/prev"),
             ("Open iarsee Lab", "/demo"),
@@ -137,6 +152,16 @@ impl Iarsee {
                     "float",
                     "detach",
                     "catalog",
+                    "studio",
+                    "desktop",
+                    "avatars",
+                    "friends",
+                    "list",
+                    "links",
+                    "keys",
+                    "unread",
+                    "nextunread",
+                    "mentions",
                     "peers",
                     "app",
                     "theme",
@@ -145,6 +170,7 @@ impl Iarsee {
                     "split",
                     "users",
                     "history",
+                    "whois",
                     "next",
                     "prev",
                     "demo",
@@ -186,17 +212,9 @@ impl Iarsee {
                     Glyph::Search,
                     "Search results",
                     scope.trim_end_matches(" · ").to_owned(),
-                    self.result_rows(lines).into_any_element(),
-                    self.panel_note(format!(
-                        "{} {}",
-                        lines.len(),
-                        if lines.len() == 1 {
-                            "result"
-                        } else {
-                            "results"
-                        }
-                    ))
-                    .into_any_element(),
+                    self.result_rows(&lines[self.result_range(lines.len())])
+                        .into_any_element(),
+                    self.search_footer(lines.len(), cx).into_any_element(),
                 )
             } else {
                 let Some(panel) = self.overlay else {
@@ -207,14 +225,33 @@ impl Iarsee {
 
         col()
             .w(px(
-                if matches!(self.overlay, Some(Overlay::Peers | Overlay::Catalog)) {
-                    568.
+                if matches!(
+                    self.overlay,
+                    Some(
+                        Overlay::Studio | Overlay::Directory | Overlay::Desktop | Overlay::Avatars
+                    )
+                ) {
+                    670.
+                } else if self.ws.results.is_some()
+                    || matches!(
+                        self.overlay,
+                        Some(
+                            Overlay::Peers
+                                | Overlay::Catalog
+                                | Overlay::Friends
+                                | Overlay::Links
+                                | Overlay::Unread
+                                | Overlay::Shortcuts
+                        )
+                    )
+                {
+                    586.
                 } else {
                     self.metric(428., 480.)
                 },
             ))
             .max_w_full()
-            .max_h(px(478.))
+            .max_h(px(510.))
             .overflow_hidden()
             .rounded(px(t.radius.min(self.metric(3., 8.))))
             .border_1()
@@ -259,8 +296,8 @@ impl Iarsee {
             )
             .child(
                 col()
-                    .id(title)
-                    .max_h(px(360.))
+                    .id((title, self.ws.result_page()))
+                    .max_h(px(390.))
                     .min_h_0()
                     .overflow_y_scroll()
                     .px(px(self.metric(12., 16.)))
@@ -316,6 +353,46 @@ impl Iarsee {
             Overlay::Channel => (
                 Glyph::Hash,"Channel manager",buffer.clone(),self.channel_panel(cx).into_any_element(),
                 self.panel_note("Review every change before applying it.").into_any_element()
+            ),
+            Overlay::Directory => (
+                Glyph::Hash,"Channel browser & WHOIS",self.ws.links[self.ws.active.0].session.name.clone(),
+                self.directory_panel(cx).into_any_element(),
+                self.panel_action("Join by name",Choice::Open(Overlay::Join),false,cx).into_any_element()
+            ),
+            Overlay::Studio => (
+                Glyph::SquareTerminal,"Script Studio", format!("{}  /  Local routines and debugger",buffer),
+                self.studio_panel(cx).into_any_element(),
+                self.panel_note("Incoming chat is never executed.").into_any_element()
+            ),
+            Overlay::Friends => (
+                Glyph::Users,"Friends","Presence in shared conversations".into(),
+                self.friends_panel(cx).into_any_element(),
+                self.panel_action("Trusted contacts",Choice::Open(Overlay::Peers),false,cx).into_any_element()
+            ),
+            Overlay::Desktop => (
+                Glyph::Palette,"Desktop & colors",format!("{}  /  Personalize your workspace",self.ws.theme.name),
+                self.desktop_panel(cx).into_any_element(),
+                self.panel_action("Pixel portraits",Choice::Open(Overlay::Avatars),false,cx).into_any_element()
+            ),
+            Overlay::Avatars => (
+                Glyph::Users,"Pixel portraits","Local artwork for nicknames".into(),
+                self.avatars_panel(cx).into_any_element(),
+                self.panel_note("A portrait does not verify identity.").into_any_element()
+            ),
+            Overlay::Links => (
+                Glyph::Search,"Conversation links",format!("{}  /  Review before opening",buffer),
+                self.links_panel(cx).into_any_element(),
+                self.panel_note("Only open links you trust.").into_any_element()
+            ),
+            Overlay::Shortcuts => (
+                Glyph::SquareTerminal,"Keyboard shortcuts","Use the arrows to change a function key.".into(),
+                self.shortcuts_panel(cx).into_any_element(),
+                self.panel_action("Restore defaults",Choice::ResetKeys,false,cx).into_any_element()
+            ),
+            Overlay::Unread => (
+                Glyph::MessagesSquare,"Unread inbox","Mentions first, then other unread conversations".into(),
+                self.unread_panel(cx).into_any_element(),
+                self.panel_action("Next unread",Choice::NextUnread,true,cx).into_any_element()
             ),
             Overlay::Palette => (
                 Glyph::SquareTerminal,
@@ -376,7 +453,7 @@ impl Iarsee {
                 "Search messages",
                 format!("Searching in {buffer}"),
                 self.panel_field("Message text or nickname", None, &self.prompt)
-                    .child(self.panel_note("Leave blank to view recent messages."))
+                    .child(self.panel_note("Try from:fern, is:mention or both with a keyword. Leave blank for history."))
                     .into_any_element(),
                 self.panel_action("Search", Choice::Submit, true, cx)
                     .into_any_element(),
@@ -425,7 +502,7 @@ impl Iarsee {
             ),
             Overlay::About => unreachable!("About has a dedicated illustrated window"),
             Overlay::Catalog => (
-                Glyph::Puzzle, "Plugin browser", "Signed packages from a local folder".into(),
+                Glyph::Puzzle, "Plugin marketplace", "Signed packages  /  Review publisher and permissions".into(),
                 self.catalog_panel(cx).into_any_element(),
                 self.panel_action("Manage plugins", Choice::Open(Overlay::Plugins), false, cx).into_any_element()
             ),

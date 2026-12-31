@@ -1,5 +1,5 @@
 use super::*;
-use crate::channel::{Change, Editor, Review, Tab, Target, supports_flag};
+use crate::channel::{Change, Editor, MemberAction, Review, Tab, Target, supports_flag};
 
 const PAGE_SIZE: usize = 4;
 
@@ -96,6 +96,7 @@ impl Iarsee {
             }),
             Tab::Topic => Ok(Change::Topic(value)),
             Tab::Modes => Change::mode(&value),
+            Tab::Members => Change::member(&value),
         };
         match change {
             Ok(change) => self.channel_control(Control::Review(change), window, cx),
@@ -150,6 +151,17 @@ impl Iarsee {
                 match review.change.line(&target, session) {
                     Ok(line) if line == review.line => {
                         if target.lab() {
+                            if matches!(&review.change, Change::Member { .. })
+                                && let Some(mut wire) = crate::network::parse(&line)
+                            {
+                                wire.prefix = target.nick.clone();
+                                let (network, buffer) = target.scope.key;
+                                self.ws.links[network].session.receive_highlights(
+                                    crate::model::NetEvent::Message(wire),
+                                    Some(buffer),
+                                    &[],
+                                );
+                            }
                             view.apply_lab(review.change);
                         } else {
                             let result = self.ws.send(line);
@@ -303,6 +315,7 @@ impl Iarsee {
                     ("channel-tab-bans", "Bans", Tab::Bans),
                     ("channel-tab-topic", "Topic", Tab::Topic),
                     ("channel-tab-modes", "Modes", Tab::Modes),
+                    ("channel-tab-members", "Members", Tab::Members),
                 ]
                 .into_iter()
                 .map(|(id, title, tab)| {
@@ -332,6 +345,11 @@ impl Iarsee {
                 Change::Topic(topic) if topic.is_empty() => "Clear the channel topic?",
                 Change::Topic(_) => "Replace the channel topic?",
                 Change::Mode { .. } => "Change this channel mode?",
+                Change::Member {
+                    action: MemberAction::Kick(_),
+                    ..
+                } => "Kick this member?",
+                Change::Member { .. } => "Change this member’s privileges?",
             };
             col()
                 .gap_2()
@@ -384,6 +402,7 @@ impl Iarsee {
                 Tab::Bans => self.channel_bans(editor, cx),
                 Tab::Topic => self.channel_topic(editor, cx),
                 Tab::Modes => self.channel_modes(editor, cx),
+                Tab::Members => self.channel_members(editor, cx),
             }
         };
         col()
@@ -625,6 +644,16 @@ impl Iarsee {
             )
             .child(col().gap_1().children(controls))
             .child(self.channel_input("Set one mode", "e.g. +m or +l 40", cx))
+    }
+
+    fn channel_members(&self, editor: &Editor, cx: &Context<Self>) -> Div {
+        let t = &self.ws.theme;
+        let (network, buffer) = editor.target.scope.key;
+        let users = &self.ws.links[network].session.buffers[buffer].users;
+        col()
+            .gap_2()
+            .child(tag(format!("{} members", users.len()), t.muted))
+            .child(self.channel_input("Kick, op, deop, voice or devoice", "e.g. voice fern", cx))
     }
 }
 

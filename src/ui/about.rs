@@ -1,4 +1,4 @@
-//! The Vermont release reel.
+//! The Ritz release reel.
 use super::*;
 use image::{Frame, imageops::FilterType};
 use std::{
@@ -13,17 +13,17 @@ const LEAD: f32 = 48.;
 const TRACK: f32 = 46.;
 const GAP: f32 = 18.;
 const SPEED: f32 = 32.;
-const INK: u32 = 0x0d1025;
-const PAPER: u32 = 0xf6f2ff;
-const LILAC: u32 = 0xbac1e6;
-const MINT: u32 = 0x83f8d9;
-const PINK: u32 = 0xff9dcb;
-const GOLD: u32 = 0xffcd8d;
-const BORDER: u32 = 0x323956;
+const INK: u32 = 0x0a1119;
+const PAPER: u32 = 0xf6e9d1;
+const LILAC: u32 = 0xa9bdb4;
+const MINT: u32 = 0x63c8bd;
+const PINK: u32 = 0xe7a991;
+const GOLD: u32 = 0xf2c475;
+const BORDER: u32 = 0x37504f;
 
 static TITLE: LazyLock<Arc<RenderImage>> = LazyLock::new(|| {
-    let mut pixels = image::load_from_memory(include_bytes!("../../assets/vermont.png"))
-        .expect("embedded Vermont artwork")
+    let mut pixels = image::load_from_memory(include_bytes!("../../assets/ritz.png"))
+        .expect("embedded Ritz artwork")
         .resize_exact(1408, 312, FilterType::Nearest)
         .into_rgba8();
     for pixel in pixels.pixels_mut() {
@@ -36,24 +36,28 @@ type Track = (&'static str, &'static str);
 
 const CHANGES: &[Track] = &[
     (
-        "Signed local plugin catalog",
-        "Review a publisher and permissions in /catalog. Try Maple in the Lab.",
+        "IRC tools",
+        "Browse channels with /list and look up a nickname with /whois.",
     ),
     (
-        "Event scripting",
-        "Count matches, run a routine and test it offline with /script test.",
+        "Script Studio",
+        "Step through a local script and watch its counters change.",
     ),
     (
-        "Detachable chat windows",
-        "Use /detach to give a channel its own window, draft and scroll position.",
+        "Signed marketplace",
+        "Discover extensions with publisher and permissions review.",
     ),
     (
-        "Trusted-contact Tailcat",
-        "Verify a contact in /peers for encrypted chat and file offers outside IRC.",
+        "Social connections",
+        "Find friends in shared channels and draw their pixel portraits.",
     ),
     (
-        "Vermont scenery",
-        "Five landscapes follow the seasons. Adjust artwork and motion in /effects.",
+        "Animated art",
+        "Ritz brings a pixel theater and skyline; Vermont scenery remains available.",
+    ),
+    (
+        "Catch up",
+        "F2 jumps to unread conversations. Use /keys to change shortcuts.",
     ),
 ];
 const CREDITS: &[Track] = &[
@@ -68,7 +72,7 @@ const CREDITS: &[Track] = &[
     ),
     (
         "iarsee Pixel + Display",
-        "Original typography, Vermont pixel artwork and the grinning yellow e.",
+        "Original typography, Ritz and Vermont pixel artwork, and the grinning yellow e.",
     ),
     (
         "Geist by Vercel",
@@ -230,7 +234,7 @@ fn artwork(time: f32, running: bool) -> impl IntoElement {
                 bounds,
                 scale,
             };
-            // Distant stars, drifting maple leaves, and glints on the lake.
+            // Marquee glints and drifting city lights.
             for (i, (x, y)) in [(24., 18.), (99., 13.), (523., 18.), (665., 22.)]
                 .into_iter()
                 .enumerate()
@@ -491,7 +495,7 @@ impl Iarsee {
                     .child(div().w(px(1.)).h(px(12.)).bg(rgb(BORDER)))
                     .child(tag("iarsee / RELEASE REEL", PAPER))
                     .child(div().flex_1())
-                    .child(tag("VERMONT", LILAC))
+                    .child(tag("RITZ", LILAC))
                     .child(self.display(format!("V{}", crate::VERSION), GOLD, 13.)),
             )
             .child(artwork(time, running))
