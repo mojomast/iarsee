@@ -2,7 +2,7 @@ name: Desktop checks
 on:
   push:
     branches: [feature/vermont]
-    paths: ['src/**', 'sdk/**', 'themes/**', 'catalog/**', 'plugins/**', 'Cargo.*', 'build.rs', '.github/workflows/desktop.yml']
+    paths: ['src/**', 'sdk/**', 'themes/**', 'catalog/**', 'plugins/**', 'assets/**', 'Cargo.*', 'build.rs', 'verify_portable.py', 'portable.py', '.github/workflows/desktop.yml']
   workflow_dispatch:
 
 permissions:
@@ -10,7 +10,7 @@ permissions:
 
 concurrency:
   group: desktop-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   verify:
@@ -49,9 +49,20 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
-      - name: Exercise the desktop executable as a Wasm worker
+      - name: Check signed installs, updates and all eight Wasm packages
         run: |
           cargo build --locked
-          python3 -c 'from verify_portable import Path, wasm; wasm(Path("target/debug/iarsee").resolve(), Path.cwd())'
+          python3 - <<'PY'
+          import os, shutil, tempfile
+          from pathlib import Path
+          from verify_portable import packages
+
+          with tempfile.TemporaryDirectory(dir=Path("target").resolve()) as scratch:
+              root = Path(scratch)
+              os.environ["IARSEE_DATA_DIR"] = scratch
+              for folder in ("catalog", "plugins"):
+                  shutil.copytree(folder, root / folder)
+              packages(Path("target/debug/iarsee").resolve(), root)
+          PY
       - run: cargo test --locked --manifest-path sdk/Cargo.toml --all-targets
       - run: cargo test --locked --manifest-path sdk/beacon/Cargo.toml
