@@ -143,7 +143,7 @@ Platform-specific paths, modifiers, and OS boundaries live in `src/platform.rs`.
 - SQLite data lives in `~/Library/Application Support/iarsee/iarsee.sqlite3` (overridable via `IARSEE_DATA_DIR`).
 - Native application menus (`iarsee`, `File`, `Edit`, `View`, `Window`, `Help`) and `QuitMode::Default` with Dock reopen handling are installed in `src/main.rs`.
 - Native traffic-light controls replace custom caption buttons; title-bar double-click and drag use GPUI's native macOS window APIs.
-- Hardened Runtime entitlements (`macos/entitlements.plist`) request only `com.apple.security.cs.allow-jit` (for Wasmtime Cranelift JIT) and `com.apple.security.network.client` (for IRC/TLS).
+- Hardened Runtime entitlements (`macos/entitlements.plist`) request only `com.apple.security.cs.allow-unsigned-executable-memory` (required by Wasmtime JIT's `mprotect(PROT_EXEC)` without `MAP_JIT`) and `com.apple.security.network.client` (for IRC/TLS).
 
 To build and package Universal 2 (`arm64` + `x86_64`) release artifacts on macOS:
 
