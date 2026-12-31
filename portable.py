@@ -37,6 +37,11 @@ def main():
     for name, src in sources:
         if not src.is_file() or src.is_symlink() or name.lower() in names:
             raise ValueError(f"Missing, linked or duplicate release file: {src}")
+        if name.endswith(".exe"):
+            data = src.read_bytes().lower().replace(b"\\", b"/")
+            home = Path.home().as_posix().lower()
+            if home.encode() in data or home.encode("utf-16le") in data:
+                raise ValueError(f"Local build paths in {name}; run build_preview.py")
         names.add(name.lower())
     with ZipFile(dest, "w", compression=ZIP_DEFLATED, compresslevel=9) as archive:
         for name, src in sources:

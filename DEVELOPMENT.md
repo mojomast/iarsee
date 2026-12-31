@@ -99,7 +99,9 @@ separately. Local relay tests leave Internet connectivity unverified.
 ## Make a portable preview
 
 Use a clean checkout. The full package additionally needs Python 3.11+,
-`cargo-about`, CMake and NASM. The Go demo ships as source. The following
+`cargo-about`, CMake, NASM and `clang` on PATH. The packaging build uses
+Clang in MSVC mode to remap C diagnostic paths in Beacon's dependencies;
+the base client uses Rust MSVC. The Go demo ships as source. The following
 commands build the Windows binaries, gather dependency notices, and package
 tracked resources with an explicit list of executables. Fetching in advance
 lets `cargo-about` inspect all locked metadata offline.
