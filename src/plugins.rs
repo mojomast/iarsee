@@ -62,12 +62,14 @@ pub fn watch_sources() -> Option<(notify::RecommendedWatcher, Receiver<()>)> {
         }
     })
     .ok()?;
-    watcher
-        .watch(
-            &crate::platform::plugins_dir(),
-            notify::RecursiveMode::Recursive,
-        )
-        .ok()?;
+    let primary = crate::platform::plugins_dir();
+    let _ = watcher.watch(&primary, notify::RecursiveMode::Recursive);
+    if let Some(user_dir) = crate::platform::user_plugins_dir()
+        && user_dir != primary
+    {
+        let _ = fs::create_dir_all(&user_dir);
+        let _ = watcher.watch(&user_dir, notify::RecursiveMode::Recursive);
+    }
     Some((watcher, rx))
 }
 
@@ -666,7 +668,14 @@ fn run_worker(
         notify("Cannot start plugin supervisor".into());
         return;
     };
-    let packages = discover(&crate::platform::plugins_dir(), &notify);
+    let primary = crate::platform::plugins_dir();
+    let mut packages = discover(&primary, &notify);
+    if let Some(user_dir) = crate::platform::user_plugins_dir()
+        && user_dir != primary
+        && user_dir.is_dir()
+    {
+        packages.extend(discover(&user_dir, &notify));
+    }
     let mut enabled = BTreeMap::<String, wasm_worker::Worker>::new();
     let publish = |enabled: &BTreeMap<String, wasm_worker::Worker>| {
         let entries = packages

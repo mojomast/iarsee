@@ -147,6 +147,21 @@ pub fn plugins_dir() -> PathBuf {
     resource_dir("plugins")
 }
 
+pub fn user_plugins_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        Some(data_dir().join("plugins"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+pub fn writable_plugins_dir() -> PathBuf {
+    user_plugins_dir().unwrap_or_else(plugins_dir)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -313,7 +313,13 @@ fn install_lock(state: &Path) -> Result<File, String> {
 }
 
 pub(crate) fn install(source: &Path, trusted_key: &str) -> Result<String, String> {
-    install_at(&crate::platform::plugins_dir(), source, trusted_key)
+    let dest = crate::platform::writable_plugins_dir();
+    if let Some(parent) = dest.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    install_at(&dest, source, trusted_key)
 }
 
 fn install_at(root: &Path, source: &Path, trusted_key: &str) -> Result<String, String> {
