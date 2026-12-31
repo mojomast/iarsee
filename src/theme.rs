@@ -61,10 +61,25 @@ pub fn watch() -> Option<(notify::RecommendedWatcher, std::sync::mpsc::Receiver<
         }
     })
     .ok()?;
-    watcher
-        .watch(Path::new("themes"), notify::RecursiveMode::NonRecursive)
-        .ok()?;
-    Some((watcher, rx))
+    let mut watching = false;
+    let primary = crate::platform::themes_dir();
+    if primary.is_dir()
+        && watcher
+            .watch(&primary, notify::RecursiveMode::NonRecursive)
+            .is_ok()
+    {
+        watching = true;
+    }
+    if let Some(user_dir) = crate::platform::user_themes_dir()
+        && user_dir != primary
+        && user_dir.is_dir()
+        && watcher
+            .watch(&user_dir, notify::RecursiveMode::NonRecursive)
+            .is_ok()
+    {
+        watching = true;
+    }
+    watching.then_some((watcher, rx))
 }
 
 fn parse_pack(source: &str, label: &str) -> Result<Pack, String> {
@@ -307,10 +322,23 @@ fn resolve(pack: &Pack) -> Result<Theme, String> {
     })
 }
 
+fn packs_all() -> Result<BTreeMap<String, Pack>, String> {
+    let primary = crate::platform::themes_dir();
+    let mut packs = packs_from(&primary)?;
+    if let Some(user_dir) = crate::platform::user_themes_dir()
+        && user_dir != primary
+    {
+        for (name, pack) in packs_from(&user_dir)? {
+            packs.insert(name, pack);
+        }
+    }
+    Ok(packs)
+}
+
 /// List embedded and local pack names. An unreadable or malformed local directory
 /// leaves the embedded names available; `load` reports the detailed error.
 pub fn names() -> Vec<String> {
-    let packs = packs_from(Path::new("./themes")).unwrap_or_else(|_| builtin_packs());
+    let packs = packs_all().unwrap_or_else(|_| builtin_packs());
     let mut result: Vec<_> = packs
         .values()
         .filter_map(|p| p.get("name")?.as_str().map(str::to_owned))
@@ -327,7 +355,7 @@ pub fn load(name: &str) -> Result<Theme, String> {
 /// Apply optional JSON object overrides after inheritance and before resolving
 /// references. Overrides accept the same fields as a pack except metadata.
 pub fn load_with_overrides(name: &str, overrides: Option<&str>) -> Result<Theme, String> {
-    let packs = packs_from(Path::new("./themes"))?;
+    let packs = packs_all()?;
     let mut pack = inherited(name, &packs, &mut Vec::new())?;
     if let Some(source) = overrides {
         let value: Value = serde_json::from_str(source).map_err(|e| format!("overrides: {e}"))?;

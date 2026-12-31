@@ -92,6 +92,37 @@ cargo build --locked --release
 
 The base build includes all three Wasm examples. The [native SDK](sdk/README.md) and peer experiments build separately. Only the Duet experiment needs Go.
 
+## Build and install on macOS
+
+Genesis includes a native macOS port (Apple Silicon and Intel via Universal 2, Metal rendering through GPUI, native application menus, traffic-light window controls, Command shortcuts, and standard macOS Application Support storage).
+
+### Build from source
+
+Install Xcode Command Line Tools and Rust (`rustup target add x86_64-apple-darwin` for Universal 2):
+
+```bash
+git clone https://github.com/mojomast/iarsee.git
+cd iarsee
+cargo build --locked --release
+./target/release/iarsee
+```
+
+To build the Universal 2 `.app` bundle, drag-to-Applications `.dmg`, `.zip`, notices, and SHA-256 checksums:
+
+```bash
+python3 build_macos.py --arch universal
+python3 package_macos.py --arch universal
+```
+
+### macOS paths, shortcuts, and signing status
+
+- **Storage:** SQLite history and preferences live in `~/Library/Application Support/iarsee/` (override with `IARSEE_DATA_DIR`); optional user themes live in `~/Library/Application Support/iarsee/themes/`.
+- **Shortcuts:** `⌘K` command palette, `⌘,` settings, `⌘F` search, `⌘N` connect to network, `⌘\` split pane, `⌘Q` quit, `⌘H` hide, `⌘W` close window, `⌘M` minimize, `⌃⌘F` fullscreen.
+- **Native plugins:** Pass `--native-app` with the absolute path to a trusted macOS executable (for example, `/Applications/iarsee.app/Contents/Resources/plugins/poll/poll`).
+- **Signing & notarization:** Preview builds packaged without an Apple Developer ID certificate are **ad-hoc signed** (`codesign --sign -`) and are **not notarized**. Do not disable Gatekeeper. If macOS blocks a downloaded ad-hoc preview, build locally from source or use a Developer ID–signed and notarized release (`python3 package_macos.py --sign-identity "Developer ID Application: ..."`).
+
+![iarsee on macOS](docs/screenshots/macos/workspace.png)
+
 ## Roadmap
 
 | Stage | Focus |

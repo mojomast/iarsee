@@ -321,13 +321,15 @@ impl Manifest {
             .strip_suffix(".wasm")
             .or_else(|| manifest.component.strip_suffix(".wat"))
             .or_else(|| {
-                manifest
-                    .component
-                    .strip_suffix(".exe")
-                    .filter(|_| manifest.version == 3)
+                if manifest.version != 3 {
+                    return None;
+                }
+                manifest.component.strip_suffix(".exe").or_else(|| {
+                    (!manifest.component.contains('.')).then_some(manifest.component.as_str())
+                })
             });
         if !stem.is_some_and(valid_id) {
-            return Err("Expected a local .wasm, .wat or v3 .exe filename".into());
+            return Err("Expected a local .wasm, .wat or v3 native executable filename".into());
         }
         Ok(manifest)
     }
@@ -571,7 +573,7 @@ fn run_worker(
             return;
         }
     };
-    let packages = discover(Path::new("plugins"), &notify);
+    let packages = discover(&crate::platform::plugins_dir(), &notify);
     let mut enabled = BTreeMap::<String, Plugin>::new();
     let publish = |enabled: &BTreeMap<String, Plugin>| {
         let entries = packages

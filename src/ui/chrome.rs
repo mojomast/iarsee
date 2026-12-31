@@ -1,4 +1,5 @@
 use super::*;
+use gpui_kit::base::InteractiveElementExt;
 use std::sync::{Arc, LazyLock};
 
 static WORDMARK: LazyLock<Arc<RenderImage>> = LazyLock::new(|| {
@@ -14,7 +15,8 @@ static WORDMARK: LazyLock<Arc<RenderImage>> = LazyLock::new(|| {
 
 macro_rules! symbols {
     ($($key:ident: $file:literal),+ $(,)?) => {
-        #[derive(Clone,Copy)]
+        #[derive(Clone, Copy)]
+        #[cfg_attr(target_os = "macos", allow(dead_code))]
         pub(super) enum Glyph { $($key),+ }
 
         fn vector(glyph:Glyph,size:f32,color:u32)->Icon {
@@ -100,29 +102,45 @@ impl Menu {
     pub(super) fn items(self) -> Vec<(Glyph, &'static str, &'static str, Choice)> {
         use Choice::{Open, Run};
         use Glyph::*;
+        let mac = crate::platform::IS_MACOS;
         match self {
             Menu::Iarsee => vec![
                 (
                     Radio,
                     "Connect to network",
-                    "Ctrl N",
+                    if mac { "⌘N" } else { "Ctrl N" },
                     Open(Overlay::Connect),
                 ),
                 (
                     SquareTerminal,
                     "Command palette",
-                    "Ctrl K",
+                    if mac { "⌘K" } else { "Ctrl K" },
                     Open(Overlay::Palette),
                 ),
                 (Puzzle, "Extensions", "/plugin", Open(Overlay::Plugins)),
                 (LayoutGrid, "App demos", "/demos", Open(Overlay::Demos)),
-                (Settings2, "Settings", "Ctrl ,", Open(Overlay::Settings)),
+                (
+                    Settings2,
+                    "Settings",
+                    if mac { "⌘," } else { "Ctrl ," },
+                    Open(Overlay::Settings),
+                ),
                 (MessagesSquare, "Command help", "/help", Run("/help".into())),
                 (Mark, "About iarsee", "F1", Open(Overlay::About)),
             ],
             Menu::Chat => vec![
-                (Hash, "Join channel", "Ctrl T", Open(Overlay::Join)),
-                (Search, "Search messages", "Ctrl F", Open(Overlay::Search)),
+                (
+                    Hash,
+                    "Join channel",
+                    if mac { "⌘T" } else { "Ctrl T" },
+                    Open(Overlay::Join),
+                ),
+                (
+                    Search,
+                    "Search messages",
+                    if mac { "⌘F" } else { "Ctrl F" },
+                    Open(Overlay::Search),
+                ),
                 (
                     MessagesSquare,
                     "Recent history",
@@ -132,13 +150,18 @@ impl Menu {
                 (
                     ChevronRight,
                     "Next conversation",
-                    "Ctrl Tab",
+                    if mac { "⌃Tab" } else { "Ctrl Tab" },
                     Run("/next".into()),
                 ),
                 (X, "Close conversation", "/close", Run("/close".into())),
             ],
             Menu::View => vec![
-                (Columns2, "Toggle split", "Ctrl \\", Run("/split".into())),
+                (
+                    Columns2,
+                    "Toggle split",
+                    if mac { "⌘\\" } else { "Ctrl \\" },
+                    Run("/split".into()),
+                ),
                 (LayoutGrid, "Float or dock", "/float", Choice::Float),
                 (Users, "Toggle members", "/users", Run("/users".into())),
                 (Palette, "Theme gallery", "/theme", Open(Overlay::Themes)),
@@ -155,8 +178,20 @@ impl Menu {
 }
 
 impl Iarsee {
+    fn traffic_light_inset(fullscreen: bool) -> f32 {
+        if crate::platform::IS_MACOS && !fullscreen {
+            78.
+        } else if crate::platform::IS_MACOS {
+            8.
+        } else {
+            0.
+        }
+    }
+
     pub(super) fn title(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
         let t = &self.ws.theme;
+        let left_inset = Self::traffic_light_inset(window.is_fullscreen());
+        #[cfg(not(target_os = "macos"))]
         let control = |id: &'static str, g: Glyph, area: WindowControlArea| {
             let bg = if id == "exit" { t.danger } else { t.secondary };
             row()
@@ -180,11 +215,13 @@ impl Iarsee {
                     s.bg(rgb(t.raised)).border_b_1().border_color(rgb(t.accent))
                 })
         };
-        row()
+        #[cfg_attr(target_os = "macos", allow(unused_mut))]
+        let mut bar = row()
             .w_full()
             .h(px(self.metric(34., 39.)))
             .flex_none()
             .bg(rgb(t.bg))
+            .when(left_inset > 0., |r| r.pl(px(left_inset)))
             .child(
                 menu("iarsee-menu", Menu::Iarsee, 100.)
                     .child(img(WORDMARK.clone()).w(px(76.)).h(px(21.)))
@@ -206,14 +243,45 @@ impl Iarsee {
                     .text_size(px(12.))
                     .child(self.icon(Glyph::SquareTerminal, 14., t.secondary))
                     .child(div().flex_1().child("Jump or run…"))
-                    .child(self.display("CTRL K", t.muted, 10.)),
+                    .child(self.display(
+                        if crate::platform::IS_MACOS {
+                            "⌘K"
+                        } else {
+                            "CTRL K"
+                        },
+                        t.muted,
+                        10.,
+                    )),
             )
             .child(
                 row()
+                    .id("titlebar-drag")
                     .h_full()
                     .flex_1()
                     .justify_center()
                     .window_control_area(WindowControlArea::Drag)
+                    .when(crate::platform::IS_MACOS, |r| {
+                        r.on_double_click(|_, w, _| w.titlebar_double_click())
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, w, _| {
+                                    if !w.default_prevented() {
+                                        this.titlebar_drag = true;
+                                    }
+                                }),
+                            )
+                            .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, w, cx| {
+                                if e.pressed_button != Some(MouseButton::Left) {
+                                    this.titlebar_drag = false;
+                                    return;
+                                }
+                                if this.titlebar_drag {
+                                    this.titlebar_drag = false;
+                                    cx.stop_active_drag(w);
+                                    w.start_window_move();
+                                }
+                            }))
+                    })
                     .gap(px(3.))
                     .children(
                         [5., 8., 11., 8., 5.].map(|v| div().w(px(1.)).h(px(v)).bg(rgb(t.border))),
@@ -223,34 +291,47 @@ impl Iarsee {
                 row()
                     .gap(px(2.))
                     .px_1()
+                    .when(crate::platform::IS_MACOS, |r| r.mr_2())
                     .bg(rgb(t.surface))
                     .child(self.button("float", Glyph::LayoutGrid, Choice::Float, cx))
                     .child(self.button("split", Glyph::Columns2, Choice::Run("/split".into()), cx))
                     .child(div().w(px(1.)).h(px(13.)).bg(rgb(t.border)))
                     .child(self.button("find", Glyph::Search, Choice::Open(Overlay::Search), cx))
                     .child(self.button("users", Glyph::Users, Choice::Run("/users".into()), cx)),
-            )
-            .child(div().mx_2().h(px(16.)).w(px(1.)).bg(rgb(t.border)))
-            .child(control("min", Glyph::Min, WindowControlArea::Min))
-            .child(control(
-                "max",
-                if window.is_maximized() {
-                    Glyph::Restore
-                } else {
-                    Glyph::Max
-                },
-                WindowControlArea::Max,
-            ))
-            .child(control("exit", Glyph::X, WindowControlArea::Close))
+            );
+        #[cfg(not(target_os = "macos"))]
+        {
+            bar = bar
+                .child(div().mx_2().h(px(16.)).w(px(1.)).bg(rgb(t.border)))
+                .child(control("min", Glyph::Min, WindowControlArea::Min))
+                .child(control(
+                    "max",
+                    if window.is_maximized() {
+                        Glyph::Restore
+                    } else {
+                        Glyph::Max
+                    },
+                    WindowControlArea::Max,
+                ))
+                .child(control("exit", Glyph::X, WindowControlArea::Close));
+        }
+        bar
     }
 
-    pub(super) fn dropdown(&self, m: Menu, cx: &Context<Self>) -> impl IntoElement {
+    pub(super) fn dropdown(
+        &self,
+        m: Menu,
+        fullscreen: bool,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
         let t = &self.ws.theme;
-        let offset = match m {
-            Menu::Iarsee => 4.,
-            Menu::Chat => 100.,
-            Menu::View => 145.,
-        };
+        let base = Self::traffic_light_inset(fullscreen);
+        let offset = base
+            + match m {
+                Menu::Iarsee => 4.,
+                Menu::Chat => 100.,
+                Menu::View => 145.,
+            };
         div()
             .absolute()
             .inset_0()

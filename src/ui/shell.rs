@@ -615,10 +615,83 @@ impl Render for Iarsee {
             .text_size(px(self.metric(12., 14.)))
             .text_color(rgb(t.text))
             .capture_key_down(cx.listener(Self::key))
+            .on_action(cx.listener(|this, _: &menu_actions::About, w, cx| {
+                this.act(Choice::Open(Overlay::About), w, cx);
+            }))
+            .on_action(cx.listener(|this, _: &menu_actions::Settings, w, cx| {
+                this.act(Choice::Open(Overlay::Settings), w, cx);
+            }))
+            .on_action(cx.listener(|this, _: &menu_actions::Connect, w, cx| {
+                this.act(Choice::Open(Overlay::Connect), w, cx);
+            }))
+            .on_action(cx.listener(|this, _: &menu_actions::Join, w, cx| {
+                this.act(Choice::Open(Overlay::Join), w, cx);
+            }))
+            .on_action(
+                cx.listener(|this, _: &menu_actions::CloseConversation, w, cx| {
+                    this.act(Choice::Run("/close".into()), w, cx);
+                }),
+            )
+            .on_action(cx.listener(|_, _: &menu_actions::CloseWindow, w, _| {
+                w.remove_window();
+            }))
+            .on_action(cx.listener(|this, _: &menu_actions::Search, w, cx| {
+                this.act(Choice::Open(Overlay::Search), w, cx);
+            }))
+            .on_action(cx.listener(|this, _: &menu_actions::Palette, w, cx| {
+                this.act(Choice::Open(Overlay::Palette), w, cx);
+            }))
+            .on_action(cx.listener(|this, _: &menu_actions::ToggleSplit, w, cx| {
+                this.act(Choice::Run("/split".into()), w, cx);
+            }))
+            .on_action(cx.listener(|this, _: &menu_actions::FloatOrDock, w, cx| {
+                this.act(Choice::Float, w, cx);
+            }))
+            .on_action(cx.listener(|this, _: &menu_actions::ToggleMembers, w, cx| {
+                this.act(Choice::Run("/users".into()), w, cx);
+            }))
+            .on_action(cx.listener(|this, _: &menu_actions::Themes, w, cx| {
+                this.act(Choice::Open(Overlay::Themes), w, cx);
+            }))
+            .on_action(cx.listener(|this, _: &menu_actions::Appearance, w, cx| {
+                this.act(Choice::Open(Overlay::Appearance), w, cx);
+            }))
+            .on_action(cx.listener(|this, _: &menu_actions::ToggleCompact, w, cx| {
+                this.act(Choice::Density, w, cx);
+            }))
+            .on_action(cx.listener(|_, _: &menu_actions::ToggleFullscreen, w, _| {
+                w.toggle_fullscreen();
+            }))
+            .on_action(cx.listener(|_, _: &menu_actions::Minimize, w, _| {
+                w.minimize_window();
+            }))
+            .on_action(cx.listener(|_, _: &menu_actions::Zoom, w, _| {
+                w.zoom_window();
+            }))
+            .on_action(
+                cx.listener(|this, _: &menu_actions::NextConversation, w, cx| {
+                    this.act(Choice::Run("/next".into()), w, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &menu_actions::PrevConversation, w, cx| {
+                    this.act(Choice::Run("/prev".into()), w, cx);
+                }),
+            )
+            .on_action(cx.listener(|this, _: &menu_actions::CommandHelp, w, cx| {
+                this.act(Choice::Run("/help".into()), w, cx);
+            }))
+            .on_action(cx.listener(|this, _: &menu_actions::Demos, w, cx| {
+                this.act(Choice::Open(Overlay::Demos), w, cx);
+            }))
+            .on_action(cx.listener(|this, _: &menu_actions::Plugins, w, cx| {
+                this.act(Choice::Open(Overlay::Plugins), w, cx);
+            }))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _, _, _| {
                     this.resizing = false;
+                    this.titlebar_drag = false;
                     if let Some(f) = &mut this.floating {
                         f.drag = None;
                     }
@@ -677,7 +750,7 @@ impl Render for Iarsee {
             )
             .child(self.switchbar(cx));
         if let Some(menu) = self.menu {
-            app = app.child(self.dropdown(menu, cx));
+            app = app.child(self.dropdown(menu, window.is_fullscreen(), cx));
         }
         if self.overlay.is_some() || self.ws.results.is_some() {
             let layer = row()

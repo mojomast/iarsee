@@ -112,7 +112,7 @@ impl Iarsee {
             .animate_about(cx)
             .then(|| self.genesis.elapsed().as_secs_f32());
         let button = |id, text: &'static str, choice| {
-            self.tap(id, choice, cx)
+            self.tap_plain(id, choice, cx)
                 .h(px(29.))
                 .px_3()
                 .border_1()
@@ -157,7 +157,7 @@ impl Iarsee {
                 .child(
                     div()
                         .text_color(rgb(LILAC))
-                        .child("An IRC client for Windows. Made for the people behind the nicks."),
+                        .child(crate::platform::about_tagline()),
                 )
         };
         col()
@@ -192,7 +192,7 @@ impl Iarsee {
                     })
                     .child(div().flex_1())
                     .child(
-                        self.tap("about-close", Choice::Close, cx)
+                        self.tap_plain("about-close", Choice::Close, cx)
                             .h(px(29.))
                             .px_4()
                             .bg(rgb(MINT))

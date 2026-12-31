@@ -37,7 +37,9 @@ pub struct Spec {
 
 impl Spec {
     pub(super) fn new(path: &Path, permissions: &[Permission]) -> Self {
-        let native = path.extension().is_some_and(|ext| ext == "exe");
+        let native = !path
+            .extension()
+            .is_some_and(|ext| ext == "wasm" || ext == "wat");
         let approved = !native || native_path(path).is_ok();
         Self {
             path: path.into(),
@@ -55,7 +57,7 @@ impl Spec {
 
 // Never infer native authorization from a manifest, a chat message or a stored preference.
 fn native_path(path: &Path) -> Result<PathBuf> {
-    let denied = "Native app locked. Pass --native-app and the absolute path of the trusted .exe.";
+    let denied = crate::platform::native_denied_message();
     let absolute = std::path::absolute(path).map_err(|_| denied)?;
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
     if !args
@@ -69,7 +71,7 @@ fn native_path(path: &Path) -> Result<PathBuf> {
             return Err(denied.into());
         }
     }
-    if !absolute.is_file() {
+    if !crate::platform::is_executable_file(&absolute) {
         return Err(denied.into());
     }
     Ok(absolute)
@@ -459,6 +461,12 @@ mod tests {
         }
         let spec = Spec::new(Path::new("plugins/poll/poll.exe"), &[Permission::Read]);
         assert!(spec.native && !spec.approved);
+        let mac_spec = Spec::new(Path::new("plugins/poll/poll"), &[Permission::Read]);
+        assert!(mac_spec.native && !mac_spec.approved);
+        let mac_manifest = manifest.replace("pulse.wat", "pulse");
+        assert!(Manifest::parse(&mac_manifest, "pulse").is_ok());
+        let bad_ext = manifest.replace("pulse.wat", "pulse.sh");
+        assert!(Manifest::parse(&bad_ext, "pulse").is_err());
     }
 
     #[test]

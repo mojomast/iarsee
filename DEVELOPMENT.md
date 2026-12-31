@@ -135,6 +135,28 @@ panes keep their own scroll positions, and Escape returns focus to the
 composer. Test a reviewed draft with an empty composer and an existing draft.
 Keep fixtures fictional; never publish live chat screenshots or `data/`.
 
+## macOS build and packaging
+
+Platform-specific paths, modifiers, and OS boundaries live in `src/platform.rs`. On macOS:
+
+- Resources resolve from `Contents/Resources/` inside `iarsee.app` (falling back to the executable directory and working directory when running from Cargo).
+- SQLite data lives in `~/Library/Application Support/iarsee/iarsee.sqlite3` (overridable via `IARSEE_DATA_DIR`).
+- Native application menus (`iarsee`, `File`, `Edit`, `View`, `Window`, `Help`) and `QuitMode::Default` with Dock reopen handling are installed in `src/main.rs`.
+- Native traffic-light controls replace custom caption buttons; title-bar double-click and drag use GPUI's native macOS window APIs.
+- Hardened Runtime entitlements (`macos/entitlements.plist`) request only `com.apple.security.cs.allow-jit` (for Wasmtime Cranelift JIT) and `com.apple.security.network.client` (for IRC/TLS).
+
+To build and package Universal 2 (`arm64` + `x86_64`) release artifacts on macOS:
+
+```bash
+rustup target add aarch64-apple-darwin x86_64-apple-darwin
+python3 build_macos.py --arch universal
+python3 package_macos.py --arch universal
+```
+
+Use `--arch arm64` or `--arch x86_64` for single-architecture builds, and `--sign-identity "<Developer ID Application: ...>"` when signing with an Apple Developer ID certificate. Without `--sign-identity`, `package_macos.py` produces an ad-hoc-signed development preview and verifies it with `codesign --verify --deep --strict`.
+
+macOS screenshots in `docs/screenshots/macos/` were captured on macOS 26.6.2 (build 25G83), Apple Silicon (`arm64`), running the Universal 2 `iarsee.app` bundle at 1600×1200 display resolution.
+
 ## Rebuild artwork
 
 Generated artwork and fonts are checked in. With Pillow, NumPy and SciPy,
