@@ -674,7 +674,9 @@ fn run_worker(
         && user_dir != primary
         && user_dir.is_dir()
     {
-        packages.extend(discover(&user_dir, &notify));
+        for (id, pkg) in discover(&user_dir, &notify) {
+            packages.entry(id).or_insert(pkg);
+        }
     }
     let mut enabled = BTreeMap::<String, wasm_worker::Worker>::new();
     let publish = |enabled: &BTreeMap<String, wasm_worker::Worker>| {

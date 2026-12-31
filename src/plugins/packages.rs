@@ -314,6 +314,14 @@ fn install_lock(state: &Path) -> Result<File, String> {
 
 pub(crate) fn install(source: &Path, trusted_key: &str) -> Result<String, String> {
     let dest = crate::platform::writable_plugins_dir();
+    let primary = crate::platform::plugins_dir();
+    if dest != primary {
+        let src = local_dir(source)?;
+        let content = read_content(&src, None)?;
+        if primary.join(&content.manifest.id).exists() {
+            return Err("Cannot replace a bundled or developer plugin package.".into());
+        }
+    }
     if let Some(parent) = dest.parent()
         && !parent.as_os_str().is_empty()
     {
