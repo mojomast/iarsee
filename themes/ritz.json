@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "name": "Ritz",
+  "bg": "#0A1119",
+  "surface": "#101D27",
+  "raised": "#192D35",
+  "border": "#37504F",
+  "text": "#F6E9D1",
+  "muted": "#A9BDB4",
+  "accent": "#F2C475",
+  "secondary": "#63C8BD",
+  "danger": "#F39381",
+  "warning": "#F2C475",
+  "nicks": ["#F2C475", "#63C8BD", "#EBA493", "#A8CDEA", "#D9B8DB", "#C5D69A", "#E9D7A6", "#91D6CC"],
+  "font_size": 14,
+  "radius": 7,
+  "motion_ms": 180,
+  "artwork": "ritz"
+}

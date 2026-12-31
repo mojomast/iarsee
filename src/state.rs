@@ -4,6 +4,7 @@ use crate::model::{Buffer, Kind, Line, NetEvent, Session, Wire};
 
 const STATUS: usize = 0;
 const HISTORY_BATCH: &str = "\0history:";
+const MAX_HISTORY_BATCHES: usize = 32;
 const NAMES_REPLY: &str = "\0names:";
 
 impl Session {
@@ -61,7 +62,6 @@ impl Session {
         matches!(wire.command.as_str(), "PRIVMSG" | "NOTICE")
             && !wire.prefix.is_empty()
             && !wire.tags.contains_key("batch")
-            && self.history_target(wire).is_none()
             && !same(source(&wire.prefix), &self.nick, self.mapping())
     }
 
@@ -96,13 +96,26 @@ impl Session {
                 )
             }
             NetEvent::Message(wire) => {
-                let history = self.history_target(&wire).map(str::to_owned);
                 let from_self = !wire.prefix.is_empty()
                     && same(source(&wire.prefix), &self.nick, self.mapping());
-                (
-                    self.message(&wire, history.as_deref()),
-                    history.is_none() && !from_self,
-                )
+                if wire.command == "BATCH" {
+                    self.history_batch(&wire);
+                    (Vec::new(), false)
+                } else if wire.tags.contains_key("batch") {
+                    let history = self.history_target(&wire);
+                    let mut lines =
+                        if history.is_some_and(|target| self.history_chat(&wire, target)) {
+                            self.chat(&wire, false)
+                        } else {
+                            Vec::new()
+                        };
+                    for (_, line) in &mut lines {
+                        line.highlight = false;
+                    }
+                    (lines, false)
+                } else {
+                    (self.message(&wire), !from_self)
+                }
             }
         };
         if eligible && !highlights.is_empty() {
@@ -120,7 +133,7 @@ impl Session {
     }
 
     pub fn echo(&mut self, wire: Wire, active: Option<usize>) -> Vec<(usize, Line)> {
-        let lines = self.chat(&wire, true, "");
+        let lines = self.chat(&wire, true);
         self.append(lines, active, false)
     }
 
@@ -146,14 +159,26 @@ impl Session {
             .map_or("rfc1459", String::as_str)
     }
 
+    pub(crate) fn casefold(&self, name: &str) -> String {
+        name.chars().map(|ch| fold(ch, self.mapping())).collect()
+    }
+
+    pub(crate) fn same_name(&self, a: &str, b: &str) -> bool {
+        same(a, b, self.mapping())
+    }
+
+    pub(crate) fn member_nick<'a>(&self, user: &'a str) -> &'a str {
+        user_parts(user, self.prefixes().1).1
+    }
+
     pub fn is_own_join(&self, msg: &Wire) -> bool {
         msg.command == "JOIN"
-            && self.history_target(msg).is_none()
+            && !msg.tags.contains_key("batch")
             && same(source(&msg.prefix), &self.nick, self.mapping())
     }
 
     pub fn departed_channel(&self, msg: &Wire) -> Option<usize> {
-        if self.history_target(msg).is_some() {
+        if msg.tags.contains_key("batch") {
             return None;
         }
         let nick = match msg.command.as_str() {
@@ -231,10 +256,89 @@ impl Session {
         wire.tags
             .get("batch")
             .and_then(|id| self.support.get(&format!("{HISTORY_BATCH}{id}")))
-            .map(String::as_str)
+            .and_then(|batch| batch.split_once('\0'))
+            .map(|(_, target)| target)
     }
 
-    fn chat(&mut self, wire: &Wire, outgoing: bool, history_target: &str) -> Vec<(usize, Line)> {
+    fn history_batch(&mut self, wire: &Wire) {
+        let Some(marker) = wire.params.first() else {
+            return;
+        };
+        let id = marker.get(1..).unwrap_or_default();
+        if id.is_empty() || id.len() > 80 || id.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
+            return;
+        }
+        let key = format!("{HISTORY_BATCH}{id}");
+        if marker.starts_with('-') {
+            let mut closed = vec![id.to_owned()];
+            while let Some(parent) = closed.pop() {
+                self.support.remove(&format!("{HISTORY_BATCH}{parent}"));
+                closed.extend(self.support.iter().filter_map(|(key, value)| {
+                    let child = key.strip_prefix(HISTORY_BATCH)?;
+                    let (owner, _) = value.split_once('\0')?;
+                    (owner == parent).then(|| child.to_owned())
+                }));
+            }
+            return;
+        }
+        if !marker.starts_with('+')
+            || self.support.contains_key(&key)
+            || self
+                .support
+                .keys()
+                .filter(|key| key.starts_with(HISTORY_BATCH))
+                .count()
+                >= MAX_HISTORY_BATCHES
+        {
+            return;
+        }
+        let parent = wire.tags.get("batch").map_or("", String::as_str);
+        let target = if !parent.is_empty() {
+            let Some(target) = self.history_target(wire) else {
+                return;
+            };
+            target
+        } else {
+            let kind = wire.params.get(1).map_or("", String::as_str);
+            let target = wire.params.get(2).map_or("", String::as_str);
+            match kind {
+                "chathistory" | "draft/chathistory" if !target.is_empty() => target,
+                "znc.in/playback" if target == "*" => "",
+                "znc.in/playback" => target,
+                _ => return,
+            }
+        };
+        if !target.contains([',', '\0']) && !target.chars().any(char::is_whitespace) {
+            self.support.insert(key, format!("{parent}\0{target}"));
+        }
+    }
+
+    fn history_chat(&self, wire: &Wire, destination: &str) -> bool {
+        if !matches!(wire.command.as_str(), "PRIVMSG" | "NOTICE") || wire.prefix.is_empty() {
+            return false;
+        }
+        let Some(target) = wire
+            .params
+            .first()
+            .filter(|target| !target.is_empty() && !target.contains(','))
+        else {
+            return false;
+        };
+        let sender = source(&wire.prefix);
+        let conversation = if let Some(channel) = self.channel_target(target) {
+            channel
+        } else if self.same_name(sender, &self.nick) {
+            target
+        } else if self.same_name(target, &self.nick) {
+            sender
+        } else {
+            return false;
+        };
+        destination.is_empty() || self.same_name(destination, conversation)
+    }
+
+    fn chat(&mut self, wire: &Wire, outgoing: bool) -> Vec<(usize, Line)> {
         let mut kind = if wire.command.eq_ignore_ascii_case("NOTICE") {
             Kind::Notice
         } else if wire.command.eq_ignore_ascii_case("PRIVMSG") {
@@ -272,9 +376,7 @@ impl Session {
                 || (!nick.contains('.') && !nick.eq_ignore_ascii_case("localhost")));
         let mut lines = Vec::new();
         for target in targets.split(',').filter(|target| !target.is_empty()) {
-            let index = if !history_target.is_empty() {
-                self.ensure(history_target)
-            } else if let Some(channel) = self.channel_target(target) {
+            let index = if let Some(channel) = self.channel_target(target) {
                 self.ensure(channel)
             } else if outgoing || from_self {
                 self.ensure(target)
@@ -296,47 +398,23 @@ impl Session {
         lines
     }
 
-    fn message(&mut self, wire: &Wire, history_target: Option<&str>) -> Vec<(usize, Line)> {
+    fn message(&mut self, wire: &Wire) -> Vec<(usize, Line)> {
         let command = wire.command.to_ascii_uppercase();
         let nick = source(&wire.prefix);
         let params = &wire.params;
         let first = params.first().map_or("", String::as_str);
         let second = params.get(1).map_or("", String::as_str);
         let own = !nick.is_empty() && same(nick, &self.nick, self.mapping());
-        let history = history_target.is_some();
-        let destination = history_target.unwrap_or("");
         let event = |index, text| (index, make_line(Some(wire), nick, text, Kind::Event));
         match command.as_str() {
-            "PRIVMSG" | "NOTICE" => self.chat(wire, false, destination),
-            "BATCH" => {
-                // Keep transient protocol bookkeeping separate from the uppercase ISUPPORT keys.
-                if let Some(id) = first.strip_prefix('+') {
-                    if history
-                        || matches!(
-                            second,
-                            "chathistory" | "draft/chathistory" | "znc.in/playback"
-                        )
-                    {
-                        let target = if history {
-                            destination
-                        } else {
-                            params.get(2).map_or("", String::as_str)
-                        };
-                        self.support
-                            .insert(format!("{HISTORY_BATCH}{id}"), target.into());
-                    }
-                } else if let Some(id) = first.strip_prefix('-') {
-                    self.support.remove(&format!("{HISTORY_BATCH}{id}"));
-                }
-                Vec::new()
-            }
-            "001" if !history => {
+            "PRIVMSG" | "NOTICE" => self.chat(wire, false),
+            "001" => {
                 if !first.is_empty() {
                     self.nick = first.into();
                 }
                 vec![event(STATUS, params.get(1..).unwrap_or_default().join(" "))]
             }
-            "005" if !history => {
+            "005" => {
                 for token in params
                     .iter()
                     .skip(1)
@@ -351,39 +429,32 @@ impl Session {
                 }
                 Vec::new()
             }
-            "353" | "366" if !history => {
+            "353" | "366" => {
                 self.names(command.as_str(), params);
                 Vec::new()
             }
             "JOIN" if !first.is_empty() => {
                 let index = self.ensure(first);
-                if !history {
-                    if own {
-                        self.buffers[index].users.clear();
-                        self.buffers[index].topic.clear();
-                        self.support.remove(&format!("{NAMES_REPLY}{index}"));
-                    }
-                    self.upsert_user(index, nick);
+                if own {
+                    self.buffers[index].users.clear();
+                    self.buffers[index].topic.clear();
+                    self.support.remove(&format!("{NAMES_REPLY}{index}"));
                 }
+                self.upsert_user(index, nick);
                 vec![event(index, format!("{nick} joined {first}"))]
             }
             "PART" | "KICK" if !first.is_empty() => {
                 let is_kick = command == "KICK";
                 let target = if is_kick { second } else { nick };
                 let reason = params.get(if is_kick { 2 } else { 1 }).map(String::as_str);
-                let Some(index) = self
-                    .find(first)
-                    .or_else(|| history.then(|| self.ensure(first)))
-                else {
+                let Some(index) = self.find(first) else {
                     return Vec::new();
                 };
-                if !history {
-                    if same(target, &self.nick, self.mapping()) {
-                        self.buffers[index].users.clear();
-                        self.support.remove(&format!("{NAMES_REPLY}{index}"));
-                    } else {
-                        self.remove_user(index, target);
-                    }
+                if same(target, &self.nick, self.mapping()) {
+                    self.buffers[index].users.clear();
+                    self.support.remove(&format!("{NAMES_REPLY}{index}"));
+                } else {
+                    self.remove_user(index, target);
                 }
                 let text = if is_kick {
                     format!("{nick} kicked {target} from {first}")
@@ -395,17 +466,14 @@ impl Session {
             "QUIT" | "NICK" => {
                 let rename = command == "NICK";
                 let mut indexes = Vec::new();
-                if !destination.is_empty() {
-                    indexes.push(self.ensure(destination));
-                }
-                for index in (1..self.buffers.len()).filter(|_| destination.is_empty()) {
+                for index in 1..self.buffers.len() {
                     let query = self.channel_target(&self.buffers[index].name).is_none()
                         && same(&self.buffers[index].name, nick, self.mapping());
-                    let user = self.remove_or_locate_user(index, nick, history);
+                    let user = self.remove_user(index, nick);
                     if user.is_none() && !query {
                         continue;
                     }
-                    if rename && !history && !first.is_empty() {
+                    if rename && !first.is_empty() {
                         if let Some(user) = user {
                             let (prefix, _) = user_parts(&user, self.prefixes().1);
                             self.upsert_user(index, &format!("{prefix}{first}"));
@@ -416,7 +484,7 @@ impl Session {
                     }
                     indexes.push(index);
                 }
-                if rename && own && !history && !first.is_empty() {
+                if rename && own && !first.is_empty() {
                     self.nick = first.into();
                     if indexes.is_empty() {
                         indexes.push(STATUS);
@@ -442,9 +510,7 @@ impl Session {
                     return Vec::new();
                 }
                 let index = self.ensure(channel);
-                if !history {
-                    self.buffers[index].topic = topic.into();
-                }
+                self.buffers[index].topic = topic.into();
                 if command == "TOPIC" {
                     let text = if topic.is_empty() {
                         format!("{nick} cleared the topic")
@@ -460,7 +526,7 @@ impl Session {
                 let index = self
                     .channel_target(first)
                     .map_or(STATUS, |channel| self.ensure(channel));
-                if index != STATUS && !history {
+                if index != STATUS {
                     self.user_modes(index, second, params.get(2..).unwrap_or_default());
                 }
                 vec![event(index, format!("Mode: {}", params.join(" ")))]
@@ -486,7 +552,16 @@ impl Session {
                     .map(String::as_str)
                     .collect::<Vec<_>>()
                     .join(" ");
-                vec![(STATUS, make_line(Some(wire), nick, text, kind))]
+                let line = make_line(Some(wire), nick, text, kind);
+                // These denials name the channel immediately after our nick.
+                // Keep Status intact and never create a tab from an error.
+                if matches!(command.as_str(), "404" | "442" | "482")
+                    && let Some(channel) = self.channel_target(second)
+                    && let Some(index) = self.find(channel)
+                {
+                    return vec![(STATUS, line.clone()), (index, line)];
+                }
+                vec![(STATUS, line)]
             }
             _ => Vec::new(),
         }
@@ -531,18 +606,9 @@ impl Session {
         }
     }
 
-    fn remove_user(&mut self, index: usize, nick: &str) {
-        self.remove_or_locate_user(index, nick, false);
-    }
-
-    fn remove_or_locate_user(&mut self, index: usize, nick: &str, history: bool) -> Option<String> {
+    fn remove_user(&mut self, index: usize, nick: &str) -> Option<String> {
         let position = self.user_position(index, nick)?;
-        let users = &mut self.buffers[index].users;
-        Some(if history {
-            users[position].clone()
-        } else {
-            users.remove(position)
-        })
+        Some(self.buffers[index].users.remove(position))
     }
 
     fn user_modes(&mut self, index: usize, modes: &str, args: &[String]) {
@@ -662,4 +728,85 @@ fn mentions(text: &str, nick: &str, mapping: &str) -> bool {
         && text
             .split(|c| !nick_character(c))
             .any(|word| same(word, nick, mapping))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn receive(session: &mut Session, line: &str) -> Vec<(usize, Line)> {
+        let wire = crate::network::parse(line).unwrap();
+        session.receive_highlights(NetEvent::Message(wire), None, &["alert".into()])
+    }
+
+    #[test]
+    fn channel_denials_also_reach_only_the_named_open_channel() {
+        let mut session = Session::new("network", "Me");
+        receive(&mut session, ":Me!u@h JOIN #dock");
+        receive(&mut session, ":Me!u@h JOIN #other");
+        let dock = session.find("#dock").unwrap();
+        for code in ["482", "404", "442"] {
+            let lines = receive(&mut session, &format!(":srv {code} Me #DOCK :Denied"));
+            assert_eq!(lines.len(), 2);
+            assert_eq!((lines[0].0, lines[1].0), (STATUS, dock));
+            assert!(lines.iter().all(|(_, line)| line.kind == Kind::Error));
+            assert_eq!(lines[1].1.text, "#DOCK Denied");
+        }
+        session.ensure("Guest");
+        for raw in [
+            ":srv 482 Me #unknown :Denied",
+            ":srv 482 Me Guest :Denied",
+            ":srv 481 Me :No privileges",
+        ] {
+            let lines = receive(&mut session, raw);
+            assert_eq!(lines.len(), 1);
+            assert_eq!(lines[0].0, STATUS);
+        }
+        assert!(session.find("#unknown").is_none());
+    }
+
+    #[test]
+    fn nested_replay_is_display_only_and_cannot_redirect_messages() {
+        let mut session = Session::new("network", "Me");
+        receive(&mut session, ":Me!u@h JOIN #safe");
+        receive(&mut session, ":friend!u@h JOIN #safe");
+        let index = session.find("#safe").unwrap();
+        let unread = session.buffers[index].unread;
+        let users = session.buffers[index].users.clone();
+        receive(&mut session, ":srv BATCH +outer chathistory #safe");
+        receive(&mut session, "@batch=outer :srv BATCH +inner another-type");
+        assert!(receive(&mut session, "@batch=inner :Me!u@h NICK Other").is_empty());
+        assert!(receive(&mut session, "@batch=inner :op!u@h KICK #safe Me :old").is_empty());
+        assert!(
+            receive(
+                &mut session,
+                "@batch=inner :friend!u@h PRIVMSG #else :alert"
+            )
+            .is_empty()
+        );
+        let lines = receive(
+            &mut session,
+            "@batch=inner :friend!u@h PRIVMSG #safe :alert Me",
+        );
+        assert_eq!(lines.len(), 1);
+        assert!(!lines[0].1.highlight);
+        assert_eq!(session.buffers[index].unread, unread);
+        assert_eq!(session.buffers[index].users, users);
+        assert_eq!(session.nick, "Me");
+        receive(&mut session, ":srv BATCH -outer");
+        assert!(receive(&mut session, "@batch=inner :friend!u@h PRIVMSG #safe :late").is_empty());
+        assert!(session.find("#else").is_none());
+    }
+
+    #[test]
+    fn history_tracking_is_bounded_and_clears_on_disconnect() {
+        let mut session = Session::new("network", "Me");
+        for i in 0..(MAX_HISTORY_BATCHES + 4) {
+            receive(&mut session, &format!(":srv BATCH +{i} chathistory #safe"));
+        }
+        assert_eq!(session.support.len(), MAX_HISTORY_BATCHES);
+        session.receive_highlights(NetEvent::Offline, None, &[]);
+        assert!(session.support.is_empty());
+        assert!(receive(&mut session, "@batch=0 :friend!u@h PRIVMSG #safe :old").is_empty());
+    }
 }

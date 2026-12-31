@@ -1,0 +1,11 @@
+{
+  "format": 1,
+  "releases": [
+    {
+      "id": "maple",
+      "revision": "07c67859d31a083304260e226604dd14ee849a3e",
+      "component_sha256": "bf65f5810f015a6756327bbdc2477759459a70e8d9b92928c553011734792098",
+      "screenshot_sha256": "d03cd77205d7dacd59a03df074bcdf7e268ff3c68015235151cecf7cb5d6320e"
+    }
+  ]
+}

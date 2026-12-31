@@ -19,12 +19,20 @@ use std::{collections::HashMap, time::Duration};
 
 mod about;
 mod app_window;
+mod avatars;
 mod catalog;
 mod channel;
 mod chat_window;
 mod chrome;
 mod contacts;
+mod desktop;
+mod directory;
+mod friends;
+mod links;
+mod navigation;
+use navigation::whois_target;
 pub(crate) mod layout;
+mod script_studio;
 mod widgets;
 use chrome::{Glyph, Menu};
 mod connection;
@@ -64,6 +72,16 @@ pub mod menu_actions {
             PrevConversation,
             CommandHelp,
             Demos,
+            Directory,
+            Friends,
+            Contacts,
+            Links,
+            Desktop,
+            Avatars,
+            Shortcuts,
+            NextUnread,
+            Marketplace,
+            ScriptStudio,
             Plugins
         ]
     );
@@ -84,6 +102,14 @@ enum Overlay {
     Plugins,
     Catalog,
     Peers,
+    Directory,
+    Friends,
+    Studio,
+    Desktop,
+    Avatars,
+    Links,
+    Shortcuts,
+    Unread,
     Demos,
     Review,
     LocalApp,
@@ -109,6 +135,17 @@ enum Choice {
     PopApp,
     PopChat,
     Peer(contacts::Action),
+    Directory(directory::Action),
+    Friend(friends::Action),
+    Studio(script_studio::Action),
+    Desktop(desktop::Action),
+    Avatar(avatars::Action),
+    Link(links::Action),
+    NextUnread,
+    Bind(usize, bool),
+    ResetKeys,
+    Page(bool),
+    RefineSearch,
     ReloadApps,
     Widget(String, String),
     LoadProfile(usize),
@@ -151,6 +188,14 @@ struct Floating {
 
 pub struct Iarsee {
     ws: Workspace,
+    runtime: tokio::runtime::Handle,
+    directory: directory::Directory,
+    friends: friends::Friends,
+    studio: script_studio::Studio,
+    desktop: desktop::Desktop,
+    applied_theme: Option<u64>,
+    avatars: avatars::Avatars,
+    links: links::Links,
     catalog: catalog::Catalog,
     contacts: contacts::Contacts,
     art_frame: u64,
@@ -352,6 +397,11 @@ impl Iarsee {
                             cx.notify();
                         }
                         this.poll_contacts(window, cx);
+                        this.poll_friends(window, cx);
+                        if this.applied_theme != Some(this.ws.theme_revision) {
+                            this.desktop_restore(cx);
+                            this.applied_theme = Some(this.ws.theme_revision);
+                        }
                         if std::mem::take(&mut this.ws.flash) {
                             #[cfg(any(target_os = "linux", target_os = "macos"))]
                             crate::automation::notify_desktop();
@@ -390,6 +440,14 @@ impl Iarsee {
         .detach();
         Self {
             contacts: contacts::Contacts::new(&runtime, window, cx),
+            runtime: runtime.clone(),
+            directory: directory::Directory::new(window, cx),
+            friends: friends::Friends::new(window, cx),
+            studio: script_studio::Studio::new(window, cx),
+            desktop: desktop::Desktop::new(window, cx),
+            applied_theme: None,
+            avatars: avatars::Avatars::new(window, cx),
+            links: links::Links::new(window, cx),
             art_frame: 0,
             art_visible: false,
             catalog: catalog::Catalog::new(window, cx),
@@ -523,25 +581,44 @@ impl Iarsee {
         self.history_pos = self.history.len();
     }
 
+    fn leave_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.overlay {
+            Some(Overlay::Directory) => self.ws.channel.directory.clear(),
+            Some(Overlay::Friends) => self.friends.hide(window, cx),
+            Some(Overlay::Peers) => self.contacts.hide(window, cx),
+            Some(Overlay::Connect) => self.clear_password(window, cx),
+            Some(Overlay::Links) => self.links.cancel(),
+            _ => {}
+        }
+        self.ws.dismiss_results();
+    }
+
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.overlay == Some(Overlay::Peers) {
-            self.contacts.hide(window, cx);
-        }
-        if self.overlay == Some(Overlay::Connect) {
-            self.clear_password(window, cx);
-        }
-        self.ws.results = None;
+        self.leave_panel(window, cx);
         self.overlay = None;
         self.composer.update(cx, |s, cx| s.focus(window, cx));
     }
 
     fn open(&mut self, panel: Overlay, window: &mut Window, cx: &mut Context<Self>) {
-        if self.overlay == Some(Overlay::Peers) && panel != Overlay::Peers {
-            self.contacts.hide(window, cx);
+        self.open_panel(panel, None, window, cx);
+    }
+
+    fn show_whois(&mut self, nick: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Err(error) = commands::reject_invitation(nick) {
+            self.ws.alert = error;
+            return;
         }
-        if self.overlay == Some(Overlay::Connect) {
-            self.clear_password(window, cx);
-        }
+        self.open_panel(Overlay::Directory, Some(nick), window, cx);
+    }
+
+    fn open_panel(
+        &mut self,
+        panel: Overlay,
+        nick: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.leave_panel(window, cx);
         self.forget = None;
         if panel == Overlay::Connect {
             self.tls = true;
@@ -549,7 +626,6 @@ impl Iarsee {
                 field.update(cx, |s, cx| s.set_value("", window, cx));
             }
         }
-        self.ws.results = None;
         self.overlay = Some(panel);
         if panel == Overlay::About {
             self.reel = Default::default();
@@ -592,6 +668,18 @@ impl Iarsee {
             self.open_catalog(window, cx);
         } else if panel == Overlay::Peers {
             self.contacts.unread = false;
+        } else if panel == Overlay::Directory {
+            self.open_directory(nick, window, cx);
+        } else if panel == Overlay::Friends {
+            self.open_friends(window, cx);
+        } else if panel == Overlay::Studio {
+            self.open_studio(window, cx);
+        } else if panel == Overlay::Desktop {
+            self.open_desktop(window, cx);
+        } else if panel == Overlay::Avatars {
+            self.open_avatars(window, cx);
+        } else if panel == Overlay::Links {
+            self.open_links(window, cx);
         }
     }
 
@@ -607,6 +695,25 @@ impl Iarsee {
             }
             Choice::Dismiss => {}
             Choice::Peer(action) => self.peer_action(action, window, cx),
+            Choice::Directory(action) => self.directory_action(action, window, cx),
+            Choice::Friend(action) => self.friend_action(action, window, cx),
+            Choice::Studio(action) => self.studio_action(action, window, cx),
+            Choice::Desktop(action) => self.desktop_action(action, window, cx),
+            Choice::Avatar(action) => self.avatar_action(action, window, cx),
+            Choice::Link(action) => self.link_action(action, window, cx),
+            Choice::NextUnread => {
+                self.close(window, cx);
+                self.ws.next_unread();
+            }
+            Choice::Bind(slot, forward) => self.ws.change_binding(slot, forward),
+            Choice::ResetKeys => self.ws.reset_bindings(),
+            Choice::Page(older) => self.ws.search_page(older),
+            Choice::RefineSearch => {
+                let text = self.ws.search_text().to_owned();
+                self.open(Overlay::Search, window, cx);
+                self.prompt
+                    .update(cx, |s, cx| s.set_value(text, window, cx));
+            }
             Choice::PopChat => {
                 self.close(window, cx);
                 self.pop_chat(window, cx);
@@ -701,7 +808,9 @@ impl Iarsee {
             }
             Choice::Run(cmd) => {
                 self.close(window, cx);
-                if let Err(err) = self.ws.submit(&cmd) {
+                if let Some(nick) = whois_target(&cmd) {
+                    self.show_whois(nick, window, cx);
+                } else if let Err(err) = self.ws.submit(&cmd) {
                     self.ws.alert = err
                 }
             }
@@ -857,6 +966,14 @@ impl Iarsee {
                     "/plugin" | "/app" => Some(Overlay::Plugins),
                     "/catalog" => Some(Overlay::Catalog),
                     "/peers" => Some(Overlay::Peers),
+                    "/list" => Some(Overlay::Directory),
+                    "/studio" => Some(Overlay::Studio),
+                    "/desktop" => Some(Overlay::Desktop),
+                    "/avatars" => Some(Overlay::Avatars),
+                    "/friends" => Some(Overlay::Friends),
+                    "/links" => Some(Overlay::Links),
+                    "/keys" => Some(Overlay::Shortcuts),
+                    "/unread" => Some(Overlay::Unread),
                     "/demos" => Some(Overlay::Demos),
                     "/settings" => Some(Overlay::Settings),
                     "/about" => Some(Overlay::About),
@@ -864,7 +981,10 @@ impl Iarsee {
                     _ => None,
                 };
                 let app = app_command(&input);
-                let result = if let Some(id) = lower.strip_prefix("/demos ") {
+                let result = if let Some(nick) = whois_target(&input) {
+                    self.show_whois(nick, window, cx);
+                    Ok(())
+                } else if let Some(id) = lower.strip_prefix("/demos ") {
                     if self.ws.plugins.entries().iter().any(|e| e.id == id.trim()) {
                         self.act(Choice::Review(id.trim().into()), window, cx);
                         Ok(())
@@ -1024,6 +1144,17 @@ impl Iarsee {
                 Choice::Dismiss
             }
             _ if self.overlay.is_some() || self.ws.results.is_some() => return,
+            (false, "f2" | "f3" | "f4" | "f5" | "f6" | "f7" | "f8" | "f9")
+                if !k.modifiers.alt
+                    && !k.modifiers.shift
+                    && !k.modifiers.control
+                    && !k.modifiers.platform =>
+            {
+                let Some(action) = self.bound_key(key) else {
+                    return;
+                };
+                action
+            }
             (false, "up" | "down") => {
                 if self.history_pos == self.history.len() {
                     self.scratch = self.composer.read(cx).value().to_string();

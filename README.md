@@ -5,36 +5,63 @@
 <h1 align="center">iarsee</h1>
 
 <p align="center">
-  A desktop IRC client written in Rust.<br>
+  An IRC client for Windows, Linux and macOS, written in Rust.<br>
   Movable conversations, hand-drawn pixel type and apps that work through ordinary chat.
 </p>
 
 <p align="center">
-  <strong>0.1.3 · Vermont</strong><br>
-  <a href="https://github.com/mojomast/iarsee/releases/tag/v0.1.3-windows.1">Windows x64 preview</a> ·
-  <a href="LINUX.md">Linux build</a> ·
-  <a href="MACOS.md">macOS build</a> ·
+  <strong>0.1.4 · Ritz</strong><br>
+  <a href="https://github.com/mojomast/iarsee/releases/tag/v0.1.4">Download Ritz</a> ·
+  <a href="RELEASE.md">Release notes</a> ·
   <a href="GUIDE.md">User guide</a> ·
   <a href="plugins/README.md">Build an app</a> ·
   <a href="PLAN.md">Roadmap</a>
 </p>
 
-![The offline iarsee Lab with Vermont's covered bridge, pixel portraits and channel switchbar](docs/screenshots/workspace.png)
+![Ritz in the offline iarsee Lab with pixel portraits and the channel switchbar](docs/screenshots/ritz-workspace.png)
 
 **iarsee** (say the letters “I R C”) starts with the parts of classic IRC that reward muscle memory: slash commands, aliases, a switchbar and movable conversations. Keep a busy channel open while you answer a question in another. Click a header to change where you’re typing. Your unfinished reply stays with its channel.
 
 The second idea is that a room can run a little application together. One person opens a poll in iarsee. Anyone in the channel can type `vote B` from their usual IRC client. The person running the poll sees the count change and can share the result as a plain message. Everyone can participate even if only one person has the app.
 
+## Download 0.1.4 · Ritz
+
+| Platform | Downloads | Start here |
+| --- | --- | --- |
+| Windows x64 | [Portable ZIP](https://github.com/mojomast/iarsee/releases/download/v0.1.4/iarsee-0.1.4-Ritz-Windows-x64.zip) | Extract the whole ZIP into a new writable folder and run `iarsee.exe`. Unsigned. |
+| Linux x86_64 | [Debian / Ubuntu](https://github.com/mojomast/iarsee/releases/download/v0.1.4/iarsee-0.1.4-Ritz-linux-x86_64.deb) · [Portable tarball](https://github.com/mojomast/iarsee/releases/download/v0.1.4/iarsee-0.1.4-Ritz-linux-x86_64.tar.gz) | [Install or extract](LINUX.md#installation), then run `iarsee` or `bin/iarsee`. Unsigned. |
+| macOS · Apple silicon and Intel | [Universal DMG](https://github.com/mojomast/iarsee/releases/download/v0.1.4/iarsee-0.1.4-Ritz-macos-universal.dmg) · [Universal ZIP](https://github.com/mojomast/iarsee/releases/download/v0.1.4/iarsee-0.1.4-Ritz-macos-universal.zip) | [Copy the app to Applications](MACOS.md#installation). Ad-hoc signed and unnotarized; Gatekeeper may block it. |
+
+Compare the download with the [SHA-256 checksums](https://github.com/mojomast/iarsee/releases/download/v0.1.4/SHA256SUMS.txt) before opening it. Back up your existing data before trying the preview. [Release notes and test coverage](RELEASE.md) · [Source at v0.1.4](https://github.com/mojomast/iarsee/tree/v0.1.4)
+
 ## Try it in a minute
 
-1. Download the **[Windows x64 ZIP](https://github.com/mojomast/iarsee/releases/download/v0.1.3-windows.1/iarsee-0.1.3-Vermont-Windows-x64.zip)** and compare its SHA-256 with the checksum on the release page. Extract to a new writable folder. Run `iarsee.exe` beside `themes`, `catalog` and `plugins`. The executable is unsigned.
+1. Launch iarsee. On macOS, use **Command** for the main **Ctrl** shortcuts below.
 2. Stay in **iarsee Lab**, the offline workspace. Open `/start`, or try `/split` and `/float`. Use **Ctrl+K** to jump between conversations and commands. Press **F1** for the animated changelog and credits.
 3. In **#lounge**, enter `/demos studio`. Review the permissions, choose **Allow & open**, then **Dock**. Send a line to raise the energy meter, select a scene and try **Pop out**.
 4. To use a real network, press **Ctrl+N**, enter the server and your nickname, and leave TLS on. After registration, type `/join #channel`. Use `/demo` to switch back to the Lab; `/disconnect` ends the active connection.
 
 No network connection, chat logging or plugin activation happens on first launch. The Lab conversations in these screenshots are fictional.
 
-## What's new in Vermont
+## What's new in Ritz
+
+In the offline Lab, press **F4** to browse channels. Try `/whois fern` for a nickname card, then **F6** to open Script Studio. Press **Step** to run one line of the example and inspect its trace.
+
+| [Channel browser](CHANNELS.md) | [Script Studio](AUTOMATION.md) |
+| --- | --- |
+| ![The Lab channel directory](docs/screenshots/ritz-directory.png) | ![A local script and its debugger](docs/screenshots/ritz-studio.png) |
+
+- **Catch up.** **F2** goes to the next unread conversation, starting with mentions. **F3** opens the inbox. Try `/mentions`, `/search from:fern tea` and `/keys` for [custom shortcuts](GUIDE.md#ritz-shortcuts).
+- **Review links.** `/links` lists recent HTTPS destinations. Choose **Load image** to request an inline preview. The image host sees your IP address. [Preview rules](LINKS.md).
+- **Explore signed apps.** `/catalog` starts locally. **Browse online** requests the [online catalog](PACKAGES.md); loading a screenshot, installing a package and approving its permissions are separate actions.
+- **Find friends.** `/friends` shows shared-channel presence and manages verified device keys. Experimental rooms connect three or four people through encrypted Tailcat links. **The host can read and relay every message.** [Trust and pairing](PEERS.md).
+- **Customize the desktop.** Try `/theme Ritz` for the theater marquee and skyline. The light follows local time; the weather is decorative. Use `/desktop` to preview colors or add a draggable unread widget, and `/avatars` to draw [pixel portraits](themes/README.md).
+
+| [Desktop & colors](DESKTOP.md) | Ritz · **F1** |
+| --- | --- |
+| ![Theme editor in the offline Lab](docs/screenshots/ritz-desktop.png) | ![Ritz title artwork and release reel](docs/screenshots/ritz.png) |
+
+## Also available in Vermont
 
 | [Signed plugin browser](PACKAGES.md) | [Trusted contacts](PEERS.md) |
 | --- | --- |
@@ -56,7 +83,7 @@ No network connection, chat logging or plugin activation happens on first launch
 | --- | --- |
 | ![Detached lounge with a separate draft](docs/screenshots/detached.png) | ![A local notice after two synthetic events](docs/screenshots/scripting.png) |
 
-**Vermont** is the new default theme. Five pixel landscapes change with the seasons. Open `/theme Vermont` in an existing profile, then visit the Lab channels to see each scene. The strip below combines their headers.
+**Vermont** has five pixel landscapes that change with the seasons. Open `/theme Vermont`, then visit the Lab channels to see each scene. The strip below combines their headers.
 
 ![Winter views of a covered bridge, quarry, waterfront, tramway and lake](docs/screenshots/landscapes.png)
 
@@ -69,10 +96,10 @@ No network connection, chat logging or plugin activation happens on first launch
 - **Chat.** Right-click nicknames, review topic, mode and ban changes in the [channel manager](CHANNELS.md), and configure [highlights, ignores, popups, aliases and timers](AUTOMATION.md). Try `/alias wave /me waves to $1`, then `/wave fern`.
 - **Connections.** TLS by default, SASL PLAIN over TLS, reconnect, channel rejoin and live IRCv3 capability negotiation. Save profiles locally and optionally store a [login in the system credential store](CREDENTIALS.md).
 - **Layout.** `/layout` remembers pane positions and the window size. [Restoration](LAYOUT.md) keeps connections manual. Rejoin a live channel to restore its pane.
-- **History.** Search the current conversation with **Ctrl+F**. Opt into local SQLite full-text search for live channel messages and actions. The logger excludes direct messages and Lab traffic. Preferences and aliases are saved independently.
-- **Appearance.** Switch between six [theme packs](themes/README.md), edit JSON colors live, or open `/effects` to choose Phosphor, Hybrid or Smooth. Adjust type, icons, glow, scanlines, illustrated headers and motion separately. Turn off compact layout in **Ctrl+,** for more space.
+- **History.** Search with **Ctrl+F** or scroll through `/history` in pages of 25. Opt-in SQLite history includes channel chat, actions, scheduled messages and automatic app replies. Direct messages and Lab traffic stay out of the log.
+- **Appearance.** Switch between seven [theme packs](themes/README.md), edit JSON colors live, or open `/effects` to choose Phosphor, Hybrid or Smooth. Adjust type, icons, glow, scanlines, illustrated headers and motion separately. Turn off compact layout in **Ctrl+,** for more space.
 
-| Type & effects | Vermont · press **F1** |
+| Type & effects | Previous release · Vermont |
 | --- | --- |
 | ![Live typography preview and independent switches](docs/screenshots/appearance.png) | ![Pixel title card above the scrolling changelog](docs/screenshots/vermont.png) |
 
@@ -122,18 +149,22 @@ The Tailcat examples request draft access only. Keep peer invitations out of IRC
 
 See [architecture and verification](DEVELOPMENT.md) for the code map, testing method and release procedure.
 
-## Build on Windows
+## Build from source
+
+Use the [Linux build instructions](LINUX.md#building-from-source) or [macOS build instructions](MACOS.md#prerequisites-and-build) with the `v0.1.4` tag. For Windows, follow the steps below.
+
+### Build on Windows
 
 Install Git, Rust 1.100.1 or newer with the x64 MSVC toolchain, Visual Studio C++ Build Tools, the Windows SDK, CMake and NASM. Run from PowerShell:
 
 ```powershell
-git clone --branch feature/vermont https://github.com/mojomast/iarsee.git
+git clone --branch v0.1.4 https://github.com/mojomast/iarsee.git
 cd iarsee
 cargo build --locked --release
 .\target\release\iarsee.exe
 ```
 
-The source checkout includes seven Wasm examples and the optional Maple package. Native examples build separately. Only Duet needs Go. For Linux and macOS, see the [port handoff and verification checklist](PORTING.md). The screenshots here are from Windows.
+The source checkout includes seven Wasm examples and the optional Maple package. Native examples build separately. Only Duet needs Go. See the [desktop verification checklist](PORTING.md). The screenshots here are from Windows.
 
 ## Roadmap
 
@@ -141,11 +172,12 @@ The source checkout includes seven Wasm examples and the optional Maple package.
 | --- | --- |
 | [Genesis](https://github.com/mojomast/iarsee/releases/tag/v0.1.0-preview) | Original Windows preview with the offline Lab, live IRC and two conversation panes. |
 | [0.1.2 · Supernintendo Chalmers](https://github.com/mojomast/iarsee/releases/tag/v0.1.2-windows.1) | Channel management, opt-in logins, layout restoration, scoped app automation and separate app windows. |
-| **0.1.3 · Vermont** | Local catalog, scripting, detached chats, trusted contacts, seasonal artwork and desktop ports. |
+| [0.1.3 · Vermont](https://github.com/mojomast/iarsee/releases/tag/v0.1.3-windows.1) | Local catalog, scripting, detached chats, trusted contacts, seasonal artwork and desktop ports. |
+| [0.1.4 · Ritz](https://github.com/mojomast/iarsee/releases/tag/v0.1.4) | Windows, Linux and macOS downloads, channel browser, Script Studio, marketplace, friends, group chat, desktop customization and unread navigation. |
 | **Next** | Broader server and bouncer testing, keyboard access, versioned SDK tooling and scripting compatibility tests. |
 | **Validation** | Multi-monitor focus and scaling, real-device peer transfers, native packaging and signing. |
 
-The local script language supports a subset of classic workflows. Full `.mrc` execution and an online marketplace are outside this preview. See the [roadmap](PLAN.md).
+The local script language supports a subset of classic workflows. Full `.mrc` execution remains outside this preview. See the [roadmap](PLAN.md).
 
 For bugs, [open an issue](https://github.com/mojomast/iarsee/issues) with the preview version, OS, display scale and steps to reproduce. Please redact chat, account names, server details and peer invitations.
 

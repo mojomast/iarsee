@@ -20,14 +20,14 @@ const SESSION_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const SESSION_CHAT_MESSAGES: u32 = 1024;
 const SESSION_CHAT_BYTES: usize = 1024 * 1024;
 const SESSION_KEEPALIVES: u32 = 400;
-const HEARTBEAT: Duration = Duration::from_secs(5);
-const SILENCE: Duration = Duration::from_secs(20);
+pub(super) const HEARTBEAT: Duration = Duration::from_secs(5);
+pub(super) const SILENCE: Duration = Duration::from_secs(20);
 const FRAME_TIMEOUT: Duration = Duration::from_secs(10);
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(180);
 
 const CLIENT_HELLO: u8 = 1;
 const HOST_HELLO: u8 = 2;
-const KEEPALIVE: u8 = 3;
+pub(super) const KEEPALIVE: u8 = 3;
 const CHAT: u8 = 4;
 const OFFER: u8 = 5;
 const ACCEPT: u8 = 6;
@@ -81,12 +81,28 @@ fn valid_name(name: &str) -> bool {
         })
 }
 
-struct Frame {
-    kind: u8,
-    body: Vec<u8>,
+pub(super) struct Frame {
+    pub(super) kind: u8,
+    pub(super) body: Vec<u8>,
 }
 
 async fn read_frame(reader: &mut (impl AsyncRead + Unpin)) -> Result<Frame, EndReason> {
+    read_bounded_frame(reader, |kind, length| match kind {
+        CLIENT_HELLO | HOST_HELLO => length == 32,
+        KEEPALIVE => length == 0,
+        CHAT => (1..=MAX_CHAT_BYTES).contains(&length),
+        OFFER => (13..=12 + MAX_NAME_BYTES).contains(&length),
+        CHUNK_DATA => (5..=4 + CHUNK).contains(&length),
+        ACCEPT | DECLINE | FILE_END | SAVED | SAVE_FAILED => length == 4,
+        _ => false,
+    })
+    .await
+}
+
+pub(super) async fn read_bounded_frame(
+    reader: &mut (impl AsyncRead + Unpin),
+    valid: impl FnOnce(u8, usize) -> bool,
+) -> Result<Frame, EndReason> {
     let kind = reader
         .read_u8()
         .await
@@ -96,16 +112,7 @@ async fn read_frame(reader: &mut (impl AsyncRead + Unpin)) -> Result<Frame, EndR
             .read_u32()
             .await
             .map_err(|_| EndReason::Disconnected)? as usize;
-        let valid = match kind {
-            CLIENT_HELLO | HOST_HELLO => length == 32,
-            KEEPALIVE => length == 0,
-            CHAT => (1..=MAX_CHAT_BYTES).contains(&length),
-            OFFER => (13..=12 + MAX_NAME_BYTES).contains(&length),
-            CHUNK_DATA => (5..=4 + CHUNK).contains(&length),
-            ACCEPT | DECLINE | FILE_END | SAVED | SAVE_FAILED => length == 4,
-            _ => false,
-        };
-        if !valid {
+        if !valid(kind, length) {
             return Err(PeerError::Protocol.into());
         }
         let mut body = vec![0; length];
@@ -119,7 +126,7 @@ async fn read_frame(reader: &mut (impl AsyncRead + Unpin)) -> Result<Frame, EndR
     .unwrap_or(Err(EndReason::Disconnected))
 }
 
-async fn write_frame(
+pub(super) async fn write_frame(
     writer: &mut (impl AsyncWrite + Unpin),
     kind: u8,
     body: &[u8],
@@ -237,7 +244,7 @@ enum FileJob {
 }
 
 #[derive(Default)]
-struct Limits {
+pub(super) struct Limits {
     keepalives: u32,
     chat_messages: u32,
     chat_bytes: usize,
@@ -246,7 +253,7 @@ struct Limits {
 }
 
 impl Limits {
-    fn keepalive(&mut self) -> Result<(), PeerError> {
+    pub(super) fn keepalive(&mut self) -> Result<(), PeerError> {
         if self.keepalives >= SESSION_KEEPALIVES {
             return Err(PeerError::LimitExceeded);
         }
@@ -254,7 +261,7 @@ impl Limits {
         Ok(())
     }
 
-    fn chat(&mut self, bytes: usize) -> Result<(), PeerError> {
+    pub(super) fn chat(&mut self, bytes: usize) -> Result<(), PeerError> {
         if self.chat_messages >= SESSION_CHAT_MESSAGES
             || self.chat_bytes + bytes > SESSION_CHAT_BYTES
         {

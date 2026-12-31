@@ -1,4 +1,4 @@
-//! Local signed packages. The installer pins a publisher independently of the
+//! Signed packages. The installer pins a publisher independently of the
 //! installed files, so removing the signature cannot turn a package unsigned.
 use super::{MAX_COMPONENT_BYTES, MAX_MANIFEST_BYTES, Manifest, is_link, read_bounded};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -14,6 +14,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub(crate) mod marketplace;
+
+pub(crate) const MAPLE_KEY: &str = "caaSP0FeG17HSX11i8xH9wofHz6x5bdZzBlYIgTEX08=";
 pub(super) const STATE_DIR: &str = ".packages";
 const MANIFEST: &str = "plugin.toml";
 const SIGNATURE: &str = "package.toml";
@@ -21,8 +24,8 @@ const PIN: &str = "publisher.key";
 const MAX_SIGNATURE_BYTES: usize = 1024;
 const MAX_V3_WASM_BYTES: usize = 4 * 1024 * 1024;
 const MAX_V3_EXE_BYTES: usize = 128 * 1024 * 1024;
-const FORMAT: u32 = 1;
-const DOMAIN: &[u8] = b"iarsee plugin package v1\0";
+const DOMAIN_V1: &[u8] = b"iarsee plugin package v1\0";
+const DOMAIN_V2: &[u8] = b"iarsee plugin package v2\0";
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -30,6 +33,8 @@ struct Signature {
     version: u32,
     publisher: String,
     signature: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    release: Option<u64>,
 }
 
 struct Content {
@@ -49,7 +54,13 @@ pub(super) struct Verified {
 
 fn read_content(dir: &Path, expected_id: Option<&str>) -> Result<Content, String> {
     let manifest_bytes = read_bounded(&dir.join(MANIFEST), MAX_MANIFEST_BYTES)?;
-    let text = std::str::from_utf8(&manifest_bytes).map_err(|_| "manifest is not UTF-8")?;
+    let manifest = parse_manifest(&manifest_bytes, expected_id)?;
+    let component_bytes = read_bounded(&dir.join(&manifest.component), component_limit(&manifest))?;
+    make_content(manifest, manifest_bytes, component_bytes)
+}
+
+fn parse_manifest(bytes: &[u8], expected_id: Option<&str>) -> Result<Manifest, String> {
+    let text = std::str::from_utf8(bytes).map_err(|_| "manifest is not UTF-8")?;
     let declared;
     let id = match expected_id {
         Some(id) => id,
@@ -64,12 +75,22 @@ fn read_content(dir: &Path, expected_id: Option<&str>) -> Result<Content, String
     if device_name(id) || device_name(manifest.component.split('.').next().unwrap_or_default()) {
         return Err("Package id or component uses a reserved device name.".into());
     }
-    let limit = match manifest.version {
+    Ok(manifest)
+}
+
+fn component_limit(manifest: &Manifest) -> usize {
+    match manifest.version {
         3 if super::native_component(Path::new(&manifest.component)) => MAX_V3_EXE_BYTES,
         3 => MAX_V3_WASM_BYTES,
         _ => MAX_COMPONENT_BYTES,
-    };
-    let component_bytes = read_bounded(&dir.join(&manifest.component), limit)?;
+    }
+}
+
+fn make_content(
+    manifest: Manifest,
+    manifest_bytes: Vec<u8>,
+    component_bytes: Vec<u8>,
+) -> Result<Content, String> {
     if component_bytes.is_empty() {
         return Err("Package component is empty.".into());
     }
@@ -89,12 +110,24 @@ fn device_name(stem: &str) -> bool {
             && matches!(stem.as_bytes()[3], b'1'..=b'9'))
 }
 
-fn signed_message(content: &Content) -> Vec<u8> {
-    let mut message = Vec::with_capacity(DOMAIN.len() + 64);
-    message.extend_from_slice(DOMAIN);
-    message.extend_from_slice(&Sha256::digest(&content.manifest_bytes));
-    message.extend_from_slice(&content.component_hash);
+fn signed_message(manifest: &[u8], component_hash: &[u8], release: Option<u64>) -> Vec<u8> {
+    let mut message = Vec::with_capacity(DOMAIN_V1.len() + 72);
+    if let Some(release) = release {
+        message.extend_from_slice(DOMAIN_V2);
+        message.extend_from_slice(&release.to_be_bytes());
+    } else {
+        message.extend_from_slice(DOMAIN_V1);
+    }
+    message.extend_from_slice(&Sha256::digest(manifest));
+    message.extend_from_slice(component_hash);
     message
+}
+
+fn reviewed_snapshot(manifest: &[u8], component_hash: &[u8], release: Option<u64>) -> String {
+    format!(
+        "{:x}",
+        Sha256::digest(signed_message(manifest, component_hash, release))
+    )
 }
 
 fn decode<const N: usize>(text: &str, kind: &str) -> Result<[u8; N], String> {
@@ -105,18 +138,33 @@ fn decode<const N: usize>(text: &str, kind: &str) -> Result<[u8; N], String> {
         .ok_or_else(|| format!("Expected a {N}-byte {kind} in standard base64."))
 }
 
-fn check_signature(bytes: &[u8], content: &Content, key: &[u8; 32]) -> Result<(), String> {
+fn parse_signature(bytes: &[u8]) -> Result<Signature, String> {
     let text = std::str::from_utf8(bytes).map_err(|_| "package.toml is not UTF-8")?;
     let envelope: Signature = toml::from_str(text).map_err(|_| "Invalid package.toml.")?;
-    if envelope.version != FORMAT {
+    if !matches!(
+        (envelope.version, envelope.release),
+        (1, None) | (2, Some(1..))
+    ) {
         return Err("Unsupported package signature format.".into());
     }
+    Ok(envelope)
+}
+
+fn check_signature(
+    envelope: &Signature,
+    manifest: &[u8],
+    component_hash: &[u8],
+    key: &[u8; 32],
+) -> Result<(), String> {
     if &decode::<32>(&envelope.publisher, "publisher key")? != key {
         return Err("Package publisher does not match the trusted key.".into());
     }
     let signature = decode::<64>(&envelope.signature, "Ed25519 signature")?;
     UnparsedPublicKey::new(&ED25519, key)
-        .verify(&signed_message(content), &signature)
+        .verify(
+            &signed_message(manifest, component_hash, envelope.release),
+            &signature,
+        )
         .map_err(|_| "Invalid package signature: manifest or component may have changed.".into())
 }
 
@@ -128,33 +176,47 @@ fn publisher_label(key: &[u8; 32]) -> String {
 /// A self-signed catalog entry. The publisher is a claim, not an identity.
 #[derive(Clone)]
 pub(crate) struct CatalogEntry {
-    pub source: PathBuf,
+    source: Option<PathBuf>,
     pub id: String,
     pub title: String,
     pub permissions: Vec<String>,
     pub runtime: String,
     pub publisher: String,
     pub fingerprint: String,
-    pub snapshot: String,
+    pub version: String,
+    snapshot: String,
     pub installed: String,
 }
 
 fn catalog_entry(source: &Path, root: &Path) -> Result<CatalogEntry, String> {
     let source = local_dir(source)?;
     let signature = read_bounded(&source.join(SIGNATURE), MAX_SIGNATURE_BYTES)?;
-    let envelope: Signature =
-        toml::from_str(std::str::from_utf8(&signature).map_err(|_| "package.toml is not UTF-8")?)
-            .map_err(|_| "Invalid package.toml.")?;
+    let envelope = parse_signature(&signature)?;
     let key = decode::<32>(&envelope.publisher, "publisher key")?;
     let content = read_content(&source, None)?;
-    check_signature(&signature, &content, &key)?;
-    let snapshot = format!("{:x}", Sha256::digest(signed_message(&content)));
+    check_signature(
+        &envelope,
+        &content.manifest_bytes,
+        &content.component_hash,
+        &key,
+    )?;
+    let snapshot = reviewed_snapshot(
+        &content.manifest_bytes,
+        &content.component_hash,
+        envelope.release,
+    );
     let id = content.manifest.id.clone();
     let installed = match inspect(&root.join(&id)) {
         Ok(Some(_)) => {
-            let same = read_installed(&root.join(&id), &id, &key)
-                .ok()
-                .is_some_and(|existing| signed_message(&existing) == signed_message(&content));
+            let same = read_installed(&root.join(&id), &id, &key).ok().is_some_and(
+                |(existing, signature)| {
+                    reviewed_snapshot(
+                        &existing.manifest_bytes,
+                        &existing.component_hash,
+                        signature.release,
+                    ) == snapshot
+                },
+            );
             if same {
                 "Current"
             } else if read_pin(&root.join(STATE_DIR).join(&id)).ok().flatten() == Some(key) {
@@ -168,9 +230,20 @@ fn catalog_entry(source: &Path, root: &Path) -> Result<CatalogEntry, String> {
         Err(_) => "Installed · cannot verify",
     }
     .to_owned();
+    let mut entry = catalog_details(content.manifest, key, envelope.release, snapshot, installed);
+    entry.source = Some(source);
+    Ok(entry)
+}
+
+fn catalog_details(
+    manifest: Manifest,
+    key: [u8; 32],
+    release: Option<u64>,
+    snapshot: String,
+    installed: String,
+) -> CatalogEntry {
     use super::Permission;
-    let permissions = content
-        .manifest
+    let permissions = manifest
         .permissions
         .iter()
         .map(|p| {
@@ -192,16 +265,16 @@ fn catalog_entry(source: &Path, root: &Path) -> Result<CatalogEntry, String> {
             .to_owned()
         })
         .collect();
-    Ok(CatalogEntry {
-        source,
-        id: id.clone(),
-        title: if content.manifest.title.is_empty() {
-            id
+    CatalogEntry {
+        source: None,
+        id: manifest.id.clone(),
+        title: if manifest.title.is_empty() {
+            manifest.id
         } else {
-            content.manifest.title
+            manifest.title
         },
         permissions,
-        runtime: if super::native_component(Path::new(&content.manifest.component)) {
+        runtime: if super::native_component(Path::new(&manifest.component)) {
             "Native executable · may have full user access"
         } else {
             "Sandboxed WebAssembly"
@@ -209,9 +282,13 @@ fn catalog_entry(source: &Path, root: &Path) -> Result<CatalogEntry, String> {
         .into(),
         publisher: STANDARD.encode(key),
         fingerprint: publisher_label(&key),
+        version: release.map_or_else(
+            || format!("Unversioned · manifest v{}", manifest.version),
+            |release| format!("Release {release}"),
+        ),
         snapshot,
         installed,
-    })
+    }
 }
 
 pub(crate) fn catalog(folder: &Path) -> Result<(Vec<CatalogEntry>, Vec<String>), String> {
@@ -244,11 +321,12 @@ pub(crate) fn catalog(folder: &Path) -> Result<(Vec<CatalogEntry>, Vec<String>),
 /// Refuse to install if the reviewed content changed, even if still signed.
 pub(crate) fn install_reviewed(entry: &CatalogEntry, trusted_key: &str) -> Result<String, String> {
     let root = crate::platform::writable_plugins_dir();
-    let current = catalog_entry(&entry.source, &root)?;
+    let source = entry.source.as_ref().ok_or("Expected a local package.")?;
+    let current = catalog_entry(source, &root)?;
     if current.snapshot != entry.snapshot || current.publisher != entry.publisher {
         return Err("Package changed since review. Refresh and review it again.".into());
     }
-    install_checked(&root, &entry.source, trusted_key, Some(&entry.snapshot))
+    install_checked(&root, source, trusted_key, Some(&entry.snapshot))
 }
 
 fn dir_exists(path: &Path) -> Result<bool, String> {
@@ -279,17 +357,23 @@ fn read_pin(package_state: &Path) -> Result<Option<[u8; 32]>, String> {
     decode(text.trim(), "local publisher key").map(Some)
 }
 
-fn read_installed(dir: &Path, id: &str, key: &[u8; 32]) -> Result<Content, String> {
+fn read_installed(dir: &Path, id: &str, key: &[u8; 32]) -> Result<(Content, Signature), String> {
     let signature = read_bounded(&dir.join(SIGNATURE), MAX_SIGNATURE_BYTES)?;
+    let envelope = parse_signature(&signature)?;
     let content = read_content(dir, Some(id))?;
-    check_signature(&signature, &content, key)?;
+    check_signature(
+        &envelope,
+        &content.manifest_bytes,
+        &content.component_hash,
+        key,
+    )?;
     for entry in fs::read_dir(dir).map_err(|error| error.to_string())? {
         let name = entry.map_err(|error| error.to_string())?.file_name();
         if name != MANIFEST && name != SIGNATURE && name != content.manifest.component.as_str() {
             return Err("Installed package has an unexpected file.".into());
         }
     }
-    Ok(content)
+    Ok((content, envelope))
 }
 
 pub(super) fn inspect(dir: &Path) -> Result<Option<Verified>, String> {
@@ -317,7 +401,7 @@ pub(super) fn inspect(dir: &Path) -> Result<Option<Verified>, String> {
     if !signature_present {
         return Err("Pinned package is missing its signature.".into());
     }
-    let content = read_installed(&dir, id, &key)?;
+    let (content, _) = read_installed(&dir, id, &key)?;
     Ok(Some(Verified {
         manifest: content.manifest,
         publisher: publisher_label(&key),
@@ -458,13 +542,49 @@ fn install_checked(
     let source = local_dir(source)?;
     let signature = read_bounded(&source.join(SIGNATURE), MAX_SIGNATURE_BYTES)?;
     let content = read_content(&source, None)?;
-    check_signature(&signature, &content, &key)?;
+    let envelope = parse_signature(&signature)?;
+    check_signature(
+        &envelope,
+        &content.manifest_bytes,
+        &content.component_hash,
+        &key,
+    )?;
     if snapshot.is_some_and(|expected| {
-        expected != format!("{:x}", Sha256::digest(signed_message(&content)))
+        expected
+            != reviewed_snapshot(
+                &content.manifest_bytes,
+                &content.component_hash,
+                envelope.release,
+            )
     }) {
         return Err("Package changed since review. Refresh and review it again.".into());
     }
+    install_content(root, content, &signature, key, InstallPolicy::Local)
+}
 
+#[derive(Clone, Copy)]
+enum InstallPolicy {
+    Local,
+    Online(Option<u64>),
+}
+
+// Online updates must be strictly newer. The local CLI/browser remains the
+// explicit way to recover or migrate an old package without release metadata.
+fn require_newer(installed: Option<u64>, candidate: Option<u64>) -> Result<(), String> {
+    match (installed, candidate) {
+        (Some(installed), Some(candidate)) if candidate > installed => Ok(()),
+        (Some(_), Some(_)) => Err("Online updates require a strictly newer signed release.".into()),
+        _ => Err("Cannot order these signed releases. Use the local installer to migrate.".into()),
+    }
+}
+
+fn install_content(
+    root: &Path,
+    content: Content,
+    signature: &[u8],
+    key: [u8; 32],
+    policy: InstallPolicy,
+) -> Result<String, String> {
     if root == crate::platform::writable_plugins_dir() {
         for other in crate::platform::plugin_dirs() {
             if other != root
@@ -498,7 +618,10 @@ fn install_checked(
     let mut updating = dir_exists(&dest)?;
     if updating {
         let pinned = pin.ok_or("Refusing to replace an unsigned developer plugin.")?;
-        read_installed(&dest, id, &pinned)?;
+        let (_, installed) = read_installed(&dest, id, &pinned)?;
+        if let InstallPolicy::Online(candidate) = policy {
+            require_newer(installed.release, candidate)?;
+        }
     }
     make_dir(&package_state)?;
     if dir_exists(&previous)? {
@@ -506,7 +629,10 @@ fn install_checked(
         if updating {
             remove_staging(&previous)?;
         } else {
-            read_installed(&previous, id, &pinned)?;
+            let (_, installed) = read_installed(&previous, id, &pinned)?;
+            if let InstallPolicy::Online(candidate) = policy {
+                require_newer(installed.release, candidate)?;
+            }
             rename(&previous, &dest)?;
             updating = true;
         }
@@ -534,7 +660,7 @@ fn install_checked(
         )
         .map_err(|error| error.to_string())?;
     }
-    write_new(&stage.join(SIGNATURE), &signature, false)?;
+    write_new(&stage.join(SIGNATURE), signature, false)?;
     if pin.is_none() {
         let pending = package_state.join("publisher.pending");
         if file_exists(&pending)? {
@@ -575,6 +701,10 @@ fn generate(path: &Path) -> Result<String, String> {
 }
 
 fn sign(source: &Path, private_key: &Path) -> Result<String, String> {
+    sign_release(source, private_key, None)
+}
+
+fn sign_release(source: &Path, private_key: &Path, release: Option<u64>) -> Result<String, String> {
     let dir = local_dir(source)?;
     let path = absolute_local(private_key)?;
     local_dir(path.parent().ok_or("Missing key directory.")?)?;
@@ -584,9 +714,17 @@ fn sign(source: &Path, private_key: &Path) -> Result<String, String> {
     let content = read_content(&dir, None)?;
     let publisher = STANDARD.encode(key.public_key().as_ref());
     let envelope = Signature {
-        version: FORMAT,
+        version: if release.is_some() { 2 } else { 1 },
         publisher: publisher.clone(),
-        signature: STANDARD.encode(key.sign(&signed_message(&content)).as_ref()),
+        signature: STANDARD.encode(
+            key.sign(&signed_message(
+                &content.manifest_bytes,
+                &content.component_hash,
+                release,
+            ))
+            .as_ref(),
+        ),
+        release,
     };
     let text = toml::to_string(&envelope).map_err(|_| "Could not encode package signature.")?;
     write_new(&dir.join(SIGNATURE), text.as_bytes(), false)?;
@@ -602,12 +740,24 @@ pub(crate) fn cli() -> Option<Result<String, String>> {
     if flag != "--plugin-package" {
         return None;
     }
-    let usage = "Usage: --plugin-package keygen <private-key.der> | sign <source-folder> <private-key.der> | install <source-folder> <publisher-key-base64>";
+    let usage = "Usage: --plugin-package keygen <private-key.der> | sign <source-folder> <private-key.der> [positive-release-number] | install <source-folder> <publisher-key-base64>";
     Some(match args {
         [action, private_key] if action == "keygen" => generate(Path::new(private_key)),
         [action, source, private_key] if action == "sign" => {
             sign(Path::new(source), Path::new(private_key))
         }
+        [action, source, private_key, release] if action == "sign" => release
+            .to_str()
+            .and_then(|number| number.parse::<i64>().ok())
+            .filter(|number| *number > 0)
+            .ok_or_else(|| "Expected a positive signed release number.".into())
+            .and_then(|number| {
+                sign_release(
+                    Path::new(source),
+                    Path::new(private_key),
+                    Some(number as u64),
+                )
+            }),
         [action, source, key] if action == "install" => key
             .to_str()
             .ok_or_else(|| "Expected a standard base64 publisher key.".into())
@@ -745,6 +895,59 @@ title = "Package test"
             catalog_entry(&source, &area.root()).unwrap().installed,
             "Current"
         );
+    }
+
+    #[test]
+    fn online_install_orders_signed_releases_under_the_install_lock() {
+        let area = Area::new();
+        let (private, public) = area.key("publisher.der");
+        let key = decode::<32>(&public, "publisher").unwrap();
+        let root = area.root();
+        let original = area.source("original", ORIGINAL);
+        sign_release(&original, &private, Some(2)).unwrap();
+        install_at(&root, &original, &public).unwrap();
+
+        let online = |source: &Path| {
+            let content = read_content(source, None).unwrap();
+            let signature = fs::read(source.join(SIGNATURE)).unwrap();
+            let envelope = parse_signature(&signature).unwrap();
+            check_signature(
+                &envelope,
+                &content.manifest_bytes,
+                &content.component_hash,
+                &key,
+            )?;
+            install_content(
+                &root,
+                content,
+                &signature,
+                key,
+                InstallPolicy::Online(envelope.release),
+            )
+        };
+        let same = area.source("same", UPDATE);
+        sign_release(&same, &private, Some(2)).unwrap();
+        assert!(online(&same).is_err());
+        let older = area.source("older", UPDATE);
+        sign_release(&older, &private, Some(1)).unwrap();
+        assert!(online(&older).is_err());
+        let legacy = area.source("legacy", UPDATE);
+        sign(&legacy, &private).unwrap();
+        assert!(online(&legacy).is_err());
+        assert_eq!(fs::read(root.join(ID).join(COMPONENT)).unwrap(), ORIGINAL);
+
+        let newer = area.source("newer", UPDATE);
+        sign_release(&newer, &private, Some(3)).unwrap();
+        online(&newer).unwrap();
+        assert_eq!(fs::read(root.join(ID).join(COMPONENT)).unwrap(), UPDATE);
+        assert_eq!(catalog_entry(&newer, &root).unwrap().version, "Release 3");
+
+        let signature = newer.join(SIGNATURE);
+        let tampered = fs::read_to_string(&signature)
+            .unwrap()
+            .replace("release = 3", "release = 4");
+        fs::write(&signature, tampered).unwrap();
+        assert!(online(&newer).is_err());
     }
 
     #[test]

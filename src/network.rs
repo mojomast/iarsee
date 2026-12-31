@@ -20,6 +20,13 @@ const MAX_LINE: usize = IRC_TAGS + IRC_BODY;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const SEND_INTERVAL: Duration = Duration::from_millis(750);
 const EVENT_LIMIT: usize = 256;
+const OPTIONAL_CAPABILITIES: &[&str] = &[
+    "message-tags",
+    "server-time",
+    "multi-prefix",
+    "batch",
+    "znc.in/server-time-iso",
+];
 
 pub fn parse(line: &str) -> Option<Wire> {
     let line = line.strip_suffix('\n').unwrap_or(line);
@@ -309,6 +316,65 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn bouncer_restore_skips_duplicate_joins_and_replay_cannot_forget_them() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let server = Server {
+            host: "127.0.0.1".into(),
+            port: listener.local_addr().unwrap().port(),
+            nick: "iarsee".into(),
+            channels: vec!["#restore".into()],
+            ..Server::default()
+        };
+        let (cmd, commands) = mpsc::channel(8);
+        let (events, mut incoming) = mpsc::channel(16);
+        let client = tokio::spawn(run(server, commands, events));
+        let (socket, _) = time::timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let (read, mut write) = socket.into_split();
+        let mut read = BufReader::new(read);
+        assert_line(&mut read, "CAP LS 302").await;
+        assert_line(&mut read, "NICK iarsee").await;
+        assert_line(&mut read, "USER iarsee 0 * :iarsee IRC").await;
+        write
+            .write_all(b":srv CAP * LS :batch znc.in/server-time-iso\r\n")
+            .await
+            .unwrap();
+        assert_line(&mut read, "CAP REQ :batch znc.in/server-time-iso").await;
+        write
+            .write_all(
+                b":srv CAP * ACK :batch znc.in/server-time-iso\r\n\
+                  :srv 001 iarsee :welcome\r\n\
+                  :iarsee!u@h JOIN #restore\r\n\
+                  :srv BATCH +replay chathistory #restore\r\n\
+                  @batch=replay :op!u@h KICK #restore iarsee :old\r\n\
+                  @batch=replay :friend!u@h PRIVMSG #restore :old chat\r\n\
+                  :srv BATCH -replay\r\n",
+            )
+            .await
+            .unwrap();
+        assert_line(&mut read, "CAP END").await;
+        assert!(matches!(event(&mut incoming).await, NetEvent::Status(_)));
+        assert!(matches!(event(&mut incoming).await, NetEvent::Online(_)));
+        for expected in ["JOIN", "BATCH", "PRIVMSG", "BATCH"] {
+            assert!(matches!(event(&mut incoming).await, NetEvent::Message(wire)
+                if wire.command == expected));
+        }
+        assert!(
+            time::timeout(SEND_INTERVAL * 2, read.fill_buf())
+                .await
+                .is_err()
+        );
+        drop(write);
+        let (mut read, _write) = accept_legacy(&listener).await;
+        assert_line(&mut read, "JOIN #restore").await;
+        cmd.send(NetCmd::Quit).await.unwrap();
+        assert_line(&mut read, "QUIT :Client disconnect").await;
+        client.await.unwrap();
     }
 
     #[tokio::test]
@@ -741,7 +807,7 @@ impl Registration {
                                         .split(',')
                                         .any(|mechanism| mechanism.eq_ignore_ascii_case("PLAIN"));
                             }
-                            for supported in ["message-tags", "server-time", "multi-prefix"] {
+                            for &supported in OPTIONAL_CAPABILITIES {
                                 if name == supported && !self.offered.contains(&supported) {
                                     self.offered.push(supported);
                                 }
@@ -771,8 +837,7 @@ impl Registration {
                                 self.plain = !token.contains('=')
                                     || value.split(',').any(|m| m.eq_ignore_ascii_case("PLAIN"));
                             }
-                            for supported in ["message-tags", "server-time", "multi-prefix", "sasl"]
-                            {
+                            for supported in OPTIONAL_CAPABILITIES.iter().copied().chain(["sasl"]) {
                                 if name == supported
                                     && (supported != "sasl" || sasl.is_some() && self.plain)
                                     && !self.enabled.contains(&supported)
@@ -919,11 +984,11 @@ impl Registration {
 fn user_message(wire: &Wire, sasl: Option<&Sasl>) -> bool {
     let relevant = match wire.command.as_str() {
         "PRIVMSG" | "NOTICE" | "TAGMSG" | "JOIN" | "PART" | "QUIT" | "KICK" | "NICK" | "MODE"
-        | "TOPIC" | "INVITE" | "WALLOPS" | "FAIL" | "WARN" | "NOTE" => true,
+        | "TOPIC" | "INVITE" | "WALLOPS" | "FAIL" | "WARN" | "NOTE" | "BATCH" => true,
         command => command.parse::<u16>().is_ok_and(|numeric| {
-            matches!(numeric, 5 | 221 | 251..=255 | 265 | 266 | 301..=307 | 311..=319
-                | 321..=324 | 329..=333 | 341 | 346..=349 | 352..=354 | 366..=369
-                | 372 | 375 | 376 | 396 | 400..=463 | 465..=599)
+            matches!(numeric, 5 | 221 | 251..=255 | 263 | 265 | 266 | 276 | 301..=307
+                | 311..=324 | 329..=333 | 335 | 338 | 341 | 346..=349 | 352..=354 | 366..=369
+                | 372 | 375 | 376 | 378 | 379 | 396 | 400..=463 | 465..=599 | 671 | 696)
         }),
     };
     relevant
@@ -1054,6 +1119,9 @@ impl Rejoin {
                 }
             }
             "JOIN" if own && channel_name(first) => {
+                // A bouncer may restore JOINs before our paced autojoin.
+                let mapping = self.mapping;
+                self.autojoin.retain(|name| !mapping.same(name, first));
                 if let Some(index) = self
                     .manual
                     .iter()
@@ -1171,9 +1239,21 @@ impl SessionIo<'_> {
                         permit.send(event);
                     }
                 }
-                result = framer.read(&mut input) => {
+                // Let the UI drain a large LIST without losing the connection.
+                result = framer.read(&mut input), if self.pending.len() < EVENT_LIMIT => {
                     let wire = result.map_err(|_| "Connection read failed")?.ok_or("Server closed the connection")?;
                     idle_deadline = Instant::now() + Duration::from_secs(120);
+                    if wire.tags.contains_key("batch") {
+                        // Batch replay can never drive registration, keepalive,
+                        // or channel rejoin state.
+                        if self.online_since.is_some()
+                            && matches!(wire.command.as_str(), "BATCH" | "PRIVMSG" | "NOTICE")
+                            && user_message(&wire, self.sasl)
+                        {
+                            self.queue(NetEvent::Message(wire))?;
+                        }
+                        continue;
+                    }
                     match wire.command.as_str() {
                         "PING" => {
                             if let Some(param) = wire.params.first() {
@@ -1204,6 +1284,8 @@ impl SessionIo<'_> {
                             nick.clone_from(welcome_nick);
                             registration.cap = Cap::Done;
                             self.online_since = Some(Instant::now());
+                            // Leave a brief window for a bouncer to restore its channels.
+                            next_send = Instant::now() + SEND_INTERVAL;
                             self.queue(NetEvent::Online(nick.clone()))?;
                         }
                         _ if self.online_since.is_none() => {

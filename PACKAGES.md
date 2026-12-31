@@ -1,17 +1,18 @@
-# Signed local plugin packages in iarsee
+# Signed plugin packages in iarsee
 
-iarsee can install and update signed plugins from local folders. There is no
-registry, download, background update, or automatic publisher trust. Ordinary
-unsigned folders under `plugins/` are supported for local development.
+iarsee can install and update signed plugins from local folders or the official
+Ritz marketplace. Startup and reopening the browser make no marketplace
+requests. Ordinary unsigned folders under `plugins/` are supported for local
+development.
 
 ## Install or update
 
 ### In-app local catalog
 
-Open `/catalog` or **iarsee → Plugin browser**, enter a local folder containing one subfolder per
+Open `/catalog` or **iarsee → Plugin marketplace**, enter a local folder containing one subfolder per
 signed package, and select **Refresh**. Select an entry to inspect its runtime,
 requested permissions, claimed publisher and installed state. Invalid folders
-are reported and skipped. The catalog never downloads packages.
+are reported and skipped. The local browser works offline.
 The Windows portable default is `catalog/` in iarsee's working directory.
 Linux and macOS also look in their packaged resources. Signed installs go into
 the writable plugin directory. On Unix, bundled package IDs are reserved.
@@ -33,13 +34,38 @@ The key inside a package is only a claim: obtain the full publisher public key
 independently through a trusted channel, compare it with the displayed claim,
 and enter it before explicitly choosing **Install / update**. iarsee verifies
 the signature and refuses an installation if the reviewed content changed.
-Updates must match the existing publisher pin. There is no release ordering:
-an older signed package can be installed over a newer one.
+Updates must match the existing publisher pin. The local installer permits
+intentionally installing an older package from that publisher.
 
 Installation or an attempted installation stops running apps and expires
 session grants. Nothing is automatically enabled; review permissions and
 enable the app separately in the plugin manager. Refresh the catalog to see
 the current installed state.
+
+### Online marketplace
+
+From the plugin browser, select **Browse online** to request the official Ritz
+catalog from GitHub. **Check releases** repeats that request and compares the
+available signed releases with locally installed packages. Checking fetches
+the index and small review files, but does not download a component. Select a
+release to see its version, publisher and permissions. **Load screenshot**
+fetches the optional preview separately, and **Download & install** fetches and
+verifies the component before changing the installed package. **Local browser**
+switches back to the offline catalog.
+
+For a first install, paste a complete independently obtained publisher key.
+An existing publisher pin or the built-in Maple demo key can supply that
+independent verification. The app checks the downloaded bytes against the
+signature and the exact review, and only offers an online update when both
+packages have publisher-signed release numbers and the offered release is
+strictly newer. Use the local installer to migrate an older unversioned
+installation or to intentionally roll back. Maple is an unversioned demo
+available for first-time installation; its original signing key was discarded.
+Screenshots are marketplace previews, not signed package content.
+
+Marketplace requests are confined to the official repository over HTTPS,
+with no redirects and no background checks. Installation still expires
+grants. Review and enable the package in the plugin manager after installing.
 
 ### Command line
 
@@ -60,9 +86,9 @@ signature, stages a local copy, and installs it under `plugins/<id>`. It
 refuses to replace an unsigned developer plugin or use a different publisher
 key for a pinned ID. If the install is interrupted, retry with the same trusted
 key. If an installed package fails verification, move its folder out of
-`plugins/` before retrying; its pin persists. There is no automatic key rotation
-or release ordering; installing an older valid release from the same publisher
-is possible.
+`plugins/` before retrying; its pin persists. There is no automatic key
+rotation. The CLI permits installing an older valid release from the same
+publisher.
 
 In a running iarsee, run `/plugin reload` after installation, update or local
 edits. The rescan stops running apps and expires all grants. Review and
@@ -93,6 +119,23 @@ component and `package.toml`; publish the public key through a trusted channel.
 Installation copies only those three files. Signed packages cannot bundle
 additional runtime files.
 
+For a versioned release, append a positive, increasing integer to `sign`:
+
+```powershell
+cargo run -- --plugin-package sign 'path\to\release-folder' 'path\to\private\publisher.der' 1
+```
+
+Each new online release of a package should use a number greater than the
+previous release. For the official index (`marketplace/releases.json` on
+`feature/ritz`), a format-1 listing names the package `id`, a full lowercase
+Git commit `revision`, the lowercase `component_sha256`, and an optional
+lowercase `screenshot_sha256`. At that revision the package files must be
+under `catalog/<id>/`; the optional PNG is `docs/screenshots/<id>.png`.
+Publish the referenced commit before publishing the index. Listing authors
+cannot override hosts, branches, or individual download paths. The online
+index is at most 32 KiB with 16 entries, component downloads are also capped
+at 16 MiB, and PNG previews are capped at 512 KiB and 2048 by 2048 pixels.
+
 Inputs must be regular files and local directories; the package CLI rejects
 linked/reparse paths and Windows network drives. The manifest is limited to
 4 KiB, `package.toml` to 1 KiB, and the component to 256 KiB for v1/v2 Wasm,
@@ -113,6 +156,12 @@ the concatenation of:
 1. The ASCII string `iarsee plugin package v1` followed by one NUL byte.
 2. The 32 raw SHA-256 bytes of the exact `plugin.toml` file.
 3. The 32 raw SHA-256 bytes of the exact component named by that manifest.
+
+Version 2 adds `release` (a positive integer, up to `2^63 - 1`). It signs the
+same two hashes, with `iarsee plugin package v2` and a NUL as the domain
+prefix, immediately followed by the unsigned eight-byte big-endian release
+number and then both hashes. The `version` in `plugin.toml` still identifies
+the plugin interface; it is separate from the publisher's release number.
 
 The local pin lives at `plugins/.packages/<id>/publisher.key`, separately
 from the signed folder. iarsee checks a managed package at discovery and checks

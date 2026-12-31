@@ -110,9 +110,7 @@ impl Iarsee {
                 self.switched(old, window, cx);
             }
             NickAction::Whois => {
-                if let Err(error) = self.ws.whois(&target.nick) {
-                    self.ws.alert = error;
-                }
+                self.show_whois(&target.nick, window, cx);
             }
             NickAction::Mention => {
                 let draft = self.composer.read(cx).value().to_string();

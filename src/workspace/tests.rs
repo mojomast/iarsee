@@ -45,6 +45,69 @@ fn wait_for_automation(ws: &mut Workspace) {
 }
 
 #[test]
+fn unread_navigation_prioritizes_mentions_and_skips_hidden_buffers() {
+    let (mut ws, _runtime) = offline_workspace();
+    let link = &mut ws.links[0].session;
+    for buffer in &mut link.buffers {
+        buffer.unread = 0;
+        buffer.mentions = 0;
+    }
+    let first = link.ensure("#first-unread");
+    let second = link.ensure("#important");
+    let hidden = link.ensure("#closed");
+    link.buffers[first].unread = 3;
+    link.buffers[second].mentions = 1;
+    link.buffers[hidden].mentions = 5;
+    ws.hidden.insert((0, hidden));
+    assert_eq!(ws.unread(), vec![(0, second), (0, first)]);
+    ws.submit("/nextunread").unwrap();
+    assert_eq!(ws.active, (0, second));
+    ws.next_unread();
+    assert_eq!(ws.active, (0, first));
+    assert!(ws.unread().is_empty());
+}
+
+#[test]
+fn local_history_filters_pages_and_clears_when_switching() {
+    let (mut ws, _runtime) = offline_workspace();
+    let b = ws.active.1;
+    let lines = &mut ws.links[0].session.buffers[b].lines;
+    lines.clear();
+    lines.extend((0..120).map(|i| Line {
+        nick: "Fern".into(),
+        text: format!("Tea time {i}"),
+        highlight: i % 2 == 0,
+        ..Line::default()
+    }));
+    ws.search("from:fern is:mention time TEA");
+    assert_eq!(ws.results.as_ref().unwrap().1.len(), 60);
+    for _ in 0..4 {
+        ws.search_page(true);
+    }
+    assert_eq!(ws.result_page(), 2);
+    ws.search_page(false);
+    assert_eq!(ws.result_page(), 1);
+    ws.submit("/mentions").unwrap();
+    assert_eq!(ws.result_page(), 0);
+    assert_eq!(ws.search_text(), "is:mention");
+    ws.select((0, 0));
+    assert!(ws.results.is_none());
+}
+
+#[test]
+fn bindings_cycle_through_unassigned_and_reset() {
+    let (mut ws, _runtime) = offline_workspace();
+    ws.change_binding(0, false);
+    assert_eq!(ws.bindings[0], 0);
+    ws.change_binding(0, false);
+    assert_eq!(ws.bindings[0] as usize, KEY_LABELS.len() - 1);
+    ws.change_binding(0, true);
+    assert_eq!(ws.bindings[0], 0);
+    ws.reset_bindings();
+    assert_eq!(ws.bindings, DEFAULT_BINDINGS);
+}
+
+#[test]
 fn scripts_observe_only_live_joined_nonignored_channel_messages() {
     let (mut ws, _runtime) = offline_workspace();
     let (events, mut commands) = attach_local_link(&mut ws);
@@ -349,6 +412,41 @@ fn scoped_sends_preserve_selection_and_require_joined_channel() {
     ws.tick();
     assert!(ws.send_scoped(dock, "late").is_err());
     assert!(commands.try_recv().is_err());
+}
+
+#[test]
+fn scoped_history_records_only_successful_opted_in_sends_once() {
+    let (mut ws, _runtime) = offline_workspace();
+    wait_for_automation(&mut ws);
+    let (events, commands) = attach_local_link(&mut ws);
+    assert!(events.try_send(NetEvent::Online("Rook".into())).is_ok());
+    inject(&events, ":rook!u@host JOIN #dock");
+    ws.tick();
+    let dock = ws.active;
+    ws.send_scoped(dock, "logging off").unwrap();
+    ws.toggle_logging();
+    ws.submit("/timer add 1 scheduled").unwrap();
+    ws.select((1, 0));
+    ws.automation.make_timers_due();
+    ws.tick();
+    ws.send_scoped(dock, "FAQ reply").unwrap();
+    drop(commands);
+    assert!(ws.send_scoped(dock, "queue closed").is_err());
+    assert_eq!(ws.active, (1, 0));
+    ws.select(dock);
+    ws.search("");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while ws.results.is_none() && Instant::now() < deadline {
+        ws.tick();
+        std::thread::yield_now();
+    }
+    let (_, rows) = ws.results.as_ref().unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>(),
+        ["scheduled", "FAQ reply"]
+    );
 }
 
 #[test]
@@ -728,7 +826,19 @@ fn channel_history_returns_logged_incoming_and_outgoing_messages() {
     inject(&events, ":Rook!u@host JOIN #dock");
     inject(&events, ":Avery!u@host PRIVMSG #dock :Incoming report");
     inject(&events, ":Avery!u@host NOTICE #dock :Unlogged notice");
+    inject(&events, ":srv BATCH +old chathistory #dock");
+    inject(
+        &events,
+        "@batch=old :Avery!u@host PRIVMSG #dock :Earlier report",
+    );
+    inject(&events, ":srv BATCH -old");
     assert!(ws.tick());
+    assert!(
+        ws.buffer(ws.active)
+            .lines
+            .iter()
+            .any(|line| line.text == "Earlier report")
+    );
     ws.submit("/me files the report").unwrap();
     ws.submit("/clear").unwrap();
     ws.submit("/history").unwrap();

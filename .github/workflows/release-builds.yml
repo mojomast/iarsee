@@ -1,0 +1,168 @@
+name: Ritz release candidates
+
+on:
+  push:
+    branches: [feature/ritz]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-candidates-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Rust and notices tool
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustup override set stable
+          cargo install cargo-about --version 0.9.3 --locked --features cli --bin cargo-about
+          cargo about --version
+      - name: Native checks
+        env:
+          IARSEE_DATA_DIR: ${{ github.workspace }}/target/test-data
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+          cargo test --locked --manifest-path sdk/Cargo.toml --all-targets
+          cargo test --locked --manifest-path sdk/beacon/Cargo.toml
+      - name: Build and collect notices
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          python build_preview.py
+          cargo fetch --locked
+          cargo fetch --locked --manifest-path sdk/Cargo.toml
+          cargo fetch --locked --manifest-path sdk/beacon/Cargo.toml
+          cargo about generate --frozen --fail -o target/NOTICES.txt notices.hbs
+          cargo about generate --frozen --fail -c about.toml -m sdk/Cargo.toml -o target/SDK-NOTICES.txt notices.hbs
+          cargo about generate --frozen --fail -c about.toml -m sdk/beacon/Cargo.toml -o target/BEACON-NOTICES.txt notices.hbs
+          python portable.py
+          python -B verify_portable.py iarsee-0.1.4-Ritz-Windows-x64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: iarsee-0.1.4-Ritz-Windows-x64
+          path: |
+            iarsee-0.1.4-Ritz-Windows-x64.zip
+            iarsee-0.1.4-Ritz-Windows-x64.zip.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake pkg-config python3-pil libfontconfig1-dev libx11-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libegl-dev libvulkan-dev libasound2-dev
+          rustup toolchain install stable --profile minimal
+          rustup override set stable
+      - name: Build and package
+        run: |
+          bash scripts/linux/build.sh
+          cargo fetch --locked
+          cargo fetch --locked --manifest-path sdk/Cargo.toml
+          cargo fetch --locked --manifest-path sdk/beacon/Cargo.toml
+          SKIP_BUILD=1 bash scripts/linux/package.sh
+          (cd dist/linux && sha256sum -c SHA256SUMS.txt)
+          mkdir -p target/ci-deb
+          dpkg-deb -x dist/linux/*.deb target/ci-deb
+          python3 check_desktop.py linux target/ci-deb/usr
+      - name: Exercise staged signed packages and Wasm
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os, shutil, tempfile
+          from pathlib import Path
+          from verify_portable import packages
+          with tempfile.TemporaryDirectory(dir=Path("target").resolve()) as tmp:
+              root = Path(tmp)
+              os.environ["IARSEE_DATA_DIR"] = tmp
+              archive, = Path("dist/linux").glob("*.tar.gz")
+              shutil.unpack_archive(archive, root)
+              prefix = root / archive.name.removesuffix(".tar.gz")
+              for name in ("catalog", "plugins"):
+                  shutil.copytree(prefix / "share/iarsee" / name, root / name)
+              packages((prefix / "bin/iarsee").resolve(), root)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: iarsee-0.1.4-Ritz-linux-x86_64
+          path: |
+            dist/linux/*.tar.gz
+            dist/linux/*.deb
+            dist/linux/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
+
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Rust targets
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup override set stable
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - name: Build and package ad-hoc universal candidate
+        run: |
+          python3 build_macos.py --arch universal
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo fetch --locked --target "$target"
+            cargo fetch --locked --target "$target" --manifest-path sdk/Cargo.toml
+            cargo fetch --locked --target "$target" --manifest-path sdk/beacon/Cargo.toml
+          done
+          python3 package_macos.py --arch universal
+          (cd dist/macos && shasum -a 256 -c iarsee-0.1.4-Ritz-macos-universal-SHA256SUMS.txt)
+          codesign --verify --deep --strict --verbose=2 dist/macos/iarsee.app
+          lipo dist/macos/iarsee.app/Contents/MacOS/iarsee -verify_arch arm64 x86_64
+          for app in poll spark beacon; do
+            lipo "dist/macos/iarsee.app/Contents/Resources/plugins/$app/$app" -verify_arch arm64 x86_64
+          done
+      - name: Exercise signed packages and Wasm natively
+        run: |
+          python3 - <<'PY'
+          import os, shutil, tempfile
+          from pathlib import Path
+          from verify_portable import packages
+          with tempfile.TemporaryDirectory(dir=Path("target").resolve()) as tmp:
+              root = Path(tmp)
+              os.environ["IARSEE_DATA_DIR"] = tmp
+              app = Path("dist/macos/iarsee.app/Contents").resolve()
+              for name in ("catalog", "plugins"):
+                  shutil.copytree(app / "Resources" / name, root / name)
+              packages(app / "MacOS/iarsee", root)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: iarsee-0.1.4-Ritz-macos-universal-adhoc
+          path: |
+            dist/macos/*.dmg
+            dist/macos/*.zip
+            dist/macos/*.sha256
+            dist/macos/*SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14

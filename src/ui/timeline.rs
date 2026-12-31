@@ -125,6 +125,8 @@ fn message(
     } else {
         None
     };
+    let links = links::message_urls(line);
+    let link_owner = owner.clone();
     row()
         .id(("message", index))
         .w_full()
@@ -193,7 +195,7 @@ fn message(
                 }),
         )
         .child(
-            div()
+            col()
                 .min_w_0()
                 .flex_1()
                 .overflow_hidden()
@@ -202,7 +204,43 @@ fn message(
                     content
                         .map(IntoElement::into_any_element)
                         .unwrap_or_else(|| body(line, t, text, line_height)),
-                ),
+                )
+                .children(links.into_iter().enumerate().map(|(slot, url)| {
+                    let label = format!("Review link · {}", url.host_str().unwrap_or_default());
+                    let target = links::Target::new(&ui.ws, key, url);
+                    let preview = ui.links.preview(&target).cloned();
+                    let owner = link_owner.clone();
+                    col()
+                        .items_start()
+                        .gap_1()
+                        .pt_1()
+                        .child(
+                            row()
+                                .id(("review-message-link", slot))
+                                .max_w_full()
+                                .px_2()
+                                .border_1()
+                                .border_color(rgb(t.border))
+                                .text_color(rgb(t.accent))
+                                .text_size(px(11.))
+                                .cursor_pointer()
+                                .on_click(move |_, window, cx| {
+                                    let _ = owner.update(cx, |this, cx| {
+                                        this.act(
+                                            Choice::Link(links::Action::Review(target.clone())),
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                })
+                                .child(div().truncate().child(label)),
+                        )
+                        .when_some(preview, |row, preview| {
+                            let width = room.max(1.).min(preview.width as f32);
+                            let height = width * preview.height as f32 / preview.width as f32;
+                            row.child(img(preview.image).w(px(width)).h(px(height)))
+                        })
+                })),
         )
         .into_any_element()
 }

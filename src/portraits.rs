@@ -196,7 +196,88 @@ fn mix(a: Rgba, b: Rgba, amount: f32) -> Rgba {
     }
 }
 
-pub fn avatar(nick: &str, t: &crate::theme::Theme, compact: bool) -> impl gpui_kit::IntoElement {
+/// Fixed local-only palette; zero is transparent.
+pub const CUSTOM_COLORS: [u32; 8] = [
+    0x20233a, 0xf6e9d1, 0xf2c475, 0x63c8bd, 0xe88d80, 0x9bbfe8, 0xc2a6db, 0x89bc86,
+];
+pub const PORTRAIT_SIDE: usize = 12;
+pub const PORTRAIT_PIXELS: usize = PORTRAIT_SIDE * PORTRAIT_SIDE;
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Portrait {
+    pub pixels: Vec<u8>,
+}
+
+impl Portrait {
+    pub fn blank() -> Self {
+        Self {
+            pixels: vec![0; PORTRAIT_PIXELS],
+        }
+    }
+
+    pub fn valid(&self) -> bool {
+        self.pixels.len() == PORTRAIT_PIXELS
+            && self
+                .pixels
+                .iter()
+                .all(|&p| usize::from(p) <= CUSTOM_COLORS.len())
+    }
+}
+
+/// Render an optional local override, retaining the original generated portrait
+/// when the override is missing or invalid. Nicknames are not identities.
+pub fn avatar_with_custom(
+    nick: &str,
+    t: &crate::theme::Theme,
+    compact: bool,
+    custom: Option<&Portrait>,
+) -> AnyElement {
+    let Some(custom) = custom.filter(|p| p.valid()) else {
+        return avatar(nick, t, compact).into_any_element();
+    };
+    let pixels = custom.pixels.clone();
+    let side = if compact { 16.0 } else { 24.0 };
+    let pixel = if compact { 1.0 } else { 2.0 };
+    let margin = if compact { 2.0 } else { 0.0 };
+    canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                for (index, &value) in pixels.iter().enumerate() {
+                    let Some(color) = value
+                        .checked_sub(1)
+                        .and_then(|i| CUSTOM_COLORS.get(i as usize))
+                    else {
+                        continue;
+                    };
+                    window.paint_quad(fill(
+                        Bounds {
+                            origin: point(
+                                bounds.origin.x
+                                    + px(margin + (index % PORTRAIT_SIDE) as f32 * pixel),
+                                bounds.origin.y
+                                    + px(margin + (index / PORTRAIT_SIDE) as f32 * pixel),
+                            ),
+                            size: size(px(pixel), px(pixel)),
+                        },
+                        rgb(*color),
+                    ));
+                }
+            });
+        },
+    )
+    .w(px(side))
+    .h(px(side))
+    .flex_shrink_0()
+    .into_any_element()
+}
+
+pub fn avatar(
+    nick: &str,
+    t: &crate::theme::Theme,
+    compact: bool,
+) -> impl gpui_kit::IntoElement + use<> {
     // FNV-1a, rather than DefaultHasher, keeps identities stable across runs.
     let hash = nick.bytes().fold(0xcbf29ce484222325_u64, |hash, byte| {
         (hash ^ u64::from(byte.to_ascii_lowercase())).wrapping_mul(0x100000001b3)
@@ -258,4 +339,21 @@ pub fn avatar(nick: &str, t: &crate::theme::Theme, compact: bool) -> impl gpui_k
     .w(px(side))
     .h(px(side))
     .flex_shrink_0()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CUSTOM_COLORS, Portrait};
+
+    #[test]
+    fn custom_portrait_validation() {
+        let mut portrait = Portrait::blank();
+        assert!(portrait.valid());
+        portrait.pixels[0] = CUSTOM_COLORS.len() as u8;
+        assert!(portrait.valid());
+        portrait.pixels[0] += 1;
+        assert!(!portrait.valid());
+        portrait.pixels.pop();
+        assert!(!portrait.valid());
+    }
 }

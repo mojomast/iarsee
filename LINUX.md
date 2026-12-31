@@ -1,31 +1,27 @@
-# iarsee on Linux (`0.1.3 — Vermont`)
+# iarsee on Linux (`0.1.4 — Ritz`)
 
 The Linux port targets X11 and Wayland using Rust, GPUI Kit with both display
-backends, Wasmtime, and bundled SQLite. Vermont includes six themes, a
-local plugin catalog, and a separate [Tailcat Contacts panel](PEERS.md).
+backends, Wasmtime, and bundled SQLite. Ritz includes seven themes, a
+local catalog, an opt-in online marketplace and a [Tailcat Contacts panel](PEERS.md).
 
 ## Installation
 
-These commands assume a locally built or verified Vermont package. Examples
-use `x86_64` release filenames. The Debian package declares
-the corresponding Debian architecture (`amd64`).
+Download the `.deb` (`amd64`) or portable `.tar.gz` and `SHA256SUMS.txt`
+from the [Ritz release](https://github.com/mojomast/iarsee/releases/tag/v0.1.4).
+Both packages are unsigned. AppImage is an optional local build target.
+Verify the downloaded package before installing it, then choose one method:
 
 ```bash
-# AppImage
-chmod +x iarsee-0.1.3-Vermont-linux-x86_64.AppImage
-./iarsee-0.1.3-Vermont-linux-x86_64.AppImage
+sha256sum --ignore-missing -c SHA256SUMS.txt
 
 # Debian / Ubuntu
-sudo apt install ./iarsee-0.1.3-Vermont-linux-x86_64.deb
+sudo apt install ./iarsee-0.1.4-Ritz-linux-x86_64.deb
 iarsee
 
 # Portable .tar.gz (launch from any working directory)
-tar -xzf iarsee-0.1.3-Vermont-linux-x86_64.tar.gz
-./iarsee-0.1.3-Vermont-linux-x86_64/bin/iarsee
+tar -xzf iarsee-0.1.4-Ritz-linux-x86_64.tar.gz
+./iarsee-0.1.4-Ritz-linux-x86_64/bin/iarsee
 ```
-
-Compare downloaded files with the release's `SHA256SUMS.txt` using
-`sha256sum --ignore-missing -c SHA256SUMS.txt`. The artifacts are unsigned.
 
 ## Building from source
 
@@ -69,12 +65,14 @@ Build on the target Linux architecture. The packager uses the host triple
 and offline, locked Cargo metadata to collect available license texts for
 the client, SDK examples and Beacon. Review `NOTICES.txt` before distribution,
 especially entries with only an SPDX declaration.
+Documentation and screenshots are selected from Git-tracked files, so add new
+release resources to the index before packaging.
 
 To recheck an extracted tarball or a Debian package's extracted `usr/`
 directory from the source checkout:
 
 ```bash
-python3 check_desktop.py linux /path/to/extracted/prefix --version 0.1.3
+python3 check_desktop.py linux /path/to/extracted/prefix --version 0.1.4
 ```
 
 The check verifies the staged layout, notices, metadata version, manifest
@@ -87,12 +85,13 @@ per-platform package validation are separate.
   `${XDG_DATA_HOME:-$HOME/.local/share}/iarsee/iarsee.sqlite3`. User themes can
   go in `${XDG_CONFIG_HOME:-$HOME/.config}/iarsee/themes`.
 - **Bundled resources:** Look under `<prefix>/share/iarsee` (`/usr/share/iarsee`
-  for `.deb`, `usr/share/iarsee` inside the AppImage). Packages include all six
+  for `.deb`, `usr/share/iarsee` inside the AppImage). Packages include all seven
   themes, seven bundled Wasm apps, Poll, Spark and Beacon native ELF apps,
   SDK sources, screenshots, and documentation.
 - **Local catalog:** Open `/catalog` and enter
   `<prefix>/share/iarsee/catalog` to browse the bundled `maple` package.
-  The browser accepts a local directory and does not fetch packages.
+  **Browse online** explicitly requests the hosted marketplace. Loading
+  screenshots, installing packages and granting access are separate steps.
   For AppImage users, extract it to a stable directory to access the
   catalog from a predictable path. See [package trust](PACKAGES.md) for
   publisher verification and installation.
@@ -122,7 +121,7 @@ experiment. This branch ships its Windows helper sources only.
 
 ## Windows reference screenshots and Linux display notes
 
-- [Workspace](docs/screenshots/workspace.png)
+- [Workspace](docs/screenshots/ritz-workspace.png)
 - [Channel manager](docs/screenshots/channel.png)
 - [Tiled split panes](docs/screenshots/split.png)
 - [Floating pane](docs/screenshots/floating.png)
@@ -130,7 +129,7 @@ experiment. This branch ships its Windows helper sources only.
 - [Plugin manager](docs/screenshots/plugins.png)
 
 The 0.1.2 Linux port was tested on Ubuntu 22.04.5 LTS with KDE Plasma on X11
-using Mesa software rendering. Those results do not establish Vermont
+using Mesa software rendering. Those results do not establish Ritz
 compatibility. If a non-composited X11 desktop with Mesa's software Vulkan
 driver shows a blank window, the port used OpenGL/EGL by running:
 

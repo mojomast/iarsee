@@ -14,6 +14,26 @@ mod tests;
 
 pub type Key = (usize, usize);
 
+pub const PAGE_SIZE: usize = 25;
+const DEFAULT_BINDINGS: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
+pub const KEY_LABELS: [&str; 15] = [
+    "Unassigned",
+    "Next unread",
+    "Unread inbox",
+    "Channel browser",
+    "Friends",
+    "Script Studio",
+    "Conversation links",
+    "Plugin marketplace",
+    "Desktop & colors",
+    "Trusted contacts",
+    "New chat window",
+    "Recent history",
+    "Mentions",
+    "Pixel portraits",
+    "Type & effects",
+];
+
 pub struct Link {
     pub session: Session,
     tx: Option<mpsc::Sender<NetCmd>>,
@@ -63,6 +83,11 @@ pub struct Workspace {
     pub profiles: Vec<Profile>,
     pub alert: String,
     pub results: Option<(String, Vec<Line>)>,
+    search_query: String,
+    pending_search: Option<(String, String, Option<String>)>,
+    result_page: usize,
+    pub bindings: [u8; 8],
+    pub theme_revision: u64,
     pub logging: bool,
     pub plugins: plugins::Host,
     pub automation: automation::Automation,
@@ -109,6 +134,7 @@ impl Workspace {
             "logging",
             "compact",
             "appearance",
+            "bindings",
         ] {
             store.load(key);
         }
@@ -133,6 +159,11 @@ impl Workspace {
             profiles: Vec::new(),
             alert: String::new(),
             results: None,
+            search_query: String::new(),
+            pending_search: None,
+            result_page: 0,
+            bindings: DEFAULT_BINDINGS,
+            theme_revision: 0,
             logging: false,
             plugins: plugins::Host::new(),
             automation: automation::Automation::default(),
@@ -163,6 +194,9 @@ impl Workspace {
     }
 
     pub fn select(&mut self, key: Key) {
+        if self.active != key {
+            self.dismiss_results();
+        }
         if self.other == Some(key) {
             self.other = Some(self.active);
         }
@@ -188,6 +222,48 @@ impl Workspace {
         let i = keys.iter().position(|&k| k == self.active).unwrap_or(0);
         let step = if forward { 1 } else { keys.len() - 1 };
         self.select(keys[(i + step) % keys.len()]);
+    }
+
+    pub fn unread(&self) -> Vec<Key> {
+        let mut keys = self.keys();
+        if let Some(i) = keys.iter().position(|key| *key == self.active) {
+            keys.rotate_left(i + 1);
+        }
+        keys.retain(|&key| {
+            let b = self.buffer(key);
+            b.unread > 0 || b.mentions > 0
+        });
+        keys.sort_by_key(|&key| self.buffer(key).mentions == 0);
+        keys
+    }
+
+    pub fn next_unread(&mut self) {
+        if let Some(&key) = self.unread().first() {
+            self.select(key);
+        } else {
+            self.alert = "All caught up".into();
+        }
+    }
+
+    pub fn change_binding(&mut self, slot: usize, forward: bool) {
+        let Some(value) = self.bindings.get_mut(slot) else {
+            return;
+        };
+        let count = KEY_LABELS.len() as u8;
+        *value = (*value + if forward { 1 } else { count - 1 }) % count;
+        self.save_bindings();
+    }
+
+    pub fn reset_bindings(&mut self) {
+        self.bindings = DEFAULT_BINDINGS;
+        self.save_bindings();
+    }
+
+    fn save_bindings(&self) {
+        self.store.save(
+            "bindings",
+            &serde_json::to_string(&self.bindings).expect("serialize keys"),
+        );
     }
 
     pub fn split(&mut self) {
@@ -327,6 +403,13 @@ impl Workspace {
                 let active = (self.focused && self.active.0 == n).then_some(self.active.1);
                 let link = &mut self.links[n];
                 let session = &mut link.session;
+                // Batch playback is display-only. Keep it out of the live event
+                // path, including roster changes, hidden buffers and the logger.
+                if matches!(&event, NetEvent::Message(wire) if wire.command == "BATCH" || wire.tags.contains_key("batch"))
+                {
+                    dirty |= !session.receive_highlights(event, active, &[]).is_empty();
+                    continue;
+                }
                 let live_chat =
                     matches!(&event, NetEvent::Message(wire) if session.live_chat(wire));
                 let app_chat = match &event {
@@ -440,11 +523,19 @@ impl Workspace {
                 Reply::Preference(key, value) => match key.as_str() {
                     "theme" => {
                         if let Ok(t) = theme::load(&value) {
-                            self.theme = t
+                            self.theme = t;
+                            self.theme_revision += 1;
                         }
                     }
                     "members" => self.members = value == "true",
                     "compact" => self.compact = value == "true",
+                    "bindings" => {
+                        if let Ok(keys) = serde_json::from_str::<[u8; 8]>(&value)
+                            && keys.iter().all(|&v| (v as usize) < KEY_LABELS.len())
+                        {
+                            self.bindings = keys;
+                        }
+                    }
                     "appearance" => {
                         self.appearance = serde_json::from_str(&value).unwrap_or_default()
                     }
@@ -478,6 +569,14 @@ impl Workspace {
                     query,
                     lines,
                 } => {
+                    if !self
+                        .pending_search
+                        .as_ref()
+                        .is_some_and(|(n, b, q)| n == &network && b == &buffer && q == &query)
+                    {
+                        continue;
+                    }
+                    self.pending_search = None;
                     let title = format!(
                         "{} · {} · {}",
                         network,
@@ -551,6 +650,7 @@ impl Workspace {
             Ok(t) => {
                 self.store.save("theme", &t.name);
                 self.theme = t;
+                self.theme_revision += 1;
                 self.revision += 1;
             }
             Err(err) => self.alert = err,
@@ -659,6 +759,8 @@ impl Workspace {
                     }
                     "demo" => self.select((0, 1)),
                     "next" | "prev" => self.cycle(name == "next"),
+                    "nextunread" => self.next_unread(),
+                    "mentions" => self.search("is:mention"),
                     "users" => {
                         self.members = !self.members;
                         self.store.save("members", &self.members.to_string());
@@ -713,26 +815,62 @@ impl Workspace {
     }
 
     pub fn search(&mut self, text: &str) {
+        self.dismiss_results();
+        let text = text.trim();
+        if text.len() > 512 || text.chars().any(char::is_control) {
+            self.alert = "Enter a single search line up to 512 bytes.".into();
+            return;
+        }
+        self.search_query = text.to_owned();
         let link = &self.links[self.active.0];
         let buf = self.buffer(self.active);
         if self.active.0 == 0 || !self.logging || link.session.channel_target(&buf.name).is_none() {
-            let q = text.to_lowercase();
+            let filter = crate::storage::SearchFilter::parse(text);
             let mut found = buf
                 .lines
                 .iter()
                 .rev()
-                .filter(|line| {
-                    line.text.to_lowercase().contains(&q) || line.nick.to_lowercase().contains(&q)
-                })
-                .take(100)
+                .filter(|line| filter.matches(line))
+                .take(200)
                 .cloned()
                 .collect::<Vec<_>>();
             found.reverse();
             self.results = Some((format!("{} · {}", buf.name, text), found));
-        } else if text.is_empty() {
-            self.store.history(&link.endpoint, &buf.name, None, 100);
         } else {
-            self.store.search(&link.endpoint, &buf.name, text);
+            if text.is_empty() {
+                self.store.history(&link.endpoint, &buf.name, None, 200);
+            } else {
+                self.store.search(&link.endpoint, &buf.name, text);
+            }
+            self.pending_search = Some((
+                link.endpoint.clone(),
+                buf.name.clone(),
+                (!text.is_empty()).then(|| text.to_owned()),
+            ));
+        }
+    }
+
+    pub fn dismiss_results(&mut self) {
+        self.results = None;
+        self.pending_search = None;
+        self.result_page = 0;
+        self.search_query.clear();
+    }
+
+    pub fn search_text(&self) -> &str {
+        &self.search_query
+    }
+    pub fn result_page(&self) -> usize {
+        self.result_page
+    }
+
+    pub fn search_page(&mut self, older: bool) {
+        if let Some((_, lines)) = &self.results {
+            self.result_page = if older {
+                (self.result_page + 1).min(lines.len().saturating_sub(1) / PAGE_SIZE)
+            } else {
+                self.result_page.saturating_sub(1)
+            };
         }
     }
 
@@ -752,14 +890,6 @@ impl Workspace {
     pub fn toggle_logging(&mut self) {
         self.logging = !self.logging;
         self.store.save("logging", &self.logging.to_string());
-    }
-
-    pub fn whois(&mut self, nick: &str) -> Result<(), String> {
-        let actions = commands::parse(&format!("/whois {nick}"), "", "", &HashMap::new())?;
-        match actions.as_slice() {
-            [Action::Send(line)] => self.send(line.clone()),
-            _ => Err("Invalid WHOIS target".into()),
-        }
     }
 
     pub(crate) fn send(&mut self, raw: String) -> Result<(), String> {
@@ -897,7 +1027,11 @@ impl Workspace {
                 .try_send(NetCmd::Send(raw))
                 .map_err(|_| "Unable to queue message; try again")?;
         }
-        link.session.echo(wire, Some(b));
+        let added = link.session.echo(wire, Some(b));
+        // Skip Lab's message counter and never feed automated replies back to apps.
+        if n != 0 {
+            self.record(n, added, false);
+        }
         self.revision += 1;
         Ok(())
     }

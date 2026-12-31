@@ -31,6 +31,7 @@ pub enum Artwork {
     #[default]
     Classic,
     Vermont,
+    Ritz,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -43,9 +44,10 @@ pub enum VermontSeason {
     Winter,
 }
 
-pub const DEFAULT_NAME: &str = "Vermont";
+pub const DEFAULT_NAME: &str = "Ritz";
 
 const BUILTINS: &[&str] = &[
+    include_str!("../themes/ritz.json"),
     include_str!("../themes/vermont.json"),
     include_str!("../themes/orbit.json"),
     include_str!("../themes/ember.json"),
@@ -321,7 +323,8 @@ fn resolve(pack: &Pack) -> Result<Theme, String> {
     let artwork = match pack.get("artwork").map(Value::as_str) {
         None | Some(Some("classic")) => Artwork::Classic,
         Some(Some("vermont")) => Artwork::Vermont,
-        _ => return Err("artwork must be 'classic' or 'vermont'".into()),
+        Some(Some("ritz")) => Artwork::Ritz,
+        _ => return Err("artwork must be 'classic', 'vermont' or 'ritz'".into()),
     };
     let vermont_season = match pack.get("vermont_season").map(Value::as_str) {
         None | Some(Some("auto")) => VermontSeason::Auto,
@@ -417,21 +420,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builtins_resolve_and_default_is_vermont() {
+    fn builtins_resolve_and_default_is_ritz() {
         let packs = builtin_packs();
-        assert_eq!(packs.len(), 6);
+        assert_eq!(packs.len(), 7);
         for name in packs.keys() {
             resolve(&inherited(name, &packs, &mut Vec::new()).unwrap()).unwrap();
         }
         let default = Theme::default();
-        assert_eq!(default.name, "Vermont");
-        assert_eq!(default.artwork, Artwork::Vermont);
+        assert_eq!(default.name, "Ritz");
+        assert_eq!(default.artwork, Artwork::Ritz);
         assert_eq!(default.vermont_season, VermontSeason::Auto);
     }
 
     #[test]
     fn artwork_fields_inherit_and_legacy_packs_keep_their_artwork() {
         let mut packs = builtin_packs();
+        let vermont = resolve(&inherited("Vermont", &packs, &mut Vec::new()).unwrap()).unwrap();
+        assert_eq!(vermont.artwork, Artwork::Vermont);
         let orbit = resolve(&inherited("Orbit", &packs, &mut Vec::new()).unwrap()).unwrap();
         assert_eq!(orbit.artwork, Artwork::Classic);
         assert_eq!(orbit.bg, 0x0b0f19);

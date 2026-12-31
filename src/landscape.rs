@@ -1,12 +1,17 @@
 use gpui_kit::*;
 
+#[path = "landscape/ritz.rs"]
+mod ritz;
 #[path = "landscape/vermont.rs"]
 mod vermont;
 
 pub const ART_FRAME_INTERVAL: std::time::Duration = std::time::Duration::from_millis(125);
 
 pub fn artwork_animates(theme: &crate::theme::Theme) -> bool {
-    theme.artwork == crate::theme::Artwork::Vermont && theme.motion_ms > 0
+    matches!(
+        theme.artwork,
+        crate::theme::Artwork::Vermont | crate::theme::Artwork::Ritz
+    ) && theme.motion_ms > 0
 }
 
 /// `frame` is the decorative animation tick, or `None` for a still scene.
@@ -17,6 +22,15 @@ pub fn channel_art(
     pixel_icons: bool,
     frame: Option<u64>,
 ) -> AnyElement {
+    if theme.artwork == crate::theme::Artwork::Ritz {
+        return ritz::horizon(
+            theme,
+            compact,
+            channel,
+            frame.filter(|_| artwork_animates(theme)),
+        )
+        .into_any_element();
+    }
     if theme.artwork == crate::theme::Artwork::Vermont {
         return vermont::horizon(
             theme,
@@ -463,4 +477,25 @@ fn gradient(angle: f32, from: Rgba, to: Rgba) -> Background {
         linear_color_stop(from, 0.0),
         linear_color_stop(to, 1.0),
     )
+}
+
+#[cfg(test)]
+mod artwork_tests {
+    use super::artwork_animates;
+    use crate::theme::{Artwork, Theme};
+
+    #[test]
+    fn ritz_and_vermont_respect_theme_motion() {
+        let mut theme = Theme::default();
+        for artwork in [Artwork::Ritz, Artwork::Vermont] {
+            theme.artwork = artwork;
+            theme.motion_ms = 180;
+            assert!(artwork_animates(&theme));
+            theme.motion_ms = 0;
+            assert!(!artwork_animates(&theme));
+        }
+        theme.artwork = Artwork::Classic;
+        theme.motion_ms = 180;
+        assert!(!artwork_animates(&theme));
+    }
 }

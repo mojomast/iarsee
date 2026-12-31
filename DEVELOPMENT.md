@@ -123,6 +123,11 @@ separately. Local relay tests leave Internet connectivity unverified.
 
 ## Make a portable preview
 
+For the published packages and verification instructions, see the
+[Ritz release](https://github.com/mojomast/iarsee/releases/tag/v0.1.4).
+Build from `v0.1.4` to match that source. The steps below cover Windows;
+see [Linux](LINUX.md) and [macOS](MACOS.md) for their packaging commands.
+
 Use a clean checkout. The full package additionally needs Python 3.11+,
 `cargo-about`, CMake, NASM and `clang` on PATH. The packaging build uses
 Clang in MSVC mode to remap C diagnostic paths in both the host and Beacon;
@@ -132,6 +137,7 @@ tracked resources with an explicit list of executables. Fetching in advance
 lets `cargo-about` inspect all locked metadata offline.
 
 ```powershell
+cargo install cargo-about --version 0.9.3 --locked --features cli --bin cargo-about
 python build_preview.py
 cargo fetch --locked
 cargo fetch --locked --manifest-path sdk/Cargo.toml
@@ -140,7 +146,7 @@ cargo about generate --frozen --fail -o target/NOTICES.txt notices.hbs
 cargo about generate --frozen --fail -c about.toml -m sdk/Cargo.toml -o target/SDK-NOTICES.txt notices.hbs
 cargo about generate --frozen --fail -c about.toml -m sdk/beacon/Cargo.toml -o target/BEACON-NOTICES.txt notices.hbs
 python portable.py
-python -B verify_portable.py iarsee-0.1.3-Vermont-Windows-x64.zip
+python -B verify_portable.py iarsee-0.1.4-Ritz-Windows-x64.zip
 ```
 
 Use `python portable.py --development` for a separate local
@@ -149,15 +155,23 @@ The verifier compares every entry against the build outputs, runs all Wasm
 worker protocols, checks the signed Maple demo and tests a signed install,
 tamper rejection and update in a temporary folder.
 Inspect the archive and notices before publishing. Compare its SHA-256
-with `Get-FileHash .\iarsee-0.1.3-Vermont-Windows-x64.zip`. The checksum verifies
+with `Get-FileHash .\iarsee-0.1.4-Ritz-Windows-x64.zip`. The checksum verifies
 file integrity; it does not identify the publisher.
+
+The `Ritz release candidates` workflow builds on native Windows x64, Linux
+x86_64 and macOS runners on `feature/ritz` or manual dispatch. Download the
+archives and checksums from the run's artifacts; it does not publish a release
+or use signing secrets. The Linux job produces a tarball and Debian package,
+not an AppImage. The macOS universal bundle is ad-hoc signed, not notarized,
+and may be blocked by Gatekeeper. Artifacts are candidates for review, not
+proof of publisher identity or a substitute for interactive platform tests.
 
 For a desktop smoke check on an interactive Windows session with Pillow and
 pywin32 installed, run:
 
 ```powershell
-python smoke.py --portable iarsee-0.1.3-Vermont-Windows-x64.zip --behind F1 RIGHT SPACE SPACE LEFT ESC /split /float /effects ESC /demos
-python smoke.py --portable target/iarsee-windows-dev.zip --behind /catalog CLICK:503:405 CLICK:443:470 CHECK-MAPLE ESC '/demos maple'
+python smoke.py --portable iarsee-0.1.4-Ritz-Windows-x64.zip --behind F1 RIGHT SPACE SPACE LEFT ESC /split /float /effects ESC /demos
+python smoke.py --portable target/iarsee-windows-dev.zip --behind F4 TYPE:rust ESC '/whois fern' ESC F6 ESC F9 ESC F3 ESC F2
 python smoke.py --portable target/iarsee-windows-dev.zip --behind /detach DETACHED 'Hello from the second window' 'TYPE:New draft' MAIN /next /prev /peers
 ```
 
@@ -174,6 +188,8 @@ Generated artwork and fonts are checked in. With Pillow, NumPy and SciPy,
 run `python assets/make_icon.py` before `python assets/make_genesis.py`.
 The first script draws the stacked logo, horizontal wordmark and multi-size
 icon. The second places the wordmark over the original Genesis landscape.
+Run `python assets/make_ritz.py` for the Ritz marquee. The skyline in
+`src/landscape/ritz.rs` uses the local clock and calendar.
 Run `python assets/make_vermont.py` for the Vermont title card. The seasonal
 channel scenes are rendered by `src/landscape/vermont.rs`. The previous card
 can be rebuilt with `python assets/make_chalmers.py`.

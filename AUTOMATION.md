@@ -33,6 +33,27 @@ channel request; see the FAQ example in the [main guide](GUIDE.md#aliases-script
 
 ## Local scripting
 
+### Ritz Script Studio
+
+Open Script Studio from the application tools. The multi-line editor accepts
+paste and normal editing; its colored, numbered preview identifies supported
+commands and comments. Reset compiles the entire document, Step executes one
+line, and Dry run executes the remaining lines. The trace shows each line and
+its local result, including errors and skipped conditions. Editing invalidates
+the current debugger. Reset starts over with empty, isolated counters; Studio
+does not alter live handlers, routines, or counters and does not send messages.
+The editor contents and debugger are session-only.
+
+Studio accepts at most 8,192 bytes and 64 executable lines. Blank lines and
+lines beginning with `;` are ignored. Use one action per line, optionally with
+a leading `/`. Supported mIRC-inspired primitives are `set %n <integer>`,
+`unset %n`, `inc %n`, `dec %n`, `echo <text>` (an alias of local `notice`),
+and `if %n >= 3 then <primitive>`. Conditions support the comparisons listed
+below, and cannot nest. `%n` expands only in local notices; `%%` is a literal
+percent. This is a deliberately small compatibility subset, not a mIRC
+interpreter: arbitrary commands, network access, scripting events and incoming
+chat evaluation are not supported. Errors stop a dry run.
+
 `/script help` summarizes the session-only scripting commands. Examples:
 
 ```
@@ -49,8 +70,9 @@ channel request; see the FAQ example in the [main guide](GUIDE.md#aliases-script
 Counters are signed 64-bit integers; undefined counters start at zero. Names use
 letters, digits and underscores, are case-insensitive, and are at most 32
 characters. A routine has up to eight semicolon-separated steps: `inc %name`,
-`notice <text>`, or `if %name >= 3 then <action>`, where the conditional action
-is an `inc` or `notice`. Comparisons are `==`, `!=`, `<`, `<=`, `>`, and `>=`;
+`dec %name`, `set %name <integer>`, `unset %name`, `notice <text>` (or `echo`),
+or `if %name >= 3 then <action>`, where the conditional action is one of those
+primitive actions. Comparisons are `==`, `!=`, `<`, `<=`, `>`, and `>=`;
 use spaces around the comparison and `then`. Steps execute in order. Notices
 expand `%name` to the current counter value (zero when undefined); use `%%` for
 a literal percent. Notice text is limited to 300 bytes before expansion and
@@ -58,7 +80,7 @@ a literal percent. Notice text is limited to 300 bytes before expansion and
 used literally within a routine notice.
 
 A handler tests whether live channel chat contains one word, case-insensitively,
-and performs one `inc`, `notice`, `if`, or `run <routine>` action. Define the
+and performs one primitive action, `if`, or `run <routine>` action. Define the
 routine before registering its handler; later redefinitions take effect for
 that handler. Routines cannot call routines, so recursion is impossible. There
 are at most 64 handlers, variables, and routines of each kind, and at most 64

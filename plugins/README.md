@@ -1,4 +1,4 @@
-# Apps and plugins in iarsee 0.1.3
+# Apps and plugins in iarsee 0.1.4
 
 Start iarsee from the project root or extracted portable folder. It scans
 `plugins/<id>/plugin.toml` with all plugins disabled. Use `/demos` for examples
@@ -12,8 +12,9 @@ apps and expires their grants; review and enable them again. For development,
 launch with `--watch-plugins` to rescan after changes to `.toml`, `.wat`,
 `.wasm`, `.exe` or `.key` files under `plugins/`. The watcher is off by
 default, and its rescans also expire grants without restarting apps.
-Unsigned developer folders are supported. Browse signed local releases in
-`/catalog` or use the [package CLI](../PACKAGES.md). Maple is an optional
+Unsigned developer folders are supported. Browse local releases in
+`/catalog`, choose **Browse online** to check the marketplace, or use the
+[package CLI](../PACKAGES.md). Maple is an optional
 signed example with a dedicated demo key. For other publishers, verify the
 full key independently before installing. The manager
 labels verified publishers. Signing grants neither channel access nor native

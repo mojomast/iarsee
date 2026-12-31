@@ -9,6 +9,48 @@ use std::time::Duration;
 const QUEUE_CAPACITY: usize = 1024;
 const SEARCH_LIMIT: i64 = 200;
 
+#[derive(Default)]
+pub(crate) struct SearchFilter {
+    pub nick: Option<String>,
+    pub mentions: bool,
+    pub terms: Vec<String>,
+}
+
+impl SearchFilter {
+    pub fn parse(raw: &str) -> Self {
+        let mut filter = Self::default();
+        for token in raw.split_whitespace() {
+            if token.eq_ignore_ascii_case("is:mention") {
+                filter.mentions = true;
+            } else if let Some(nick) = token.strip_prefix("from:").filter(|n| !n.is_empty()) {
+                filter.nick = Some(nick.to_owned());
+            } else {
+                filter.terms.push(token.to_lowercase());
+            }
+        }
+        filter
+    }
+
+    pub fn matches(&self, line: &Line) -> bool {
+        if self.mentions && !line.highlight
+            || self
+                .nick
+                .as_ref()
+                .is_some_and(|nick| !line.nick.eq_ignore_ascii_case(nick))
+        {
+            return false;
+        }
+        if self.terms.is_empty() {
+            return true;
+        }
+        let text = line.text.to_lowercase();
+        let author = line.nick.to_lowercase();
+        self.terms
+            .iter()
+            .all(|word| text.contains(word) || author.contains(word))
+    }
+}
+
 #[derive(Debug)]
 pub enum Reply {
     Preference(String, String),
@@ -251,25 +293,40 @@ fn search_lines(
     query: &str,
 ) -> rusqlite::Result<Vec<(i64, Line)>> {
     // Quote user text so FTS operators and punctuation are not parsed as query syntax.
-    let expression = query
-        .split(|character: char| character.is_whitespace() || character == '\0')
-        .filter(|term| !term.is_empty())
+    let filter = SearchFilter::parse(query);
+    let expression = filter
+        .terms
+        .iter()
         .map(|term| format!("\"{}\"", term.replace('"', "\"\"")))
         .collect::<Vec<_>>()
         .join(" ");
-    if expression.is_empty() {
+    if expression.is_empty() && !filter.mentions && filter.nick.is_none() {
         return Ok(Vec::new());
     }
-
-    let mut statement = connection.prepare_cached(
+    // A filter-only query does not need a full-text match.
+    let sql = if expression.is_empty() {
+        "SELECT id, time, nick, text, kind, highlight FROM lines
+         WHERE network = ?2 AND buffer = ?3 AND (?5 IS NULL OR nick = ?5 COLLATE NOCASE)
+           AND (NOT ?6 OR highlight)
+         ORDER BY id DESC LIMIT ?4"
+    } else {
         "SELECT lines.id, lines.time, lines.nick, lines.text, lines.kind, lines.highlight
          FROM line_search JOIN lines ON lines.id = line_search.rowid
          WHERE line_search MATCH ?1 AND network = ?2 AND buffer = ?3
-         ORDER BY lines.id DESC LIMIT ?4",
-    )?;
+           AND (?5 IS NULL OR lines.nick = ?5 COLLATE NOCASE) AND (NOT ?6 OR lines.highlight)
+         ORDER BY lines.id DESC LIMIT ?4"
+    };
+    let mut statement = connection.prepare_cached(sql)?;
     let mut lines = statement
         .query_map(
-            params![expression, network, buffer, SEARCH_LIMIT],
+            params![
+                expression,
+                network,
+                buffer,
+                SEARCH_LIMIT,
+                filter.nick,
+                filter.mentions
+            ],
             read_line,
         )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -425,6 +482,16 @@ mod tests {
 
         store.search("net", "#chat", "  ");
         assert!(lines(&store, Some("  ")).is_empty());
+        for (query, count) in [
+            ("from:Möira is:mention lighthouse", 2),
+            ("from:Möira", 3),
+            ("is:mention", 3),
+            ("from:someone", 0),
+            ("from:Möira latest", 1),
+        ] {
+            store.search("net", "#chat", query);
+            assert_eq!(lines(&store, Some(query)).len(), count);
+        }
         store.history("net", "#chat", None, 0);
         assert!(lines(&store, None).is_empty());
     }

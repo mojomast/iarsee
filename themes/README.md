@@ -4,7 +4,7 @@ In a Windows portable folder, place a JSON file in `./themes`. On Linux use
 `${XDG_CONFIG_HOME:-$HOME/.config}/iarsee/themes`; on macOS use
 `~/Library/Application Support/iarsee/themes`.
 Themes are selected by their declared `name`, not their filename. The embedded
-themes are Vermont (the default), Orbit, Ember, Aurora, Graphite, and Paper. A local theme replaces an
+themes are Ritz (the default), Vermont, Orbit, Ember, Aurora, Graphite, and Paper. A local theme replaces an
 embedded theme with the same name; local names must be unique, ignoring case.
 
 For example, save this as `themes/my-orbit.json`:
@@ -45,7 +45,7 @@ marked optional.
 | `font_size` | Chat font in logical pixels, 8–48. Compact layout uses one pixel less, minimum 9. |
 | `radius` | Number from 0 to 32, inclusive |
 | `motion_ms` | Integer from 0 to 10000, inclusive. Zero also freezes animated artwork. |
-| `artwork` | Optional: `classic` (the fallback for older packs) or `vermont` for Vermont channel artwork |
+| `artwork` | Optional: `classic` (the fallback for older packs), `ritz`, or `vermont` for channel artwork |
 | `vermont_season` | Optional: `auto` (local calendar), `spring`, `summer`, `autumn`, or `winter`. Applies to Vermont artwork only. |
 
 Colors are `#RRGGBB` strings or `$token` references. References can name an
@@ -60,6 +60,26 @@ Vermont draws a covered bridge in `#lounge`, the Burlington waterfront in
 aerial tram in `#hardware`. The scenery changes with the seasons. The Artwork
 appearance toggle hides the scene; the Motion toggle and system reduced-motion
 setting leave a still view.
+
+Ritz draws a pixel-art theater and skyline. Its sky follows local time and its
+seasonal particles follow the local calendar; these are decorative, not live
+weather data. Motion off freezes the scene. Select Vermont explicitly to retain
+its scenery, or use `classic` for the original channel art. Fonts remain
+controlled by the existing appearance settings, independently of theme packs.
+
+## Local nickname portraits
+
+`/avatars` opens a 12×12 pixel editor. Enter a nickname and choose **Load nick**,
+select a color (× erases), and click pixels. **Apply** previews the design in
+this session; **Save locally** explicitly saves all applied designs, including
+removals. **Use default** removes the selected override, restoring the original
+generated portrait. Clear only changes the draft until Apply is selected.
+
+Portraits are stored separately from theme packs in `nick-avatars.json` in
+iarsee's user data directory. They are local decorations and are never sent to
+IRC. Matching is ASCII case-insensitive by nickname, across networks: a nick
+can be reused or impersonated, so a portrait is not proof of identity. The
+existing appearance controls still decide whether portraits are shown.
 
 ## Validation and limitations
 

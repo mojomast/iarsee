@@ -1,5 +1,7 @@
-//! Explicit, in-memory contact sessions owned by the desktop host.
+//! Explicit contact sessions and local social records owned by the desktop host.
+pub mod group;
 mod session;
+pub mod social;
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ring::rand::{SecureRandom, SystemRandom};
@@ -56,6 +58,7 @@ pub enum PeerError {
     TransferFailed,
     Protocol,
     LimitExceeded,
+    InvalidRoster,
 }
 
 impl fmt::Display for PeerError {
@@ -81,6 +84,7 @@ impl fmt::Display for PeerError {
             Self::TransferFailed => "The contact could not save the file.",
             Self::Protocol => "The contact sent incompatible or invalid session data.",
             Self::LimitExceeded => "The contact session exceeded its resource limits.",
+            Self::InvalidRoster => "A room needs a host and two or three distinct verified guests.",
         })
     }
 }
@@ -175,7 +179,25 @@ pub struct PeerService {
     identity: Identity,
     events: mpsc::Sender<PeerEvent>,
     active: Arc<Mutex<Option<Active>>>,
+    network_in_use: Arc<AtomicBool>,
     relay: Relay,
+}
+
+struct NetworkLease(Arc<AtomicBool>);
+
+impl NetworkLease {
+    fn acquire(in_use: &Arc<AtomicBool>) -> Result<Self, PeerError> {
+        in_use
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| PeerError::Busy)?;
+        Ok(Self(in_use.clone()))
+    }
+}
+
+impl Drop for NetworkLease {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 #[derive(Clone, Default)]
@@ -309,6 +331,7 @@ impl PeerService {
                 identity: Identity::generate(),
                 events,
                 active: Arc::default(),
+                network_in_use: Arc::default(),
                 relay: Relay::Public,
             },
             PeerEvents { rx },
@@ -317,6 +340,15 @@ impl PeerService {
 
     pub fn public_key(&self) -> String {
         format_key(self.identity.public_key())
+    }
+
+    pub fn group_service(&self) -> (group::GroupService, group::GroupEvents) {
+        group::GroupService::new(
+            self.runtime.clone(),
+            self.identity.clone(),
+            self.relay.clone(),
+            self.network_in_use.clone(),
+        )
     }
 
     pub fn invite(&self, expected_key: &str) -> Result<(), PeerError> {
@@ -393,6 +425,7 @@ impl PeerService {
         if self.events.capacity() < 3 {
             return Err(PeerError::QueueFull);
         }
+        let lease = NetworkLease::acquire(&self.network_in_use)?;
         let (commands, rx) = mpsc::channel(16);
         let (end, stop) = oneshot::channel();
         let work = Work {
@@ -414,6 +447,7 @@ impl PeerService {
             let mut work = work;
             let reason = work.run(start, stop).await;
             let mut active = active.lock().unwrap();
+            drop(lease);
             let _ = work.events.try_send(PeerEvent::Ended { reason });
             *active = None;
         });
@@ -466,22 +500,7 @@ impl Work {
         stop: &mut oneshot::Receiver<()>,
     ) -> Result<(), EndReason> {
         let token = random_bytes()?;
-        let mut config = ServerConfig {
-            key: Some(self.identity.clone()),
-            region_id: RELAY_REGION,
-            admission: Admission::Only([expected].into()),
-            udp: UdpMode::Disabled,
-            block_local_probes: true,
-            max_streams_per_peer: NonZeroUsize::new(1),
-            ..Default::default()
-        };
-        #[cfg(test)]
-        if let Relay::Local(region) = &self.relay {
-            config.region = Some(region.clone());
-            config.region_id = 0;
-        }
-        // Also mutates the production config on builds without the test relay.
-        config.recovery_timeout = Some(SETUP_TIMEOUT);
+        let config = server_config(self.identity.clone(), [expected], &self.relay);
         let server = tokio::select! {
             biased;
             _ = &mut *stop => return Err(EndReason::Local),
@@ -551,16 +570,7 @@ impl Work {
     ) -> Result<(), EndReason> {
         let deadline = Instant::now() + invitation.remaining()?;
         let expected = invitation.address.peer_key();
-        let mut config = ClientConfig::new(invitation.address);
-        #[cfg(test)]
-        if matches!(self.relay, Relay::Local(_)) {
-            // The test policy compared the whole locally configured region before approval.
-            config = config.approve_embedded();
-        }
-        config.identity = self.identity.clone();
-        config.udp = UdpMode::Disabled;
-        config.block_local_probes = true;
-        config.recovery_timeout = Some(SETUP_TIMEOUT);
+        let config = client_config(self.identity.clone(), invitation.address, &self.relay);
         let client = tokio::select! {
             biased;
             _ = &mut *stop => return Err(EndReason::Local),
@@ -621,6 +631,44 @@ impl Work {
             result = timeout(SESSION_LIFETIME, session) => result.unwrap_or(Err(EndReason::SessionExpired)),
         }
     }
+}
+
+fn server_config(
+    identity: Identity,
+    keys: impl IntoIterator<Item = PeerKey>,
+    relay: &Relay,
+) -> ServerConfig {
+    let mut config = ServerConfig {
+        key: Some(identity),
+        region_id: RELAY_REGION,
+        admission: Admission::Only(keys.into_iter().collect()),
+        udp: UdpMode::Disabled,
+        block_local_probes: true,
+        max_streams_per_peer: NonZeroUsize::new(1),
+        ..Default::default()
+    };
+    #[cfg(test)]
+    if let Relay::Local(region) = relay {
+        config.region = Some(region.clone());
+        config.region_id = 0;
+    }
+    let _ = relay;
+    config.recovery_timeout = Some(SETUP_TIMEOUT);
+    config
+}
+
+fn client_config(identity: Identity, address: Address, relay: &Relay) -> ClientConfig {
+    let mut config = ClientConfig::new(address);
+    #[cfg(test)]
+    if matches!(relay, Relay::Local(_)) {
+        config = config.approve_embedded();
+    }
+    let _ = relay;
+    config.identity = identity;
+    config.udp = UdpMode::Disabled;
+    config.block_local_probes = true;
+    config.recovery_timeout = Some(SETUP_TIMEOUT);
+    config
 }
 
 fn map_setup<T>(

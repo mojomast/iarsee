@@ -1,3 +1,56 @@
+## iarsee 0.1.4 · Ritz — desktop preview
+
+[Download Ritz](https://github.com/mojomast/iarsee/releases/tag/v0.1.4) for Windows, Linux or macOS. Start offline in **iarsee Lab**, then use **Ctrl+N** (**⌘N** on macOS) to connect when you're ready.
+
+![Ritz in the offline Lab](https://raw.githubusercontent.com/mojomast/iarsee/v0.1.4/docs/screenshots/ritz-workspace.png)
+
+### Choose a package
+
+Back up your previous installation and data. Compare the SHA-256 of your download with [SHA256SUMS.txt](https://github.com/mojomast/iarsee/releases/download/v0.1.4/SHA256SUMS.txt) before opening it. Checksums verify file integrity only.
+
+| Platform | Package and installation |
+| --- | --- |
+| Windows x64 | Run `Get-FileHash .\iarsee-0.1.4-Ritz-Windows-x64.zip` in PowerShell. Extract the entire unsigned ZIP to a new writable folder and run `iarsee.exe`. |
+| [Linux x86_64](LINUX.md#installation) | Use the unsigned `.deb` on Debian or Ubuntu, or extract the `.tar.gz` and run `bin/iarsee`. Check the file with `sha256sum`. |
+| [macOS universal](MACOS.md#installation) | Use `shasum -a 256` on the DMG or ZIP. Copy `iarsee.app` to Applications. The Apple silicon and Intel build is ad-hoc signed without Developer ID or notarization. Gatekeeper may block launch. |
+
+### New since Vermont
+
+- Browse `/list`, open WHOIS cards, and review channel changes. Server denials for operator privileges, channel membership and sending appear in the affected channel and Status.
+- Step through local scripts in **Script Studio**. Browse the signed marketplace on request and review permissions separately after installation.
+- Bookmark friends, see shared-channel presence and set up experimental encrypted rooms for three or four verified devices.
+- Try the Ritz skyline, pixel portraits, custom colors, an unread widget and remappable function keys. Vermont and the other five themes remain available.
+- Jump to unread conversations and search by sender or mention. Long history pages now scroll without overlapping rows. With channel logging enabled, scheduled messages and automatic FAQ replies appear in saved history.
+
+### Try Ritz in the offline Lab
+
+1. Press **F4** to browse channels or enter `/whois fern`.
+2. Press **F6** to step through a local example in Script Studio.
+3. Press **F9** to change the palette or add the draggable unread widget.
+   Open `/avatars` to draw nickname portraits and **F1** for the new reel.
+4. Try `/search from:fern tea`, `/unread` and `/keys` for [shortcuts](GUIDE.md#ritz-shortcuts).
+
+### Before going online
+
+Connections, logging and plugin activation remain opt-in. `/catalog` can
+check a GitHub-hosted index on request. Verify publishers independently.
+`/links` requests an image only when you choose **Load image**; the site
+receives your IP address. Browser navigation follows the browser's own rules.
+
+`/friends` includes experimental three- and four-person Tailcat rooms.
+Everyone must verify device keys separately. The host reads and forwards
+messages and controls attribution. Keep invitations out of IRC. Public relay,
+physical multi-monitor and native credential-store testing remain open.
+See [peer limits](PEERS.md), [links](LINKS.md) and [package trust](PACKAGES.md).
+
+### Verification and limits
+
+Two Windows clients on one PC exercised live IRC over TLS on Libera.Chat, including moderation, private chat, a quiz and a shared poll. A follow-up run verified permission errors and opt-in logging for timers and FAQ replies. The offline Lab covered history pagination, wrapping and both layout densities.
+
+Native builds and automated checks cover all three platforms. Linux X11 and Wayland sessions, macOS Finder and Gatekeeper behavior, and cross-device peer sessions still need hands-on testing. Native plugins start locked. See the [user guide](GUIDE.md), [plugin permissions](plugins/README.md) and [desktop checklist](PORTING.md).
+
+---
+
 ## iarsee 0.1.3 · Vermont — Windows x64 preview
 
 Press **F1** for Vermont’s animated changelog and credits. **Space** pauses the reel, **Left/Right** jump between sections, and **Replay** starts over. Turn off motion in `/effects` for a scrollable reader.
