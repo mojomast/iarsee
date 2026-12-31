@@ -1,0 +1,6 @@
+version = 3
+id = "faq"
+title = "Channel FAQ"
+component = "faq.wat"
+actions = ["Pause", "Resume"]
+permissions = ["channel.commands", "channel.reply"]

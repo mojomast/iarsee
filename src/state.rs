@@ -57,8 +57,22 @@ impl Session {
         }
     }
 
-    pub fn receive(&mut self, event: NetEvent, active: Option<usize>) -> Vec<(usize, Line)> {
-        let (lines, count_unread) = match event {
+    pub fn live_chat(&self, wire: &Wire) -> bool {
+        matches!(wire.command.as_str(), "PRIVMSG" | "NOTICE")
+            && !wire.prefix.is_empty()
+            && !wire.tags.contains_key("batch")
+            && self.history_target(wire).is_none()
+            && !same(source(&wire.prefix), &self.nick, self.mapping())
+    }
+
+    pub fn receive_highlights(
+        &mut self,
+        event: NetEvent,
+        active: Option<usize>,
+        highlights: &[String],
+    ) -> Vec<(usize, Line)> {
+        let eligible = matches!(&event, NetEvent::Message(wire) if self.live_chat(wire));
+        let (mut lines, count_unread) = match event {
             NetEvent::Status(text) => {
                 (vec![(STATUS, make_line(None, "", text, Kind::Event))], true)
             }
@@ -91,6 +105,17 @@ impl Session {
                 )
             }
         };
+        if eligible && !highlights.is_empty() {
+            for (index, line) in &mut lines {
+                if *index != STATUS && matches!(line.kind, Kind::Chat | Kind::Action | Kind::Notice)
+                {
+                    let text = line.text.to_lowercase();
+                    line.highlight |= highlights
+                        .iter()
+                        .any(|word| text.contains(&word.to_lowercase()));
+                }
+            }
+        }
         self.append(lines, active, count_unread)
     }
 
@@ -145,13 +170,40 @@ impl Session {
     /// Never infer a grant from the rendered buffer: history and status-target
     /// messages can also be routed into a normal channel timeline.
     pub fn app_chat(&self, msg: &Wire) -> bool {
-        msg.command == "PRIVMSG"
-            && !msg.tags.contains_key("batch")
-            && msg.params.first().is_some_and(|name| {
-                name.starts_with(['#', '&'])
-                    && !name.contains(',')
-                    && self.channel_target(name) == Some(name.as_str())
-            })
+        msg.command == "PRIVMSG" && msg.params.len() == 2 && self.app_target(msg).is_some()
+    }
+
+    fn app_target<'a>(&self, msg: &'a Wire) -> Option<&'a str> {
+        let target = msg.params.first()?.as_str();
+        (!msg.tags.contains_key("batch")
+            && target.starts_with(['#', '&'])
+            && !target.contains(',')
+            && self.channel_target(target) == Some(target))
+        .then_some(target)
+    }
+
+    /// Classify state changes before rendering. No prefix, reason, account,
+    /// affected user, topic text or server tags cross this interface.
+    pub fn app_activity(&self, msg: &Wire) -> Option<(usize, &'static str)> {
+        if !self.online || msg.prefix.is_empty() {
+            return None;
+        }
+        let kind = match msg.command.as_str() {
+            "JOIN" => "join",
+            "PART" => "part",
+            "TOPIC" if msg.params.len() == 2 => "topic",
+            "KICK"
+                if msg
+                    .params
+                    .get(1)
+                    .is_some_and(|nick| !nick.is_empty() && !nick.contains(',')) =>
+            {
+                "kick"
+            }
+            _ => return None,
+        };
+        let index = self.find(self.app_target(msg)?)?;
+        Some((index, kind))
     }
 
     pub fn channel_target<'a>(&self, target: &'a str) -> Option<&'a str> {

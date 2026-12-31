@@ -14,7 +14,18 @@ impl Iarsee {
             matches(&format!("{name} {network}")).then(|| (name.clone(), Choice::Switch(key)))
         });
         let tools = [
+            (
+                "Getting started",
+                "/start welcome onboarding",
+                Overlay::Welcome,
+            ),
+            (
+                "Channel manager",
+                "/channel /bans topic modes",
+                Overlay::Channel,
+            ),
             ("Connect to a server", "/connect /server", Overlay::Connect),
+            ("Saved profiles", "/profiles networks", Overlay::Profiles),
             ("Join a channel", "/join /j", Overlay::Join),
             ("Search messages", "/search /find", Overlay::Search),
             ("Change theme", "/theme appearance", Overlay::Themes),
@@ -32,7 +43,7 @@ impl Iarsee {
             ),
             (
                 "About iarsee",
-                "/about Genesis version credits",
+                "/about Supernintendo Chalmers version credits changelog",
                 Overlay::About,
             ),
         ]
@@ -103,6 +114,7 @@ impl Iarsee {
             .filter(|command| {
                 ![
                     "connect",
+                    "profiles",
                     "server",
                     "join",
                     "j",
@@ -137,6 +149,10 @@ impl Iarsee {
         exact
             .into_iter()
             .chain(apps)
+            .chain(self.ws.profiles.iter().enumerate().filter_map(|(i, p)| {
+                let label = format!("{} · {}", p.address(), p.nick);
+                matches(&label).then_some((label, Choice::LoadProfile(i)))
+            }))
             .chain(buffers)
             .chain(tools)
             .chain(actions)
@@ -176,7 +192,7 @@ impl Iarsee {
         col()
             .w(px(self.metric(428., 480.)))
             .max_w_full()
-            .max_h(px(450.))
+            .max_h(px(478.))
             .overflow_hidden()
             .rounded(px(t.radius.min(self.metric(3., 8.))))
             .border_1()
@@ -222,7 +238,7 @@ impl Iarsee {
             .child(
                 col()
                     .id(title)
-                    .max_h(px(336.))
+                    .max_h(px(360.))
                     .min_h_0()
                     .overflow_y_scroll()
                     .px(px(self.metric(12., 16.)))
@@ -258,6 +274,27 @@ impl Iarsee {
     ) -> (Glyph, &'static str, String, AnyElement, AnyElement) {
         let buffer = &self.ws.buffer(self.ws.active).name;
         match panel {
+            Overlay::Welcome => (
+                Glyph::Mark,"Welcome to iarsee", format!("{}  /  {}",crate::VERSION,crate::CODENAME),
+                col().gap_2()
+                    .child(self.panel_note("Start in the offline Lab. You can try the apps here before joining a real server."))
+                    .children([
+                        ("01","Explore #lounge","Practice chat, /me waves and nickname menus.",Choice::Run("/demo".into())),
+                        ("02","Try a channel app","Make a quiz or dock a live signal monitor.",Choice::Open(Overlay::Demos)),
+                        ("03","Join a network","Set up TLS, a nickname and an optional saved login.",Choice::Open(Overlay::Connect)),
+                        ("04","Make it yours","Change the pixel fonts, animation and effects.",Choice::Open(Overlay::Appearance)),
+                    ].into_iter().map(|(number,title,hint,action)|self.tap(title,action,cx)
+                        .p_3().gap_3().bg(rgb(self.ws.theme.bg))
+                        .child(self.display(number,self.ws.theme.accent,16.))
+                        .child(col().flex_1().child(tag(title,self.ws.theme.text)).child(self.panel_note(hint)))
+                        .child(self.icon(Glyph::ChevronRight,13.,self.ws.theme.secondary))))
+                    .into_any_element(),
+                self.panel_action("What's new",Choice::Open(Overlay::About),true,cx).into_any_element()
+            ),
+            Overlay::Channel => (
+                Glyph::Hash,"Channel manager",buffer.clone(),self.channel_panel(cx).into_any_element(),
+                self.panel_note("Review every change before applying it.").into_any_element()
+            ),
             Overlay::Palette => (
                 Glyph::SquareTerminal,
                 "Command palette",
@@ -281,9 +318,26 @@ impl Iarsee {
             Overlay::Connect => (
                 Glyph::Radio,
                 "Connect to a server",
-                "Open an IRC connection in this workspace".into(),
+                "Ctrl+S saves a profile without the password.".into(),
                 self.connection(cx).into_any_element(),
-                self.panel_action("Connect", Choice::Submit, true, cx)
+                row()
+                    .gap_2()
+                    .child(self.panel_action(
+                        "Profiles",
+                        Choice::Open(Overlay::Profiles),
+                        false,
+                        cx,
+                    ))
+                    .child(self.panel_action("Save", Choice::SaveProfile, false, cx))
+                    .child(self.panel_action("Connect", Choice::Submit, true, cx))
+                    .into_any_element(),
+            ),
+            Overlay::Profiles => (
+                Glyph::Radio,
+                "Saved profiles",
+                "Select a profile to review it before connecting.".into(),
+                self.profile_list(cx).into_any_element(),
+                self.panel_action("New connection", Choice::Open(Overlay::Connect), true, cx)
                     .into_any_element(),
             ),
             Overlay::Join => (
@@ -342,8 +396,10 @@ impl Iarsee {
                         .unwrap_or_else(|| "Local input only".into())
                 ),
                 self.app_panel(cx).into_any_element(),
-                self.panel_action("Manage plugins", Choice::Open(Overlay::Plugins), false, cx)
-                    .into_any_element(),
+                row().gap_2()
+                    .child(self.panel_action("Dock",Choice::DockApp,false,cx))
+                    .child(self.panel_action("Pop out",Choice::PopApp,false,cx))
+                    .child(self.panel_action("Plugins", Choice::Open(Overlay::Plugins), false, cx)).into_any_element(),
             ),
             Overlay::About => unreachable!("About has a dedicated illustrated window"),
             Overlay::Demos => (
@@ -362,14 +418,29 @@ impl Iarsee {
                 self.panel_action("All demos", Choice::Open(Overlay::Demos), false, cx)
                     .into_any_element(),
             ),
-            Overlay::Plugins => (
-                Glyph::Puzzle,
-                "Plugins",
-                "Local extensions and their permissions".into(),
-                self.plugin_panel(cx).into_any_element(),
-                self.panel_note("Grants expire when iarsee closes.")
-                    .into_any_element(),
-            ),
+            Overlay::Plugins => {
+                let active = self
+                    .ws
+                    .plugins
+                    .entries()
+                    .iter()
+                    .filter(|e| e.enabled && e.scope.is_some())
+                    .count();
+                let footer = if active == 0 {
+                    self.panel_action("Rescan packages",Choice::ReloadApps,false,cx)
+                        .into_any_element()
+                } else {
+                    self.panel_action("Stop all channel apps", Choice::RevokeChannels, false, cx)
+                        .into_any_element()
+                };
+                (
+                    Glyph::Puzzle,
+                    "Plugins",
+                    format!("Active channel grants: {active} · session only"),
+                    self.plugin_panel(cx).into_any_element(),
+                    footer,
+                )
+            }
         }
     }
 
@@ -513,6 +584,7 @@ impl Iarsee {
                 }
                 Choice::Run(_) => (Glyph::SquareTerminal, "Command".into()),
                 Choice::Invoke(..) => (Glyph::Puzzle, "Local app".into()),
+                Choice::LoadProfile(_) => (Glyph::Radio, "Profile".into()),
                 Choice::Draft(_) => (Glyph::ArrowUp, "Compose".into()),
                 Choice::Open(p) => (
                     match p {
@@ -560,6 +632,123 @@ impl Iarsee {
             )
     }
 
+    fn profile_list(&self, cx: &Context<Self>) -> Div {
+        const PAGE: usize = 5;
+        let t = &self.ws.theme;
+        let profiles = &self.ws.profiles;
+        let start = self.choice / PAGE * PAGE;
+        let count = profiles.len();
+        if count == 0 {
+            return col().gap_2().py_3()
+                .child(tag("No saved networks yet", t.text))
+                .child(self.panel_note("Choose New connection, enter a server and nickname, then click Save. Profiles stay on this PC."));
+        }
+        col()
+            .gap_1()
+            .children(
+                profiles
+                    .iter()
+                    .enumerate()
+                    .skip(start)
+                    .take(PAGE)
+                    .map(|(i, p)| {
+                        let selected = i == self.choice;
+                        let confirm = self.forget == Some(i);
+                        let detail = if confirm {
+                            if p.tls {
+                                "Remove profile and saved login?".into()
+                            } else {
+                                format!("Forget {} on this PC?", p.nick)
+                            }
+                        } else {
+                            format!(
+                                "{}  ·  {}  ·  {}",
+                                p.nick,
+                                if p.tls { "TLS" } else { "Unencrypted" },
+                                p.channels.join(", ")
+                            )
+                        };
+                        row()
+                            .gap_1()
+                            .border_1()
+                            .border_color(rgb(if selected { t.accent } else { t.border }))
+                            .bg(rgb(t.bg))
+                            .pr_1()
+                            .child(
+                                self.tap(("profile", i), Choice::LoadProfile(i), cx)
+                                    .min_w_0()
+                                    .flex_1()
+                                    .gap_2()
+                                    .px_2()
+                                    .py_1()
+                                    .child(self.panel_mark(Glyph::Radio, 22., selected))
+                                    .child(
+                                        col()
+                                            .flex_1()
+                                            .child(div().truncate().child(p.address()))
+                                            .child(
+                                                self.panel_note(detail)
+                                                    .truncate()
+                                                    .when(confirm || !p.tls, |d| {
+                                                        d.text_color(rgb(t.warning))
+                                                    }),
+                                            ),
+                                    ),
+                            )
+                            .when(confirm, |r| {
+                                r.child(
+                                    self.tap(("cancel-forget", i), Choice::CancelForget, cx)
+                                        .p_2()
+                                        .child(tag("Cancel", t.text)),
+                                )
+                            })
+                            .child(
+                                self.tap(
+                                    ("forget", i),
+                                    if confirm {
+                                        Choice::ConfirmForget(i)
+                                    } else {
+                                        Choice::ForgetProfile(i)
+                                    },
+                                    cx,
+                                )
+                                .p_2()
+                                .child(if confirm {
+                                    tag("Remove", t.danger)
+                                } else {
+                                    tag("Forget…", t.muted)
+                                }),
+                            )
+                    }),
+            )
+            .child(
+                row()
+                    .pt_1()
+                    .justify_between()
+                    .child(self.panel_note(format!(
+                        "{}–{} of {count}   ·   ↑ ↓ select, Enter opens",
+                        start + 1,
+                        (start + PAGE).min(count)
+                    )))
+                    .when(start > 0, |r| {
+                        r.child(self.panel_action(
+                            "Previous",
+                            Choice::ProfilePage(start - PAGE),
+                            false,
+                            cx,
+                        ))
+                    })
+                    .when(start + PAGE < count, |r| {
+                        r.child(self.panel_action(
+                            "Next",
+                            Choice::ProfilePage(start + PAGE),
+                            false,
+                            cx,
+                        ))
+                    }),
+            )
+    }
+
     fn connection(&self, cx: &Context<Self>) -> Div {
         let t = &self.ws.theme;
         col()
@@ -573,7 +762,11 @@ impl Iarsee {
                     )
                     .child(self.panel_field("Nickname", None, &self.nick).w(px(148.))),
             )
-            .child(self.panel_field("Auto-join channels", Some("Optional"), &self.channels))
+            .child(self.panel_field(
+                "Auto-join channels",
+                Some("Comma separated · no keys"),
+                &self.channels,
+            ))
             .when(self.tls, |s| {
                 s.child(
                     row()
@@ -599,9 +792,39 @@ impl Iarsee {
                         col()
                             .gap_0p5()
                             .child(tag("Use TLS", t.text))
-                            .child(self.panel_note("Encrypt the connection to the server.")),
+                            .child(if self.tls {
+                                self.panel_note("Encrypt the connection to the server.")
+                            } else {
+                                self.panel_note("Traffic is unencrypted. SASL is disabled.")
+                                    .text_color(rgb(t.warning))
+                            }),
                     ),
             )
+            .when(self.tls, |s| {
+                s.child(self.panel_note("Windows Credential Manager · saved TLS profiles only"))
+                    .child(
+                        row()
+                            .gap_2()
+                            .child(self.panel_action(
+                                "Load login",
+                                Choice::Login("load"),
+                                false,
+                                cx,
+                            ))
+                            .child(self.panel_action(
+                                "Save login",
+                                Choice::Login("save"),
+                                false,
+                                cx,
+                            ))
+                            .child(self.panel_action(
+                                "Forget login",
+                                Choice::Login("forget"),
+                                false,
+                                cx,
+                            )),
+                    )
+            })
     }
 
     fn panel_checkbox(&self, checked: bool) -> Div {
@@ -813,6 +1036,25 @@ impl Iarsee {
                         Choice::Density,
                     ),
                     (
+                        "Restore workspace",
+                        "Remember window and pane positions. Connections stay manual.",
+                        self.layout_enabled(),
+                        Choice::Layout,
+                    ),
+                    (
+                        "Flash on highlights",
+                        "Signal new mentions on the Windows taskbar.",
+                        self.ws.automation.config.flash,
+                        Choice::Run(
+                            if self.ws.automation.config.flash {
+                                "/notify off"
+                            } else {
+                                "/notify on"
+                            }
+                            .into(),
+                        ),
+                    ),
+                    (
                         "Save channel history",
                         "Store live channel chat on this device.",
                         self.ws.logging,
@@ -860,6 +1102,26 @@ impl Iarsee {
         let t = &self.ws.theme;
         let entries = self.ws.plugins.entries();
         let demos = [
+            (
+                "studio",
+                Glyph::LayoutGrid,
+                "Try interactive tables, a pixel canvas and a local form.",
+            ),
+            (
+                "faq",
+                Glyph::MessagesSquare,
+                "Automatically answer !faq topics in one channel.",
+            ),
+            (
+                "quiz",
+                Glyph::Puzzle,
+                "Ask a question. Only !quiz replies reach this app.",
+            ),
+            (
+                "traffic",
+                Glyph::Columns2,
+                "Count activity without reading names or messages.",
+            ),
             (
                 "pulse",
                 Glyph::Radio,
@@ -981,29 +1243,46 @@ impl Iarsee {
                 });
                 if !e.enabled {
                     available = spec.approved && (!spec.scoped() || bound.is_some());
-                    button = if spec.native {
+                    button = if spec.reply && !spec.native {
+                        "Allow automatic replies"
+                    } else if spec.isolated {
+                        "Run isolated"
+                    } else if spec.native {
                         "Trust & run"
                     } else if spec.scoped() {
                         "Allow & open"
                     } else {
                         "Enable"
                     };
-                    action = Choice::StartApp(e.id.clone(), bound);
+                    action = Choice::StartApp(Box::new(e.clone()), bound);
                 }
                 let runtime = if !spec.native {
-                    "Wasm"
+                    "Sandboxed Wasm"
                 } else if !spec.approved {
-                    "Native locked · requires --native-app"
+                    "Native locked · --isolated-app or --native-app"
+                } else if spec.isolated {
+                    "Windows AppContainer"
                 } else {
-                    "NATIVE · full access to your PC"
+                    "NATIVE · full Windows user access"
                 };
                 let read = if spec.read {
-                    " · new messages + nicks"
+                    " · all new chat + nicks".into()
+                } else if spec.commands {
+                    format!(" · !{} requests + nicks", e.id)
+                } else {
+                    String::new()
+                };
+                let activity = if spec.activity {
+                    " · activity types (no names or text)"
                 } else {
                     ""
                 };
                 let draft = if spec.draft { " · suggest drafts" } else { "" };
-                format!("{runtime} /app {} · {destination}{read}{draft}", e.id)
+                let storage = if spec.storage { " · save 1 KiB locally" } else { "" };
+                format!(
+                    "{runtime} /app {} · {destination}{read}{activity}{draft}{storage}",
+                    e.id
+                )
             } else if e.command {
                 format!(
                     "/app {} · Receives only your arguments and button presses.",
@@ -1045,9 +1324,34 @@ impl Iarsee {
                         .child(state),
                 )
                 .child(self.panel_note(scope))
+                .when_some(e.publisher,|s,publisher|s.child(self.panel_note(format!("Verified publisher key: {publisher}")).text_color(rgb(t.accent))))
+                .when(e.app.as_ref().is_some_and(|a|a.reply),|s|s.child(self.panel_note("Sends public replies without review · up to one every 10 seconds in this channel.").text_color(rgb(t.warning))))
+                .when_some(
+                    e.app.as_ref().and_then(|spec| {
+                        Some((spec, spec.fingerprint.as_deref()?.split_at_checked(32)?))
+                    }),
+                    |s, (spec, (first, second))| {
+                        s.child(
+                            col()
+                                .gap_1()
+                                .child(tag(
+                                    if spec.isolated { "Restricted token · no network capabilities" } else { "Outside the sandbox · can use files and the network" },
+                                    t.warning,
+                                ))
+                                .child(self.panel_note(spec.file_label()))
+                                .child(self.panel_note(format!("SHA-256: {first}")))
+                                .child(self.panel_note(second.to_owned())),
+                        )
+                    },
+                )
+                .when_some(e.error, |s, reason| {
+                    s.child(self.panel_note(reason).text_color(rgb(t.danger)))
+                })
+                .when(e.missed > 0, |s| s.child(self.missed_events(e.missed)))
                 .child(controls)
         });
-        let warning = "iarsee excludes DMs and history from events. Review drafts before sending. Native apps run outside the sandbox.";
+        let warning =
+            "No DMs or history. Unmarked packages are unsigned. Review each grant before starting.";
         col()
             .gap_2()
             .when(empty, |s| {
@@ -1057,47 +1361,57 @@ impl Iarsee {
             .child(self.panel_note(warning))
     }
 
-    fn app_panel(&self, cx: &Context<Self>) -> Div {
+    fn missed_events(&self, missed: u64) -> Div {
+        self.panel_note(format!(
+            "Missed events: {missed}. Results may be incomplete."
+        ))
+        .text_color(rgb(self.ws.theme.warning))
+    }
+
+    pub(super) fn app_panel(&self, cx: &Context<Self>) -> Div {
+        self.app_surface(&self.app_id, &self.form_input, false, cx)
+    }
+    pub(super) fn app_surface(
+        &self,
+        id: &str,
+        field: &Entity<InputState>,
+        detached: bool,
+        cx: &Context<Self>,
+    ) -> Div {
         let t = &self.ws.theme;
         let Some(entry) = self
             .ws
             .plugins
             .entries()
             .into_iter()
-            .find(|e| e.id == self.app_id && e.enabled && e.command)
+            .find(|e| e.id == id && e.command)
         else {
             return col().child(self.panel_note("App unavailable. Check the plugin manager."));
         };
+        if !entry.enabled {
+            return col().child(
+                self.panel_note(
+                    entry
+                        .error
+                        .unwrap_or_else(|| "App stopped. Review its grant to start again.".into()),
+                ),
+            );
+        }
         col()
+            .flex_none()
             .gap_3()
+            .when(entry.missed > 0, |s| {
+                s.child(self.missed_events(entry.missed))
+            })
             .child(
                 col()
+                    .flex_none()
                     .border_l_2()
                     .border_color(rgb(t.accent))
-                    .p_3()
+                    .p_2()
                     .bg(rgb(t.bg))
                     .gap_2()
-                    .children(entry.panel.iter().enumerate().map(|(i, line)| {
-                        if !line.is_empty()
-                            && line.chars().count() <= 32
-                            && line.chars().all(|c| ('▁'..='█').contains(&c))
-                        {
-                            return row().items_end().h(px(54.)).gap(px(2.)).children(
-                                line.chars().map(|c| {
-                                    let level = c as u32 - '▁' as u32 + 1;
-                                    div()
-                                        .h(px(6. * level as f32))
-                                        .flex_1()
-                                        .max_w(px(20.))
-                                        .bg(rgb(if level > 5 { t.accent } else { t.secondary }))
-                                }),
-                            );
-                        }
-                        div()
-                            .text_size(px(if i == 0 { 16. } else { 13. }))
-                            .text_color(rgb(if i == 0 { t.accent } else { t.text }))
-                            .child(line.clone())
-                    })),
+                    .child(self.widgets(&entry, field, cx)),
             )
             .child(
                 row()
@@ -1126,12 +1440,17 @@ impl Iarsee {
                         .gap_2()
                         .child(self.display("DRAFT PREVIEW", t.secondary, 12.))
                         .child(div().p_2().bg(rgb(t.bg)).child(text.clone()))
-                        .child(row().child(self.panel_action(
-                            "Insert into composer",
-                            Choice::UseDraft(entry.id, text),
-                            true,
-                            cx,
-                        ))),
+                        .when(detached, |s| {
+                            s.child(self.panel_note("Review this draft in the main app panel."))
+                        })
+                        .when(!detached, |s| {
+                            s.child(row().child(self.panel_action(
+                                "Insert into composer",
+                                Choice::UseDraft(entry.id, text),
+                                true,
+                                cx,
+                            )))
+                        }),
                 )
             })
     }

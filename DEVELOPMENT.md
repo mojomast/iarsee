@@ -67,13 +67,26 @@ when changing either path.
 
 ### Extension boundaries
 
-The [WIT component](plugins/app.wit) and [native SDK](sdk/README.md) use the
-same five event types. Each v3 instance has its own queue. Rendering consumes
+The [WIT component](plugins/app.wit) and [native SDK](sdk/README.md) share
+eight event types, including `restore`. Each v3 instance has its own queue. Rendering consumes
 the latest view, so app latency stays off the UI thread. Loss is explicit:
-`gap` reports missed messages. Disabling removes the grant and output handle.
-Wasm has memory and fuel limits. Native subprocesses have a reply deadline,
-but can independently read files and use the network. Only run code you trust.
+`gap` reports missed events. Disabling removes the grant and discards late replies.
+Wasmtime compiles guest bytes inside a separate job-limited helper. Native
+apps run in a Windows job with either an AppContainer token or explicit
+full user access. Only run code you trust. [Package signatures](PACKAGES.md)
+bind the manifest and component to an independently verified key.
 The [plugin guide](plugins/README.md) documents the exact limits.
+See [sandbox decisions](PLUGIN-RESEARCH.md) for the sources, test plan and
+limits of the Windows process model. `channel.commands` and `channel.activity`
+are opt-in additions; both leave the existing WIT signature unchanged.
+`channel.reply` also requires `channel.commands`. Only addressed requests
+may produce automatic replies. Check `deliver` in `src/plugins/apps.rs`
+for validation and throttling, and `Workspace::send_scoped` for the final
+membership and wire-size checks. `app.storage` supports a single 1 KiB
+snapshot. See [widgets](WIDGETS.md) for the interactive view grammar.
+
+Run `cargo run --locked -- --watch-plugins` for local development. A rescan
+stops all apps and requires fresh review. `/plugin reload` triggers it manually.
 
 ## Run checks
 
@@ -86,6 +99,9 @@ cargo test --locked
 cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked --manifest-path sdk/Cargo.toml --all-targets --target-dir target/sdk
 cargo clippy --locked --manifest-path sdk/Cargo.toml --all-targets --target-dir target/sdk -- -D warnings
+cargo test --locked --manifest-path sdk/beacon/Cargo.toml --target-dir target/beacon
+cargo build --locked --release --manifest-path sdk/Cargo.toml --examples --target-dir target/sdk
+cargo test --locked portable_examples_run_in_appcontainer_and_stop_on_drop -- --ignored
 ```
 
 The host tests use scripted loopback IRC and injected session events.
@@ -115,17 +131,22 @@ cargo about generate --frozen --fail -o target/NOTICES.txt notices.hbs
 cargo about generate --frozen --fail -c about.toml -m sdk/Cargo.toml -o target/SDK-NOTICES.txt notices.hbs
 cargo about generate --frozen --fail -c about.toml -m sdk/beacon/Cargo.toml -o target/BEACON-NOTICES.txt notices.hbs
 python portable.py
+python -B verify_portable.py iarsee-0.1.2-Supernintendo-Chalmers.zip
 ```
 
+Use `python portable.py --development` for a separate local
+`target/iarsee-windows-dev.zip` and checksum during development.
+The verifier compares every entry against the build outputs, runs all Wasm
+worker protocols and tests a signed install and update in a temporary folder.
 Inspect the archive and notices before publishing. Compare its SHA-256
-with `Get-FileHash .\iarsee-0.1.0-preview-Genesis.zip`. The checksum verifies
+with `Get-FileHash .\iarsee-0.1.2-Supernintendo-Chalmers.zip`. The checksum verifies
 file integrity; it does not identify the publisher.
 
 For a desktop smoke check on an interactive Windows session with Pillow and
 pywin32 installed, run:
 
 ```powershell
-python smoke.py --portable iarsee-0.1.0-preview-Genesis.zip F1 ESC /split /float /effects ESC /demos
+python smoke.py --portable iarsee-0.1.2-Supernintendo-Chalmers.zip F1 RIGHT SPACE SPACE LEFT ESC /split /float /effects ESC /demos
 ```
 
 This extracts the ZIP under `target`, opens its own process, asserts Windows
@@ -147,6 +168,8 @@ plugin verification, tested environment details, and known limitations.
 Generated artwork and fonts are checked in. With Pillow, NumPy and SciPy,
 run `python assets/make_icon.py` before `python assets/make_genesis.py`.
 The first script draws the stacked logo, horizontal wordmark and multi-size
-icon. The second places the wordmark over the seeded landscape. The About
-screen animates highlights in `src/ui/about.rs`. The two type generators
+icon. The second places the wordmark over the original Genesis landscape.
+Run `python assets/make_chalmers.py` to rebuild the 0.1.2 title card.
+`src/ui/about.rs` renders the starfield, copper bars and looping release
+text, with a separate reader for reduced motion. The two type generators
 `assets/make_pixel.py` and `assets/make_display.py` use fontTools.

@@ -4,9 +4,11 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT"
 
-VERSION="0.1.0-preview"
-DEB_VERSION="0.1.0~preview-1"
+VERSION="0.1.2"
+CODENAME="Supernintendo-Chalmers"
+DEB_VERSION="0.1.2-1"
 ARCH="$(uname -m)"
+RELEASE_BASE="iarsee-${VERSION}-${CODENAME}-linux-${ARCH}"
 if [[ "$ARCH" == "x86_64" ]]; then
   DEB_ARCH="amd64"
 elif [[ "$ARCH" == "aarch64" ]]; then
@@ -86,9 +88,9 @@ populate_prefix() {
   # Themes
   cp themes/*.json "$prefix/share/iarsee/themes/"
 
-  # Wasm plugins and WIT files
+  # Wasm plugins and WIT files (all 7 Wasm plugins)
   cp plugins/README.md plugins/*.wit "$prefix/share/iarsee/plugins/"
-  for p in message-counter pulse tally; do
+  for p in message-counter pulse tally faq quiz studio traffic; do
     cp -r "plugins/$p" "$prefix/share/iarsee/plugins/$p"
   done
 
@@ -106,7 +108,7 @@ populate_prefix() {
   cp -r sdk/src sdk/examples sdk/Cargo.toml sdk/Cargo.lock sdk/README.md sdk/poll.toml sdk/spark.toml "$prefix/share/iarsee/sdk/"
 
   # Documentation & notices
-  for doc in README.md LINUX.md GUIDE.md DEVELOPMENT.md RELEASE.md PLAN.md PEERS.md PLUGIN-RESEARCH.md; do
+  for doc in README.md LINUX.md GUIDE.md DEVELOPMENT.md RELEASE.md PLAN.md PEERS.md PLUGIN-RESEARCH.md AUTOMATION.md CHANNELS.md CREDENTIALS.md LAYOUT.md PACKAGES.md WIDGETS.md; do
     [[ -f "$doc" ]] && install -m 0644 "$doc" "$prefix/share/iarsee/docs/$doc"
   done
   install -m 0644 assets/OFL.txt "$prefix/share/iarsee/docs/OFL.txt"
@@ -135,7 +137,7 @@ ARTIFACTS=()
 
 # 1. Portable .tar.gz
 echo "==> Building portable .tar.gz"
-TAR_NAME="iarsee-${VERSION}-linux-${ARCH}"
+TAR_NAME="${RELEASE_BASE}"
 TAR_ROOT="$STAGE/$TAR_NAME"
 populate_prefix "$TAR_ROOT"
 install -m 0644 "$NOTICES" "$TAR_ROOT/NOTICES.txt"
@@ -144,8 +146,8 @@ ARTIFACTS+=("${TAR_NAME}.tar.gz")
 
 # 2. Debian/Ubuntu .deb
 echo "==> Building .deb package"
-DEB_NAME="iarsee_${DEB_VERSION}_${DEB_ARCH}"
-DEB_ROOT="$STAGE/$DEB_NAME"
+DEB_NAME="${RELEASE_BASE}"
+DEB_ROOT="$STAGE/$DEB_NAME-deb"
 populate_prefix "$DEB_ROOT/usr"
 mkdir -p "$DEB_ROOT/DEBIAN"
 INSTALLED_KB="$(du -sk "$DEB_ROOT/usr" | awk '{print $1}')"
@@ -159,18 +161,19 @@ Installed-Size: ${INSTALLED_KB}
 Maintainer: iarsee contributors <https://github.com/mojomast/iarsee>
 Homepage: https://github.com/mojomast/iarsee
 Depends: libc6, libfontconfig1, libx11-6, libxcb1, libxkbcommon0, libxkbcommon-x11-0, libegl1, libvulkan1
-Recommends: libwayland-client0, xdg-desktop-portal
+Recommends: libwayland-client0, xdg-desktop-portal, libsecret-tools, bubblewrap, libnotify-bin
 Description: Native IRC client with pixel typography and channel apps
- iarsee is a native Rust IRC client featuring custom pixel typography,
- Phosphor/Hybrid/Smooth appearance modes, tiled and floating conversation
- panes, live-reloading theme packs, and opt-in WebAssembly and native ELF
- channel apps.
+ iarsee 0.1.2 Supernintendo Chalmers is a native Rust IRC client featuring
+ custom pixel typography, Phosphor/Hybrid/Smooth appearance modes, tiled and
+ floating conversation panes, live-reloading theme packs, saved profiles with
+ Secret Service keyring support, channel management, automation, and opt-in
+ WebAssembly and native ELF channel apps.
 EOF
 dpkg-deb --root-owner-group --build "$DEB_ROOT" "$DIST/${DEB_NAME}.deb"
 ARTIFACTS+=("${DEB_NAME}.deb")
 
 # 3. Portable AppImage (requires appimagetool in PATH or APPIMAGETOOL env)
-APPIMAGE_FILE="iarsee-${VERSION}-linux-${ARCH}.AppImage"
+APPIMAGE_FILE="${RELEASE_BASE}.AppImage"
 APPIMAGETOOL="${APPIMAGETOOL:-$(command -v appimagetool || true)}"
 if [[ -n "$APPIMAGETOOL" && -x "$APPIMAGETOOL" ]]; then
   echo "==> Building AppImage with $APPIMAGETOOL"

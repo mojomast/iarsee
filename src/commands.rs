@@ -6,6 +6,10 @@ use crate::model::Action;
 pub const COMMANDS: &[&str] = &[
     "help",
     "about",
+    "start",
+    "channel",
+    "bans",
+    "layout",
     "effects",
     "settings",
     "float",
@@ -30,9 +34,16 @@ pub const COMMANDS: &[&str] = &[
     "notice",
     "server",
     "connect",
+    "profiles",
     "disconnect",
     "alias",
     "unalias",
+    "highlight",
+    "ignore",
+    "notify",
+    "popup",
+    "timer",
+    "script",
     "theme",
     "split",
     "close",
@@ -141,7 +152,13 @@ fn expand_alias(template: &str, args: &str, target: &str, nick: &str) -> String 
             out.push(c);
             continue;
         }
-        if chars.peek().is_some_and(|c| c.is_ascii_digit()) {
+        if chars.peek() == Some(&'$') {
+            chars.next();
+            out.push('$');
+        } else if chars.peek() == Some(&'*') {
+            chars.next();
+            out.push_str(args);
+        } else if chars.peek().is_some_and(|c| c.is_ascii_digit()) {
             let mut digits = String::new();
             while chars.peek().is_some_and(|c| c.is_ascii_digit()) {
                 digits.push(chars.next().unwrap());
@@ -200,6 +217,11 @@ fn parse_inner(
         return Err("Missing command".into());
     }
     if let Some(template) = aliases.get(&name) {
+        if matches!(name.as_str(), "kick" | "voice" | "op") {
+            return Err(format!(
+                "Remove the /{name} alias before using this moderation command."
+            ));
+        }
         if depth >= MAX_ALIAS_DEPTH {
             return Err("Alias expansion limit exceeded".into());
         }
@@ -212,8 +234,9 @@ fn parse_inner(
         return parse_inner(&expanded, target, nick, aliases, depth + 1);
     }
     match name.as_str() {
-        "alias" | "unalias" | "theme" | "split" | "close" | "clear" | "search" | "plugin"
-        | "history" | "palette" | "demo" | "reload" | "users" | "next" | "prev" => {
+        "highlight" | "ignore" | "notify" | "popup" | "timer" | "script" | "alias" | "unalias"
+        | "theme" | "split" | "close" | "clear" | "search" | "plugin" | "history" | "palette"
+        | "demo" | "reload" | "users" | "next" | "prev" => {
             Ok(vec![Action::Local(name, rest.to_string())])
         }
         "help" => Ok(vec![Action::Print(format!(
@@ -437,6 +460,14 @@ mod tests {
     }
 
     #[test]
+    fn reviewed_moderation_cannot_be_redirected_by_a_new_alias() {
+        for command in ["kick", "voice", "op"] {
+            let aliases = HashMap::from([(command.into(), "/quit".into())]);
+            assert!(parse(&format!("/{command} #room fern"), "#room", "me", &aliases).is_err());
+        }
+    }
+
+    #[test]
     fn aliases_and_cycles() {
         let mut aliases = HashMap::new();
         aliases.insert("greet".into(), "msg $1 hello $1- from $me in $chan".into());
@@ -448,6 +479,11 @@ mod tests {
         );
         aliases.insert("loop".into(), "/loop".into());
         assert!(parse("/loop", "#room", "alice", &aliases).is_err());
+        aliases.insert("sayargs".into(), "msg bob $$ $*".into());
+        assert_eq!(
+            parse("/sayargs one two", "#room", "alice", &aliases).unwrap(),
+            vec![Action::Send("PRIVMSG bob :$ one two".into())]
+        );
     }
 
     #[test]

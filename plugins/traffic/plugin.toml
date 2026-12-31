@@ -1,0 +1,6 @@
+version = 3
+id = "traffic"
+title = "Room traffic"
+component = "traffic.wat"
+actions = ["Reset"]
+permissions = ["channel.activity"]

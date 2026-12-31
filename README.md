@@ -10,8 +10,8 @@
 </p>
 
 <p align="center">
-  <strong>0.1.0 preview · Genesis</strong><br>
-  <a href="https://github.com/mojomast/iarsee/releases/tag/v0.1.0-preview">Download for Windows x64</a> ·
+  <strong>0.1.2 · Supernintendo Chalmers</strong><br>
+  <a href="https://github.com/mojomast/iarsee/releases/tag/v0.1.2-windows.1">Windows x64 preview</a> ·
   <a href="GUIDE.md">User guide</a> ·
   <a href="plugins/README.md">Build an app</a> ·
   <a href="PLAN.md">Roadmap</a>
@@ -25,9 +25,9 @@ The second idea is that a room can run a little application together. One person
 
 ## Try it in a minute
 
-1. Download the **[Genesis portable ZIP](https://github.com/mojomast/iarsee/releases/download/v0.1.0-preview/iarsee-0.1.0-preview-Genesis.zip)** and extract it to a writable folder. Run `iarsee.exe` next to `themes` and `plugins`. This is an unsigned preview. A SHA-256 checksum is on the release page.
-2. Stay in **iarsee Lab**, the offline workspace. Type `/split` to see two channels, then `/float` to move and resize the second one. Use **Ctrl+K** to jump between conversations and commands.
-3. In **#lounge**, enter `/demos pulse`. Review the permission and choose **Allow & open**. Press Escape, send a line, then type `/app pulse` to see the count. **Share** prepares a draft for you to review.
+1. Download the **[Windows x64 ZIP](https://github.com/mojomast/iarsee/releases/download/v0.1.2-windows.1/iarsee-0.1.2-Supernintendo-Chalmers.zip)** and compare its SHA-256 with the checksum on the release page. Extract it to a new writable folder. Run `iarsee.exe` next to `themes` and `plugins`. The executable is unsigned.
+2. Stay in **iarsee Lab**, the offline workspace. Open `/start`, or try `/split` and `/float`. Use **Ctrl+K** to jump between conversations and commands. Press **F1** for the animated changelog and credits.
+3. In **#lounge**, enter `/demos studio`. Review the permissions, choose **Allow & open**, then **Dock**. Send a line to raise the energy meter, select a scene and try **Pop out**.
 4. To use a real network, press **Ctrl+N**, enter the server and your nickname, and leave TLS on. After registration, type `/join #channel`. Use `/demo` to switch back to the Lab; `/disconnect` ends the active connection.
 
 No network connection, chat logging or plugin activation happens on first launch. The Lab conversations in these screenshots are fictional.
@@ -38,25 +38,38 @@ No network connection, chat logging or plugin activation happens on first launch
 | --- | --- |
 | ![The lounge, including its sunset banner, nickname portraits and channel switchbar](docs/screenshots/workspace.png) | ![A movable Rust conversation above the lounge](docs/screenshots/floating.png) |
 
-- **Chat.** Channels, private conversations, nick completion, mentions, unread counts, IRC formatting, moderation commands and input recall. Try `/alias wave /me waves to $1`, then `/wave fern`.
-- **Connections.** TLS by default, optional session-only SASL PLAIN over TLS, reconnect and channel rejoin. IRCv3 negotiation includes message tags, server time and multi-prefix.
+- **Chat.** Right-click nicknames, review topic, mode and ban changes in the [channel manager](CHANNELS.md), and configure [highlights, ignores, popups, aliases and timers](AUTOMATION.md). Try `/alias wave /me waves to $1`, then `/wave fern`.
+- **Connections.** TLS by default, SASL PLAIN over TLS, reconnect, channel rejoin and live IRCv3 capability negotiation. Save profiles locally and optionally store a [login in Windows Credential Manager](CREDENTIALS.md).
+- **Layout.** `/layout` remembers pane positions and the window size. [Restoration](LAYOUT.md) keeps connections manual. Rejoin a live channel to restore its pane.
 - **History.** Search the current conversation with **Ctrl+F**. Opt into local SQLite full-text search for live channel messages and actions. The logger excludes direct messages and Lab traffic. Preferences and aliases are saved independently.
 - **Appearance.** Switch between five [theme packs](themes/README.md), edit JSON colors live, or open `/effects` to choose Phosphor, Hybrid or Smooth. Adjust type, icons, glow, scanlines, illustrated headers and motion separately. Turn off compact layout in **Ctrl+,** for more space.
 
-| Type & effects | Genesis · press **F1** |
+| Type & effects | Supernintendo Chalmers · press **F1** |
 | --- | --- |
-| ![Live typography preview and seven independent switches](docs/screenshots/appearance.png) | ![The iarsee wordmark and its wide-eyed final e over the Genesis skyline](docs/screenshots/genesis.png) |
+| ![Live typography preview and independent switches](docs/screenshots/appearance.png) | ![Pixel title card and scrolling changelog over the starfield](docs/screenshots/chalmers.png) |
+
+The About screen loops from the changelog into the credits. **Space** pauses or resumes the scroll. **Left** and **Right** jump between sections. With motion off, the same text is available as two scrollable pages.
 
 ## Apps built around IRC
 
-`/demos` shows the examples installed in your copy. `/plugin` manages access. An app can use local commands alone, request new chat from one channel, or suggest text for the composer. You decide whether to insert and send it.
+`/demos` lists the installed examples. `/plugin` shows each grant and can stop every channel app at once. Drafts require review. **Channel FAQ** requests separate permission to send automatic replies to `!faq` requests in one channel, at most once every ten seconds.
+
+Try `/demos quiz` in **#lounge**. Choose **Ask**, review the question and send it. Anyone can answer `!quiz B` from an ordinary IRC client. The quiz receives only addressed replies. `/demos traffic` counts activity without receiving names or message text.
+
+| Signal studio | Channel manager |
+| --- | --- |
+| ![Studio docked beside the conversation](docs/screenshots/studio.png) | ![Review channel bans, modes and topic](docs/screenshots/channel.png) |
 
 | Installed examples | Spark · the last 32 samples |
 | --- | --- |
-| ![The six portable apps labelled by runtime](docs/screenshots/demos.png) | ![The Spark port plotting values in a host-rendered chart](docs/screenshots/spark.png) |
+| ![Installed app demos labelled by runtime](docs/screenshots/demos.png) | ![The Spark port plotting values in a host-rendered chart](docs/screenshots/spark.png) |
 
 | Example | Runtime | Try it |
 | --- | --- | --- |
+| [Signal studio](plugins/studio) | Wasm | Select a scene, watch the activity meter and save a note count locally. |
+| [Channel FAQ](plugins/faq) | Wasm | Try `!faq join` in the Lab. Pause automatic replies from the panel. |
+| [Channel trivia](plugins/quiz) | Wasm | Host four rounds, collect `!quiz A` and `!quiz B`, then reveal the answer. |
+| [Room traffic](plugins/traffic) | Wasm | Count messages, actions, joins, parts, kicks and topic changes. |
 | [Pulse](plugins/pulse) | Wasm | Count new messages and highlights in one channel. |
 | [Quick tally](plugins/tally) | Wasm | Count A and B using local buttons or `/app tally A`. |
 | [Message counter](plugins/message-counter) | Wasm | Show a local notice every five new Lab messages. |
@@ -65,7 +78,9 @@ No network connection, chat logging or plugin activation happens on first launch
 | [Beacon](sdk/beacon/README.md) | Native Rust | Run a real encrypted Tailcat ping between two peers on this PC through a loopback relay. |
 | [Duet](demos/duet/README.md) | Native Go · source only | Two trusted contacts exchange Ready/Waiting signals after explicit pairing outside IRC. Experimental. |
 
-**Trust matters.** Wasm components run under Wasmtime with execution and memory limits and no filesystem or network imports. Native programs run with your Windows account’s privileges. They require both an explicit executable path at launch and **Trust & run** inside iarsee. See the [permission and setup guide](plugins/README.md) before unlocking one.
+**Trust matters.** Wasm components compile and run in separate, resource-limited workers with no filesystem or network imports. Native programs are locked by default. `--isolated-app` uses Windows AppContainer for compatible programs. `--native-app` grants full Windows user access. Both require the exact executable path and an in-app review. See the [permission guide](plugins/README.md) before unlocking one.
+
+**Build an app.** Use [host-rendered widgets](WIDGETS.md), request a 1 KiB snapshot, and try `/plugin reload` or `--watch-plugins` while editing. Rescanning expires all grants. [Signed local installs and updates](PACKAGES.md) pin the publisher key you verify independently.
 
 The Tailcat examples request draft access only. Keep peer invitations out of IRC, including private messages. Beacon tests a local connection. Duet’s public relay and cross-network behavior are still unverified. Read the [trusted-contact design](PEERS.md) before experimenting.
 
@@ -81,7 +96,7 @@ See [architecture and verification](DEVELOPMENT.md) for the code map, testing me
 
 ## Build on Windows
 
-Install Git, Rust with the x64 MSVC toolchain, Visual Studio C++ Build Tools and the Windows SDK. Genesis was built with Rust 1.100.1. Run from PowerShell:
+Install Git, Rust with the x64 MSVC toolchain, Visual Studio C++ Build Tools and the Windows SDK. Run from PowerShell:
 
 ```powershell
 git clone https://github.com/mojomast/iarsee.git
@@ -90,7 +105,7 @@ cargo build --locked --release
 .\target\release\iarsee.exe
 ```
 
-The base build includes all three Wasm examples. The [native SDK](sdk/README.md) and peer experiments build separately. Only the Duet experiment needs Go.
+The base build includes seven Wasm examples. The [native SDK](sdk/README.md) and peer experiments build separately. Only the Duet experiment needs Go.
 
 ## Build on Linux
 
@@ -105,12 +120,12 @@ Native Linux support (X11/Wayland via `gpui_platform_linux` + WGPU, XDG director
 
 | Stage | Focus |
 | --- | --- |
-| **Genesis · available** | Two-pane workspace, offline Lab, live IRC, theme packs, local history, Wasm and trusted native app previews. |
-| **Next** | Saved network profiles, credential storage, reconnect testing, keyboard access, popup menus and workspace restore. |
-| **Then** | Richer app views, diagnostics for missed events, versioned SDK tooling and a compatibility suite for mIRC-style scripting. |
+| [Genesis](https://github.com/mojomast/iarsee/releases/tag/v0.1.0-preview) | Original Windows preview with the offline Lab, live IRC and two conversation panes. |
+| **0.1.2 · Supernintendo Chalmers** | Channel management, opt-in logins, layout restoration, scoped app automation and separate app windows. |
+| **Next** | Broader server and bouncer testing, keyboard access, versioned SDK tooling and scripting compatibility tests. |
 | **Research** | A host-managed peer session between verified contacts, with visible expiry and revocation. |
 
-Genesis supports two panes in one desktop window. Full `.mrc` execution, a plugin marketplace and built-in peer pairing are future work. The [roadmap](PLAN.md) lists the tests each milestone needs.
+Chat panes share the main window. Plugins can open in their own desktop windows. Full `.mrc` execution, a plugin marketplace and built-in peer pairing are future work. See the [roadmap](PLAN.md).
 
 For bugs, [open an issue](https://github.com/mojomast/iarsee/issues) with the preview version, Windows build, display scale and steps to reproduce. Please redact chat, account names, server details and peer invitations.
 

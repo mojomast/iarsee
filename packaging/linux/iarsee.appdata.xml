@@ -15,6 +15,11 @@
   <launchable type="desktop-id">iarsee.desktop</launchable>
   <url type="homepage">https://github.com/mojomast/iarsee</url>
   <releases>
+    <release version="0.1.2" date="2026-12-31">
+      <description>
+        <p>iarsee 0.1.2 Supernintendo Chalmers native Linux release.</p>
+      </description>
+    </release>
     <release version="0.1.0-preview-linux.1" date="2026-12-31">
       <description>
         <p>Genesis 0.1.0 preview native Linux port.</p>
