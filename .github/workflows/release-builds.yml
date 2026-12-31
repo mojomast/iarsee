@@ -28,7 +28,8 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           rustup toolchain install stable --profile minimal --component clippy,rustfmt
           rustup override set stable
-          cargo install cargo-about --locked
+          cargo install cargo-about --version 0.9.3 --locked --features cli --bin cargo-about
+          cargo about --version
       - name: Native checks
         env:
           IARSEE_DATA_DIR: ${{ github.workspace }}/target/test-data
