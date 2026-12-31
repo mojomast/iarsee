@@ -1,25 +1,29 @@
-## iarsee 0.1.2 · Supernintendo Chalmers
+## iarsee 0.1.3 · Vermont — Windows x64 preview
 
-Press **F1** for a pixel-art space flight through the changelog and credits. **Space** pauses the reel, **Left/Right** jump between sections, and **Replay** starts over. Turn off motion in `/effects` for a scrollable reader.
+Press **F1** for Vermont’s animated changelog and credits. **Space** pauses the reel, **Left/Right** jump between sections, and **Replay** starts over. Turn off motion in `/effects` for a scrollable reader.
 
-![About reel](https://raw.githubusercontent.com/mojomast/iarsee/v0.1.2-windows.1/docs/screenshots/chalmers.png)
+![Vermont release reel](https://raw.githubusercontent.com/mojomast/iarsee/v0.1.3-windows.1/docs/screenshots/vermont.png)
 
 ### Start here
 
-1. Download `iarsee-0.1.2-Supernintendo-Chalmers.zip` from **Assets**. The Windows x64 executable is unsigned. Compare `Get-FileHash .\iarsee-0.1.2-Supernintendo-Chalmers.zip` with the attached SHA-256 file.
+1. Download `iarsee-0.1.3-Vermont-Windows-x64.zip` from **Assets**. The Windows x64 executable is unsigned. Compare `Get-FileHash .\iarsee-0.1.3-Vermont-Windows-x64.zip` with the attached SHA-256 file.
 2. Extract the complete ZIP to a new writable folder and run `iarsee.exe`. Keep your earlier folder and data as a backup. Startup is offline in **iarsee Lab**.
-3. Try `/start`, then `/demos studio` in **#lounge**. Review the permissions, dock the app and send a line to move the meter. Open `/channel` to practice ban, mode and topic changes. Use **Ctrl+N** when you’re ready to connect.
+3. Try `/start` and `/detach` in **#lounge**. Use **Ctrl+N** when you’re ready to connect. Logging and plugins start disabled.
 
-### New since Genesis
+### New since Supernintendo Chalmers
 
-- Saved server profiles, optional Windows Credential Manager logins, workspace restoration and live IRCv3 capability changes.
-- Configurable nickname menus, highlights, ignores, taskbar alerts, aliases, timers and local text scripting.
-- Ten bundled demos, including Studio, Quiz, Traffic and FAQ. Apps can use tables, forms, progress meters and pixel art, save a small snapshot, and pop out into a separate window.
-- Wasm compilation in limited worker processes, Windows jobs, optional AppContainer isolation, signed local package updates and developer reload. Review grants in `/plugin`.
-- Automatic public replies require a separate grant. FAQ answers only addressed `!faq` requests in the selected channel, at most once every ten seconds. Stop channel apps together from `/plugin`.
+- **Signed plugin browser.** Review local packages in `/catalog`. Try Maple, a separately installable tea-or-cider vote. Install and update expire grants. Approve access separately with `/demos maple`.
+- **Local scripting.** Define counters, conditions and channel routines. Use `/script help` and test events in the Lab.
+- **Independent chat windows.** Move a channel or private conversation to another monitor with `/detach`. Each window has its own composer and scroll position.
+- **Trusted contacts.** Use `/peers` for temporary encrypted Tailcat chat and consent-based file transfers up to 16 MiB.
+- **Vermont artwork.** Five new channel scenes change with the seasons. Use `/theme Vermont` if your profile has another palette saved.
 
 ### Preview limits
 
-Native apps start locked. `--isolated-app` requires a compatible executable and Windows file permissions. `--native-app` grants full Windows user access. Read the [trust guide](https://github.com/mojomast/iarsee/blob/v0.1.2-windows.1/plugins/README.md) first. Scripts support bounded local text operations; full `.mrc` execution is future work. Beacon uses a loopback Tailcat relay. Duet is source-only. Public relay and cross-network behavior remain unverified. Never send pairing information over IRC.
+Contacts is experimental. Verify keys over a separate secure channel and keep invitations out of IRC. The relay sees IP addresses. Private-relay tests cover pairing, messaging, consent and overwrite prevention. Public-relay and cross-network use still need two-device testing. [Read the limits](https://github.com/mojomast/iarsee/blob/v0.1.3-windows.1/PEERS.md).
 
-[User guide](https://github.com/mojomast/iarsee/blob/v0.1.2-windows.1/GUIDE.md) · [Roadmap](https://github.com/mojomast/iarsee/blob/v0.1.2-windows.1/PLAN.md) · [Genesis](https://github.com/mojomast/iarsee/releases/tag/v0.1.0-preview) · [Report a bug](https://github.com/mojomast/iarsee/issues)
+Native apps start locked. `--isolated-app` requires a compatible executable and Windows file permissions. `--native-app` grants full user access. The browser uses local folders only. Scripts do not run arbitrary `.mrc` files.
+
+This preview contains Windows binaries. [Linux and macOS](https://github.com/mojomast/iarsee/blob/v0.1.3-windows.1/PORTING.md) have separate native packaging and verification steps.
+
+[User guide](https://github.com/mojomast/iarsee/blob/v0.1.3-windows.1/GUIDE.md) · [Plugin permissions](https://github.com/mojomast/iarsee/blob/v0.1.3-windows.1/plugins/README.md) · [0.1.2](https://github.com/mojomast/iarsee/releases/tag/v0.1.2-windows.1) · [Genesis](https://github.com/mojomast/iarsee/releases/tag/v0.1.0-preview) · [Report a bug](https://github.com/mojomast/iarsee/issues)

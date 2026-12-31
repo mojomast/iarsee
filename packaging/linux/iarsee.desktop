@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=iarsee
+GenericName=IRC Client
+Comment=Chat on IRC with pixel typography and channel apps
+Exec=iarsee
+Icon=iarsee
+Terminal=false
+Categories=Network;IRCClient;Chat;
+Keywords=irc;chat;messaging;pixel;wasm;
+StartupWMClass=iarsee
+StartupNotify=true

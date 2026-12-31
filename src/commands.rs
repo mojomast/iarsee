@@ -13,6 +13,9 @@ pub const COMMANDS: &[&str] = &[
     "effects",
     "settings",
     "float",
+    "detach",
+    "catalog",
+    "peers",
     "app",
     "join",
     "j",
@@ -63,6 +66,13 @@ pub const COMMANDS: &[&str] = &[
 const MAX_INPUT: usize = 16 * 1024;
 const MAX_WIRE: usize = 510;
 const MAX_ALIAS_DEPTH: usize = 16;
+pub(crate) fn reject_invitation(input: &str) -> Result<(), String> {
+    if input.to_ascii_lowercase().contains("iarsee-peer-v1.") {
+        Err("Keep peer invitations out of IRC. Open /peers to join privately.".into())
+    } else {
+        Ok(())
+    }
+}
 
 /// Parse user input into local actions and complete IRC lines without CRLF.
 pub fn parse(
@@ -208,6 +218,7 @@ fn parse_inner(
     if input.is_empty() {
         return Err("Input is empty".into());
     }
+    reject_invitation(input)?;
     let Some(command_line) = input.strip_prefix('/') else {
         return messages("PRIVMSG", target, input, false);
     };
@@ -240,7 +251,7 @@ fn parse_inner(
             Ok(vec![Action::Local(name, rest.to_string())])
         }
         "help" => Ok(vec![Action::Print(format!(
-            "Commands: {}",
+            "Commands: {}. Try /script help for local routines and events.",
             COMMANDS.join(", ")
         ))]),
         "server" | "connect" => {
@@ -430,6 +441,17 @@ mod tests {
 
     fn p(input: &str) -> Result<Vec<Action>, String> {
         parse(input, "#room", "alice", &HashMap::new())
+    }
+
+    #[test]
+    fn peer_invitations_never_become_irc_messages() {
+        for input in [
+            "iarsee-peer-v1.example",
+            "/msg nick IARSEE-PEER-V1.example",
+            "/timer add 5 iarsee-peer-v1.example",
+        ] {
+            assert!(p(input).unwrap_err().contains("/peers"));
+        }
     }
 
     #[test]

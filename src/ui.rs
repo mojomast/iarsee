@@ -19,8 +19,11 @@ use std::{collections::HashMap, time::Duration};
 
 mod about;
 mod app_window;
+mod catalog;
 mod channel;
+mod chat_window;
 mod chrome;
+mod contacts;
 pub(crate) mod layout;
 mod widgets;
 use chrome::{Glyph, Menu};
@@ -31,6 +34,40 @@ mod phosphor;
 mod pixel_icons;
 mod shell;
 mod timeline;
+
+pub mod menu_actions {
+    gpui_kit::actions!(
+        iarsee,
+        [
+            About,
+            Settings,
+            Hide,
+            HideOthers,
+            ShowAll,
+            Quit,
+            Connect,
+            Join,
+            CloseConversation,
+            CloseWindow,
+            Search,
+            Palette,
+            ToggleSplit,
+            FloatOrDock,
+            ToggleMembers,
+            Themes,
+            Appearance,
+            ToggleCompact,
+            ToggleFullscreen,
+            Minimize,
+            Zoom,
+            NextConversation,
+            PrevConversation,
+            CommandHelp,
+            Demos,
+            Plugins
+        ]
+    );
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Overlay {
@@ -45,6 +82,8 @@ enum Overlay {
     Settings,
     Appearance,
     Plugins,
+    Catalog,
+    Peers,
     Demos,
     Review,
     LocalApp,
@@ -68,6 +107,8 @@ enum Choice {
     Layout,
     DockApp,
     PopApp,
+    PopChat,
+    Peer(contacts::Action),
     ReloadApps,
     Widget(String, String),
     LoadProfile(usize),
@@ -110,6 +151,10 @@ struct Floating {
 
 pub struct Iarsee {
     ws: Workspace,
+    catalog: catalog::Catalog,
+    contacts: contacts::Contacts,
+    art_frame: u64,
+    art_visible: bool,
     reel: about::Reel,
     layout: layout::Layout,
     docked: Option<String>,
@@ -138,6 +183,7 @@ pub struct Iarsee {
     scratch: String,
     split_ratio: f32,
     resizing: bool,
+    titlebar_drag: bool,
     swapped: bool,
     light: Option<bool>,
     theme_list: Vec<Theme>,
@@ -244,6 +290,7 @@ impl Iarsee {
             let mut reload_at = None;
             let plugins = crate::plugins::watch_sources();
             let mut rescan_at = None;
+            let mut next_art = std::time::Instant::now();
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(40))
@@ -283,18 +330,39 @@ impl Iarsee {
                             cx.notify();
                         }
                         this.ws.focused = window.is_window_active();
+                        let now = std::time::Instant::now();
+                        if now >= next_art
+                            && this.overlay.is_none()
+                            && this.ws.results.is_none()
+                            && this.ws.focused
+                            && this.art_visible
+                            && this.ws.appearance.artwork
+                            && this.ws.appearance.motion
+                            && !cx.reduce_motion()
+                            && landscape::artwork_animates(&this.ws.theme)
+                        {
+                            this.art_frame = this.art_frame.wrapping_add(1);
+                            next_art = now + landscape::ART_FRAME_INTERVAL;
+                            cx.notify();
+                        }
                         if this.ws.tick() {
                             this.switched(old, window, cx);
                             cx.notify();
                         } else if this.animate_about(cx) {
                             cx.notify();
                         }
+                        this.poll_contacts(window, cx);
                         if std::mem::take(&mut this.ws.flash) {
-                            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-                            if let Ok(handle) = window.window_handle()
-                                && let RawWindowHandle::Win32(win) = handle.as_raw()
+                            #[cfg(any(target_os = "linux", target_os = "macos"))]
+                            crate::automation::notify_desktop();
+                            #[cfg(windows)]
                             {
-                                crate::automation::flash_window(win.hwnd.get());
+                                use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+                                if let Ok(handle) = window.window_handle()
+                                    && let RawWindowHandle::Win32(win) = handle.as_raw()
+                                {
+                                    crate::automation::flash_window(win.hwnd.get());
+                                }
                             }
                         }
                         this.layout_tick(window, cx);
@@ -321,6 +389,10 @@ impl Iarsee {
         })
         .detach();
         Self {
+            contacts: contacts::Contacts::new(&runtime, window, cx),
+            art_frame: 0,
+            art_visible: false,
+            catalog: catalog::Catalog::new(window, cx),
             ws: Workspace::new(runtime),
             reel: Default::default(),
             layout: Default::default(),
@@ -350,24 +422,34 @@ impl Iarsee {
             scratch: String::new(),
             split_ratio: 0.5,
             resizing: false,
+            titlebar_drag: false,
             swapped: false,
             light: None,
             theme_list: Vec::new(),
         }
     }
 
-    fn tap(&self, id: impl Into<ElementId>, action: Choice, cx: &Context<Self>) -> Stateful<Div> {
-        let hover = self.ws.theme.raised;
+    fn tap_plain(
+        &self,
+        id: impl Into<ElementId>,
+        action: Choice,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
         row()
             .id(id)
             .cursor_pointer()
             .rounded(px(self.ws.theme.radius.min(self.metric(2., 6.))))
-            .hover(move |s| s.bg(rgb(hover)))
             .active({
                 let pressed = self.ws.theme.secondary;
                 move |s| s.bg(dim(pressed, 64))
             })
             .on_click(cx.listener(move |this, _, window, cx| this.act(action.clone(), window, cx)))
+    }
+
+    fn tap(&self, id: impl Into<ElementId>, action: Choice, cx: &Context<Self>) -> Stateful<Div> {
+        let hover = self.ws.theme.raised;
+        self.tap_plain(id, action, cx)
+            .hover(move |s| s.bg(rgb(hover)))
     }
 
     fn button(
@@ -378,8 +460,14 @@ impl Iarsee {
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let tip = match id {
+            "split" if crate::platform::IS_MACOS => "Tile conversations   ⌘\\",
+            "find" if crate::platform::IS_MACOS => "Search messages   ⌘F",
+            "join" if crate::platform::IS_MACOS => "Join a channel   ⌘T",
+            "settings" if crate::platform::IS_MACOS => "Settings   ⌘,",
+            "command" if crate::platform::IS_MACOS => "Command palette   ⌘K",
             "split" => "Tile conversations   Ctrl+\\",
             "float" => "Float or dock conversation",
+            "detach" => "Open conversation in a new window",
             "find" => "Search messages   Ctrl+F",
             "users" | "hide-members" => "Toggle members",
             "join" => "Join a channel   Ctrl+T",
@@ -436,6 +524,9 @@ impl Iarsee {
     }
 
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overlay == Some(Overlay::Peers) {
+            self.contacts.hide(window, cx);
+        }
         if self.overlay == Some(Overlay::Connect) {
             self.clear_password(window, cx);
         }
@@ -445,6 +536,9 @@ impl Iarsee {
     }
 
     fn open(&mut self, panel: Overlay, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overlay == Some(Overlay::Peers) && panel != Overlay::Peers {
+            self.contacts.hide(window, cx);
+        }
         if self.overlay == Some(Overlay::Connect) {
             self.clear_password(window, cx);
         }
@@ -494,6 +588,10 @@ impl Iarsee {
         });
         if panel == Overlay::Channel {
             self.open_channel(window, cx);
+        } else if panel == Overlay::Catalog {
+            self.open_catalog(window, cx);
+        } else if panel == Overlay::Peers {
+            self.contacts.unread = false;
         }
     }
 
@@ -508,6 +606,11 @@ impl Iarsee {
                 self.choice = 0;
             }
             Choice::Dismiss => {}
+            Choice::Peer(action) => self.peer_action(action, window, cx),
+            Choice::PopChat => {
+                self.close(window, cx);
+                self.pop_chat(window, cx);
+            }
             Choice::Reel(control) => self.reel.control(control),
             Choice::Layout => self.toggle_layout(window, cx),
             Choice::Login("save") => self.save_login(window, cx),
@@ -578,6 +681,11 @@ impl Iarsee {
                 }
             }
             Choice::Invoke(id, input) => {
+                if let Err(message) = commands::reject_invitation(&input) {
+                    self.ws.alert = message;
+                    cx.notify();
+                    return;
+                }
                 if let Err(e) = self.ws.plugins.invoke(&id, &input) {
                     self.ws.alert = e;
                 } else if self.overlay != Some(Overlay::LocalApp) || self.app_id != id {
@@ -727,6 +835,15 @@ impl Iarsee {
                 if input.is_empty() {
                     return;
                 }
+                if let Err(message) = commands::reject_invitation(&input) {
+                    self.ws.alert = message;
+                    self.composer.update(cx, |s, cx| {
+                        *s = InputState::new(window, cx).placeholder("Write a message or /command")
+                    });
+                    self.composer.update(cx, |s, cx| s.focus(window, cx));
+                    cx.notify();
+                    return;
+                }
                 let lower = input.to_ascii_lowercase();
                 let panel = match lower.as_str() {
                     "/start" => Some(Overlay::Welcome),
@@ -738,6 +855,8 @@ impl Iarsee {
                     "/search" => Some(Overlay::Search),
                     "/join" | "/j" => Some(Overlay::Join),
                     "/plugin" | "/app" => Some(Overlay::Plugins),
+                    "/catalog" => Some(Overlay::Catalog),
+                    "/peers" => Some(Overlay::Peers),
                     "/demos" => Some(Overlay::Demos),
                     "/settings" => Some(Overlay::Settings),
                     "/about" => Some(Overlay::About),
@@ -759,6 +878,9 @@ impl Iarsee {
                     })
                 } else if lower == "/layout" {
                     self.toggle_layout(window, cx);
+                    Ok(())
+                } else if lower == "/detach" {
+                    self.pop_chat(window, cx);
                     Ok(())
                 } else if lower == "/float" {
                     self.act(Choice::Float, window, cx);
@@ -808,7 +930,9 @@ impl Iarsee {
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let k = &event.keystroke;
         let key = k.key.as_str();
+        let primary = crate::platform::primary_modifier(&k.modifiers);
         if let Some(m) = self.menu
+            && !primary
             && !k.modifiers.control
         {
             cx.stop_propagation();
@@ -826,7 +950,32 @@ impl Iarsee {
             }
             return;
         }
-        let action = match (k.modifiers.control, key) {
+        #[cfg(target_os = "macos")]
+        if k.modifiers.platform && !k.modifiers.shift && !k.modifiers.alt {
+            match (k.modifiers.control, key) {
+                (false, "q") => cx.quit(),
+                (false, "h") => cx.hide(),
+                (false, "w") => window.remove_window(),
+                (false, "m") => window.minimize_window(),
+                (true, "f") => window.toggle_fullscreen(),
+                _ => return self.shortcut(k, primary, window, cx),
+            }
+            cx.stop_propagation();
+            window.prevent_default();
+            return;
+        }
+        self.shortcut(k, primary, window, cx)
+    }
+
+    fn shortcut(
+        &mut self,
+        k: &Keystroke,
+        primary: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = k.key.as_str();
+        let action = match (primary, key) {
             (_, "f10") => Choice::Menu(Menu::Iarsee),
             (_, "f1") => Choice::Open(Overlay::About),
             (true, "k") => Choice::Open(Overlay::Palette),
@@ -835,7 +984,15 @@ impl Iarsee {
             (true, "n") => Choice::Open(Overlay::Connect),
             (true, "s") if self.overlay == Some(Overlay::Connect) => Choice::SaveProfile,
             (true, "\\") => Choice::Run("/split".into()),
-            (true, "tab") => Choice::Run(if k.modifiers.shift { "/prev" } else { "/next" }.into()),
+            (true, "[") if crate::platform::IS_MACOS && k.modifiers.shift => {
+                Choice::Run("/prev".into())
+            }
+            (true, "]") if crate::platform::IS_MACOS && k.modifiers.shift => {
+                Choice::Run("/next".into())
+            }
+            (_, "tab") if k.modifiers.control => {
+                Choice::Run(if k.modifiers.shift { "/prev" } else { "/next" }.into())
+            }
             (true, ",") => Choice::Open(Overlay::Settings),
             (_, "escape") if self.overlay == Some(Overlay::Profiles) && self.forget.is_some() => {
                 Choice::CancelForget

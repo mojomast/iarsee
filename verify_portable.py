@@ -47,6 +47,15 @@ def packages(exe, root):
     key = root / "fixture.der"
     public = cli("keygen", key)
     assert len(public) == 44
+    maple = root / "catalog/maple"
+    pinned = "caaSP0FeG17HSX11i8xH9wofHz6x5bdZzBlYIgTEX08="
+    assert not (root / "plugins/maple").exists()
+    cli("install", maple, public, success=False)
+    cli("install", maple, pinned)
+    for leaf in ("plugin.toml", "maple.wat", "package.toml"):
+        assert (root / "plugins/maple" / leaf).read_bytes() == (maple / leaf).read_bytes()
+    print("Maple: wrong key rejected, signed demo installed")
+    wasm(exe, root)
     source = root / "fixture"
     shutil.copytree(root / "plugins/studio", source)
     manifest = source / "plugin.toml"
@@ -78,7 +87,6 @@ def main(archive):
             z.extractall(tmp)
         root = Path(tmp) / archive.stem
         exe = root / "iarsee.exe"
-        wasm(exe, root)
         packages(exe, root)
     print(archive.name, len(expected), "files,", archive.stat().st_size, "bytes,", digest)
 

@@ -37,13 +37,23 @@ impl Iarsee {
             ("Settings", "/settings preferences", Overlay::Settings),
             ("App demos", "/demos examples showcase", Overlay::Demos),
             (
+                "Plugin browser",
+                "/catalog signed install updates",
+                Overlay::Catalog,
+            ),
+            (
+                "Trusted contacts",
+                "/peers encrypted Tailcat files",
+                Overlay::Peers,
+            ),
+            (
                 "Manage plugins",
                 "/plugin /app extensions",
                 Overlay::Plugins,
             ),
             (
                 "About iarsee",
-                "/about Supernintendo Chalmers version credits changelog",
+                "/about Vermont version credits changelog",
                 Overlay::About,
             ),
         ]
@@ -109,6 +119,8 @@ impl Iarsee {
         });
         let float = matches("Float or dock conversation /float")
             .then(|| ("Float or dock conversation".into(), Choice::Float));
+        let detach = matches("Open conversation in a new window /detach")
+            .then(|| ("Open conversation in a new window".into(), Choice::PopChat));
         let drafts = commands::COMMANDS
             .iter()
             .filter(|command| {
@@ -123,6 +135,9 @@ impl Iarsee {
                     "effects",
                     "settings",
                     "float",
+                    "detach",
+                    "catalog",
+                    "peers",
                     "app",
                     "theme",
                     "plugin",
@@ -157,6 +172,7 @@ impl Iarsee {
             .chain(tools)
             .chain(actions)
             .chain(float)
+            .chain(detach)
             .chain(drafts)
             .take(8)
             .collect()
@@ -190,7 +206,13 @@ impl Iarsee {
             };
 
         col()
-            .w(px(self.metric(428., 480.)))
+            .w(px(
+                if matches!(self.overlay, Some(Overlay::Peers | Overlay::Catalog)) {
+                    568.
+                } else {
+                    self.metric(428., 480.)
+                },
+            ))
             .max_w_full()
             .max_h(px(478.))
             .overflow_hidden()
@@ -318,7 +340,7 @@ impl Iarsee {
             Overlay::Connect => (
                 Glyph::Radio,
                 "Connect to a server",
-                "Ctrl+S saves a profile without the password.".into(),
+                if crate::platform::IS_MACOS { "⌘S saves a profile without the password." } else { "Ctrl+S saves a profile without the password." }.into(),
                 self.connection(cx).into_any_element(),
                 row()
                     .gap_2()
@@ -402,6 +424,16 @@ impl Iarsee {
                     .child(self.panel_action("Plugins", Choice::Open(Overlay::Plugins), false, cx)).into_any_element(),
             ),
             Overlay::About => unreachable!("About has a dedicated illustrated window"),
+            Overlay::Catalog => (
+                Glyph::Puzzle, "Plugin browser", "Signed packages from a local folder".into(),
+                self.catalog_panel(cx).into_any_element(),
+                self.panel_action("Manage plugins", Choice::Open(Overlay::Plugins), false, cx).into_any_element()
+            ),
+            Overlay::Peers => (
+                Glyph::Users, "Trusted contacts", "Tailcat  /  Experimental  ·  Separate from IRC".into(),
+                self.contact_panel(cx).into_any_element(),
+                self.contact_footer(cx)
+            ),
             Overlay::Demos => (
                 Glyph::LayoutGrid,
                 "App demos",
@@ -438,7 +470,7 @@ impl Iarsee {
                     "Plugins",
                     format!("Active channel grants: {active} · session only"),
                     self.plugin_panel(cx).into_any_element(),
-                    footer,
+                    row().gap_2().child(self.panel_action("Browse",Choice::Open(Overlay::Catalog),false,cx)).child(footer).into_any_element(),
                 )
             }
         }
@@ -463,7 +495,7 @@ impl Iarsee {
             ))
     }
 
-    fn panel_note(&self, text: impl Into<SharedString>) -> Div {
+    pub(super) fn panel_note(&self, text: impl Into<SharedString>) -> Div {
         div()
             .text_size(px(12.))
             .text_color(rgb(self.ws.theme.muted))
@@ -481,7 +513,7 @@ impl Iarsee {
             .bg(rgb(t.raised))
     }
 
-    fn panel_action(
+    pub(super) fn panel_action(
         &self,
         label: &'static str,
         choice: Choice,
@@ -519,7 +551,7 @@ impl Iarsee {
             })
     }
 
-    fn panel_input(&self, input: &Entity<InputState>) -> Div {
+    pub(super) fn panel_input(&self, input: &Entity<InputState>) -> Div {
         let t = &self.ws.theme;
         let focused = self.focused_field == Some(input.entity_id());
         row()
@@ -547,7 +579,7 @@ impl Iarsee {
             )
     }
 
-    fn panel_field(
+    pub(super) fn panel_field(
         &self,
         title: &'static str,
         detail: Option<&'static str>,
@@ -801,29 +833,22 @@ impl Iarsee {
                     ),
             )
             .when(self.tls, |s| {
-                s.child(self.panel_note("Windows Credential Manager · saved TLS profiles only"))
-                    .child(
-                        row()
-                            .gap_2()
-                            .child(self.panel_action(
-                                "Load login",
-                                Choice::Login("load"),
-                                false,
-                                cx,
-                            ))
-                            .child(self.panel_action(
-                                "Save login",
-                                Choice::Login("save"),
-                                false,
-                                cx,
-                            ))
-                            .child(self.panel_action(
-                                "Forget login",
-                                Choice::Login("forget"),
-                                false,
-                                cx,
-                            )),
-                    )
+                s.child(self.panel_note(format!(
+                    "{} · saved TLS profiles only",
+                    crate::credentials::PROVIDER
+                )))
+                .child(
+                    row()
+                        .gap_2()
+                        .child(self.panel_action("Load login", Choice::Login("load"), false, cx))
+                        .child(self.panel_action("Save login", Choice::Login("save"), false, cx))
+                        .child(self.panel_action(
+                            "Forget login",
+                            Choice::Login("forget"),
+                            false,
+                            cx,
+                        )),
+                )
             })
     }
 
@@ -903,11 +928,17 @@ impl Iarsee {
                             .child(theme.name.clone()),
                     )
                     .children(active.then(|| self.display("ON", theme.accent, 11.)))
-                    .child(match index % 3 {
-                        0 => crate::orbital::horizon(theme, true).into_any_element(),
-                        1 => crate::city::horizon(theme, true).into_any_element(),
-                        _ => landscape::horizon(theme, true).into_any_element(),
-                    })
+                    .child(landscape::channel_art(
+                        theme,
+                        true,
+                        if theme.artwork == theme::Artwork::Vermont {
+                            "#lounge"
+                        } else {
+                            ["#rust", "#hardware", "#lounge"][index % 3]
+                        },
+                        self.ws.appearance.pixel_icons,
+                        None,
+                    ))
             }))
     }
 
@@ -1042,8 +1073,8 @@ impl Iarsee {
                         Choice::Layout,
                     ),
                     (
-                        "Flash on highlights",
-                        "Signal new mentions on the Windows taskbar.",
+                        "Desktop alerts",
+                        "Signal new mentions when iarsee is in the background.",
                         self.ws.automation.config.flash,
                         Choice::Run(
                             if self.ws.automation.config.flash {
@@ -1259,11 +1290,11 @@ impl Iarsee {
                 let runtime = if !spec.native {
                     "Sandboxed Wasm"
                 } else if !spec.approved {
-                    "Native locked · --isolated-app or --native-app"
+                    "Native locked · --isolated-app or --native-app + absolute path"
                 } else if spec.isolated {
-                    "Windows AppContainer"
+                    if cfg!(windows) {"Windows AppContainer"} else if cfg!(target_os="macos") {"macOS Seatbelt"} else {"Linux bubblewrap"}
                 } else {
-                    "NATIVE · full Windows user access"
+                    "NATIVE · full user access"
                 };
                 let read = if spec.read {
                     " · all new chat + nicks".into()
@@ -1335,7 +1366,7 @@ impl Iarsee {
                             col()
                                 .gap_1()
                                 .child(tag(
-                                    if spec.isolated { "Restricted token · no network capabilities" } else { "Outside the sandbox · can use files and the network" },
+                                    if spec.isolated { "Isolated launch · no network access requested" } else { "Outside the sandbox · can use files and the network" },
                                     t.warning,
                                 ))
                                 .child(self.panel_note(spec.file_label()))

@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.mojomast.iarsee</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <name>iarsee</name>
+  <summary>IRC client with pixel typography and channel apps</summary>
+  <description>
+    <p>
+      iarsee is a native Rust IRC client with custom pixel typography,
+      Phosphor, Hybrid, and Smooth appearance modes, tiled and floating
+      conversation panes, and six live-reloading themes.
+    </p>
+    <p>
+      Vermont adds private Tailcat sessions for trusted contacts and a
+      local catalog for signed plugin packages, including the Maple demo.
+      WebAssembly and native ELF channel apps are opt-in.
+    </p>
+  </description>
+  <launchable type="desktop-id">iarsee.desktop</launchable>
+  <url type="homepage">https://github.com/mojomast/iarsee</url>
+  <screenshots>
+    <screenshot type="default">
+      <image>https://raw.githubusercontent.com/mojomast/iarsee/main/docs/screenshots/workspace.png</image>
+      <caption>IRC workspace</caption>
+    </screenshot>
+    <screenshot>
+      <image>https://raw.githubusercontent.com/mojomast/iarsee/main/docs/screenshots/appearance.png</image>
+      <caption>Appearance controls</caption>
+    </screenshot>
+  </screenshots>
+  <releases>
+    <release version="0.1.3" date="2026-12-31">
+      <description>
+        <p>Vermont adds the sixth theme, a local plugin catalog, and trusted-contact Tailcat sessions.</p>
+      </description>
+    </release>
+    <release version="0.1.2" date="2026-12-31">
+      <description>
+        <p>iarsee 0.1.2 Supernintendo Chalmers native Linux release.</p>
+      </description>
+    </release>
+    <release version="0.1.0-preview-linux.1" date="2026-12-31">
+      <description>
+        <p>Genesis 0.1.0 preview native Linux port.</p>
+      </description>
+    </release>
+  </releases>
+</component>

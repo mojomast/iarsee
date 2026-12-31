@@ -22,9 +22,31 @@ pub struct Theme {
     pub font_size: f32,
     pub radius: f32,
     pub motion_ms: u64,
+    pub artwork: Artwork,
+    pub vermont_season: VermontSeason,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Artwork {
+    #[default]
+    Classic,
+    Vermont,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VermontSeason {
+    #[default]
+    Auto,
+    Spring,
+    Summer,
+    Autumn,
+    Winter,
+}
+
+pub const DEFAULT_NAME: &str = "Vermont";
+
 const BUILTINS: &[&str] = &[
+    include_str!("../themes/vermont.json"),
     include_str!("../themes/orbit.json"),
     include_str!("../themes/ember.json"),
     include_str!("../themes/aurora.json"),
@@ -61,10 +83,17 @@ pub fn watch() -> Option<(notify::RecommendedWatcher, std::sync::mpsc::Receiver<
         }
     })
     .ok()?;
-    watcher
-        .watch(Path::new("themes"), notify::RecursiveMode::NonRecursive)
-        .ok()?;
-    Some((watcher, rx))
+    let mut watched = false;
+    for dir in crate::platform::theme_dirs() {
+        if dir.is_dir()
+            && watcher
+                .watch(&dir, notify::RecursiveMode::NonRecursive)
+                .is_ok()
+        {
+            watched = true;
+        }
+    }
+    watched.then_some((watcher, rx))
 }
 
 fn parse_pack(source: &str, label: &str) -> Result<Pack, String> {
@@ -94,6 +123,8 @@ fn parse_pack(source: &str, label: &str) -> Result<Pack, String> {
                 "font_size",
                 "radius",
                 "motion_ms",
+                "artwork",
+                "vermont_season",
             ]
             .contains(&key.as_str())
         {
@@ -134,11 +165,10 @@ fn builtin_packs() -> BTreeMap<String, Pack> {
         .collect()
 }
 
-fn packs_from(dir: &Path) -> Result<BTreeMap<String, Pack>, String> {
-    let mut packs = builtin_packs();
+fn load_dir_packs(dir: &Path, packs: &mut BTreeMap<String, Pack>) -> Result<(), String> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(packs),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(format!("{}: {e}", dir.display())),
     };
     let mut paths = entries
@@ -164,6 +194,14 @@ fn packs_from(dir: &Path) -> Result<BTreeMap<String, Pack>, String> {
             ));
         }
         packs.insert(name, pack);
+    }
+    Ok(())
+}
+
+fn packs_from_dirs() -> Result<BTreeMap<String, Pack>, String> {
+    let mut packs = builtin_packs();
+    for dir in crate::platform::theme_dirs().iter().rev() {
+        load_dir_packs(dir, &mut packs)?;
     }
     Ok(packs)
 }
@@ -280,6 +318,23 @@ fn resolve(pack: &Pack) -> Result<Theme, String> {
                 .map_err(|e| format!("colors.{name}: {e}"))?;
         }
     }
+    let artwork = match pack.get("artwork").map(Value::as_str) {
+        None | Some(Some("classic")) => Artwork::Classic,
+        Some(Some("vermont")) => Artwork::Vermont,
+        _ => return Err("artwork must be 'classic' or 'vermont'".into()),
+    };
+    let vermont_season = match pack.get("vermont_season").map(Value::as_str) {
+        None | Some(Some("auto")) => VermontSeason::Auto,
+        Some(Some("spring")) => VermontSeason::Spring,
+        Some(Some("summer")) => VermontSeason::Summer,
+        Some(Some("autumn")) => VermontSeason::Autumn,
+        Some(Some("winter")) => VermontSeason::Winter,
+        _ => {
+            return Err(
+                "vermont_season must be 'auto', 'spring', 'summer', 'autumn' or 'winter'".into(),
+            );
+        }
+    };
     Ok(Theme {
         name: pack
             .get("name")
@@ -304,13 +359,15 @@ fn resolve(pack: &Pack) -> Result<Theme, String> {
             .and_then(Value::as_u64)
             .filter(|n| *n <= 10_000)
             .ok_or("motion_ms must be an integer between 0 and 10000")?,
+        artwork,
+        vermont_season,
     })
 }
 
 /// List embedded and local pack names. An unreadable or malformed local directory
 /// leaves the embedded names available; `load` reports the detailed error.
 pub fn names() -> Vec<String> {
-    let packs = packs_from(Path::new("./themes")).unwrap_or_else(|_| builtin_packs());
+    let packs = packs_from_dirs().unwrap_or_else(|_| builtin_packs());
     let mut result: Vec<_> = packs
         .values()
         .filter_map(|p| p.get("name")?.as_str().map(str::to_owned))
@@ -327,7 +384,7 @@ pub fn load(name: &str) -> Result<Theme, String> {
 /// Apply optional JSON object overrides after inheritance and before resolving
 /// references. Overrides accept the same fields as a pack except metadata.
 pub fn load_with_overrides(name: &str, overrides: Option<&str>) -> Result<Theme, String> {
-    let packs = packs_from(Path::new("./themes"))?;
+    let packs = packs_from_dirs()?;
     let mut pack = inherited(name, &packs, &mut Vec::new())?;
     if let Some(source) = overrides {
         let value: Value = serde_json::from_str(source).map_err(|e| format!("overrides: {e}"))?;
@@ -350,8 +407,8 @@ pub fn load_with_overrides(name: &str, overrides: Option<&str>) -> Result<Theme,
 impl Default for Theme {
     fn default() -> Self {
         let packs = builtin_packs();
-        resolve(&inherited("Orbit", &packs, &mut Vec::new()).expect("embedded Orbit exists"))
-            .expect("embedded Orbit is valid")
+        resolve(&inherited(DEFAULT_NAME, &packs, &mut Vec::new()).expect("default theme exists"))
+            .expect("default theme is valid")
     }
 }
 
@@ -360,14 +417,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builtins_resolve_and_default_is_orbit() {
+    fn builtins_resolve_and_default_is_vermont() {
         let packs = builtin_packs();
-        assert_eq!(packs.len(), 5);
+        assert_eq!(packs.len(), 6);
         for name in packs.keys() {
             resolve(&inherited(name, &packs, &mut Vec::new()).unwrap()).unwrap();
         }
-        assert_eq!(Theme::default().bg, 0x0b0f19);
-        assert_eq!(Theme::default().accent, 0x53ebc2);
+        let default = Theme::default();
+        assert_eq!(default.name, "Vermont");
+        assert_eq!(default.artwork, Artwork::Vermont);
+        assert_eq!(default.vermont_season, VermontSeason::Auto);
+    }
+
+    #[test]
+    fn artwork_fields_inherit_and_legacy_packs_keep_their_artwork() {
+        let mut packs = builtin_packs();
+        let orbit = resolve(&inherited("Orbit", &packs, &mut Vec::new()).unwrap()).unwrap();
+        assert_eq!(orbit.artwork, Artwork::Classic);
+        assert_eq!(orbit.bg, 0x0b0f19);
+        assert_eq!(orbit.accent, 0x53ebc2);
+        let child = parse_pack(
+            r#"{"version":1,"name":"January","extends":"Vermont","vermont_season":"winter"}"#,
+            "test",
+        )
+        .unwrap();
+        packs.insert("january".into(), child);
+        let mut pack = inherited("January", &packs, &mut Vec::new()).unwrap();
+        let winter = resolve(&pack).unwrap();
+        assert_eq!(winter.artwork, Artwork::Vermont);
+        assert_eq!(winter.vermont_season, VermontSeason::Winter);
+        pack.insert("vermont_season".into(), Value::Bool(true));
+        assert!(resolve(&pack).is_err());
     }
 
     #[test]

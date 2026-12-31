@@ -1,0 +1,6 @@
+version = 3
+id = "maple"
+title = "Maple tea break"
+component = "maple.wat"
+actions = ["Open", "Close", "Reset"]
+permissions = ["channel.commands"]

@@ -1,4 +1,4 @@
-//! The Supernintendo Chalmers release reel.
+//! The Vermont release reel.
 use super::*;
 use image::{Frame, imageops::FilterType};
 use std::{
@@ -22,8 +22,8 @@ const GOLD: u32 = 0xffcd8d;
 const BORDER: u32 = 0x323956;
 
 static TITLE: LazyLock<Arc<RenderImage>> = LazyLock::new(|| {
-    let mut pixels = image::load_from_memory(include_bytes!("../../assets/chalmers.png"))
-        .expect("embedded Supernintendo Chalmers artwork")
+    let mut pixels = image::load_from_memory(include_bytes!("../../assets/vermont.png"))
+        .expect("embedded Vermont artwork")
         .resize_exact(1408, 312, FilterType::Nearest)
         .into_rgba8();
     for pixel in pixels.pixels_mut() {
@@ -36,44 +36,24 @@ type Track = (&'static str, &'static str);
 
 const CHANGES: &[Track] = &[
     (
-        "Channel quiz",
-        "A new in-channel quiz app for friendly competition.",
+        "Signed local plugin catalog",
+        "Review a publisher and permissions in /catalog. Try Maple in the Lab.",
     ),
     (
-        "Anonymous traffic monitor",
-        "See aggregate channel activity without attaching names to it.",
+        "Event scripting",
+        "Count matches, run a routine and test it offline with /script test.",
     ),
     (
-        "Richer channel apps",
-        "New panel controls, popouts, saved app state and automation grants.",
+        "Detachable chat windows",
+        "Use /detach to give a channel its own window, draft and scroll position.",
     ),
     (
-        "Windows app isolation",
-        "Native process isolation and verification for signed app packages.",
+        "Trusted-contact Tailcat",
+        "Verify a contact in /peers for encrypted chat and file offers outside IRC.",
     ),
     (
-        "Connection profiles",
-        "Save connection details and opt in to Windows Credential Manager for logins.",
-    ),
-    (
-        "Channel management",
-        "Manage channels, highlights, ignore rules, aliases and timers.",
-    ),
-    (
-        "Nickname menus",
-        "Open common conversation and channel actions right from a nickname.",
-    ),
-    (
-        "Workspace restore",
-        "Resume your previous workspace when you open iarsee again.",
-    ),
-    (
-        "IRCv3 improvements",
-        "Expanded handling of IRCv3 messages and capabilities.",
-    ),
-    (
-        "0.1.0 preview · Genesis",
-        "The first portable Windows preview introduced iarsee and its channel apps.",
+        "Vermont scenery",
+        "Five landscapes follow the seasons. Adjust artwork and motion in /effects.",
     ),
 ];
 const CREDITS: &[Track] = &[
@@ -88,7 +68,7 @@ const CREDITS: &[Track] = &[
     ),
     (
         "iarsee Pixel + Display",
-        "Original typography, pixel artwork and the grinning yellow e.",
+        "Original typography, Vermont pixel artwork and the grinning yellow e.",
     ),
     (
         "Geist by Vercel",
@@ -250,37 +230,25 @@ fn artwork(time: f32, running: bool) -> impl IntoElement {
                 bounds,
                 scale,
             };
-            for (i, (x, y)) in [
-                (17., 16.),
-                (39., 43.),
-                (65., 9.),
-                (285., 15.),
-                (303., 57.),
-                (339., 45.),
-            ]
-            .into_iter()
-            .enumerate()
+            // Distant stars, drifting maple leaves, and glints on the lake.
+            for (i, (x, y)) in [(24., 18.), (99., 13.), (523., 18.), (665., 22.)]
+                .into_iter()
+                .enumerate()
             {
-                let pulse = (time * 2.8 + i as f32 * 1.9).sin().max(0.).powi(4);
-                crt.spark(x * 2., y * 2., LILAC, pulse);
+                let pulse = (time * 1.7 + i as f32 * 1.9).sin().max(0.).powi(4);
+                crt.spark(x, y, GOLD, pulse);
             }
-            for (left, top, delay) in [(27., 38., 0.1), (656., 35., 1.4), (601., 114., 2.2)] {
-                let age = (time - delay).rem_euclid(6.);
-                if age < 0.85 {
-                    for i in 0..9 {
-                        let travel = age * 66. - i as f32 * 3.;
-                        if travel >= 0. {
-                            crt.rect(
-                                left - travel * 0.35,
-                                top + travel * 0.31,
-                                3.,
-                                2.,
-                                if i == 0 { PAPER } else { MINT },
-                                (1. - age / 0.85) * (1. - i as f32 / 9.),
-                            );
-                        }
-                    }
-                }
+            for (i, (left, top)) in [(62., 99.), (587., 103.), (647., 91.)]
+                .into_iter()
+                .enumerate()
+            {
+                let age = (time + i as f32 * 2.3).rem_euclid(7.);
+                let x = left + age * 4. + (age * 2.).sin() * 5.;
+                crt.rect(x, top + age * 5., 4., 2., GOLD, 0.8 * (1. - age / 7.));
+            }
+            for (i, x) in [178., 301., 421., 506.].into_iter().enumerate() {
+                let glow = 0.2 + 0.5 * (time * 1.3 + i as f32).sin().max(0.);
+                crt.rect(x, 145. + (i % 2) as f32 * 4., 10., 2., PAPER, glow);
             }
         },
     )
@@ -488,7 +456,7 @@ impl Iarsee {
             ("READ MODE", LILAC)
         };
         let button = |id, label, command, selected: bool| {
-            self.tap(id, Choice::Reel(command), cx)
+            self.tap_plain(id, Choice::Reel(command), cx)
                 .h(px(30.))
                 .px_3()
                 .border_1()
@@ -521,9 +489,9 @@ impl Iarsee {
                     .child(dot(tone))
                     .child(tag(status, tone))
                     .child(div().w(px(1.)).h(px(12.)).bg(rgb(BORDER)))
-                    .child(tag("IARSEE / RELEASE REEL", PAPER))
+                    .child(tag("iarsee / RELEASE REEL", PAPER))
                     .child(div().flex_1())
-                    .child(tag("WINDOWS EDITION", LILAC))
+                    .child(tag("VERMONT", LILAC))
                     .child(self.display(format!("V{}", crate::VERSION), GOLD, 13.)),
             )
             .child(artwork(time, running))
@@ -540,7 +508,7 @@ impl Iarsee {
                             .gap(px(2.))
                             .child(self.display(crate::CODENAME, PAPER, 23.))
                             .child(tag(
-                                "An IRC client for Windows. Made for the people behind the nicks.",
+                                "An IRC client made for the people behind the nicks.",
                                 LILAC,
                             )),
                     )
@@ -632,7 +600,7 @@ impl Iarsee {
                         ]
                     })
                     .child(
-                        self.tap("about-close", Choice::Close, cx)
+                        self.tap_plain("about-close", Choice::Close, cx)
                             .h(px(30.))
                             .px_4()
                             .bg(rgb(MINT))

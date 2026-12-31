@@ -65,7 +65,7 @@ fn read_content(dir: &Path, expected_id: Option<&str>) -> Result<Content, String
         return Err("Package id or component uses a reserved device name.".into());
     }
     let limit = match manifest.version {
-        3 if manifest.component.ends_with(".exe") => MAX_V3_EXE_BYTES,
+        3 if super::native_component(Path::new(&manifest.component)) => MAX_V3_EXE_BYTES,
         3 => MAX_V3_WASM_BYTES,
         _ => MAX_COMPONENT_BYTES,
     };
@@ -123,6 +123,132 @@ fn check_signature(bytes: &[u8], content: &Content, key: &[u8; 32]) -> Result<()
 fn publisher_label(key: &[u8; 32]) -> String {
     let digest = format!("{:x}", Sha256::digest(key));
     format!("Ed25519 {}", &digest[..16])
+}
+
+/// A self-signed catalog entry. The publisher is a claim, not an identity.
+#[derive(Clone)]
+pub(crate) struct CatalogEntry {
+    pub source: PathBuf,
+    pub id: String,
+    pub title: String,
+    pub permissions: Vec<String>,
+    pub runtime: String,
+    pub publisher: String,
+    pub fingerprint: String,
+    pub snapshot: String,
+    pub installed: String,
+}
+
+fn catalog_entry(source: &Path, root: &Path) -> Result<CatalogEntry, String> {
+    let source = local_dir(source)?;
+    let signature = read_bounded(&source.join(SIGNATURE), MAX_SIGNATURE_BYTES)?;
+    let envelope: Signature =
+        toml::from_str(std::str::from_utf8(&signature).map_err(|_| "package.toml is not UTF-8")?)
+            .map_err(|_| "Invalid package.toml.")?;
+    let key = decode::<32>(&envelope.publisher, "publisher key")?;
+    let content = read_content(&source, None)?;
+    check_signature(&signature, &content, &key)?;
+    let snapshot = format!("{:x}", Sha256::digest(signed_message(&content)));
+    let id = content.manifest.id.clone();
+    let installed = match inspect(&root.join(&id)) {
+        Ok(Some(_)) => {
+            let same = read_installed(&root.join(&id), &id, &key)
+                .ok()
+                .is_some_and(|existing| signed_message(&existing) == signed_message(&content));
+            if same {
+                "Current"
+            } else if read_pin(&root.join(STATE_DIR).join(&id)).ok().flatten() == Some(key) {
+                "Installed · different contents"
+            } else {
+                "Installed · different publisher"
+            }
+        }
+        Ok(None) => "Unsigned developer plugin",
+        Err(_) if !root.join(&id).exists() => "Not installed",
+        Err(_) => "Installed · cannot verify",
+    }
+    .to_owned();
+    use super::Permission;
+    let permissions = content
+        .manifest
+        .permissions
+        .iter()
+        .map(|p| {
+            match p {
+                Permission::DemoChannelChat => {
+                    "demo.channel-chat · read Lab channel messages and nicknames"
+                }
+                Permission::Read => "channel.read · read new channel messages and nicknames",
+                Permission::Activity => {
+                    "channel.activity · receive activity types without names or text"
+                }
+                Permission::Commands => {
+                    "channel.commands · receive matching commands and nicknames"
+                }
+                Permission::Draft => "channel.draft · suggest message drafts",
+                Permission::Reply => "channel.reply · send automatic replies",
+                Permission::Storage => "app.storage · save local app state",
+            }
+            .to_owned()
+        })
+        .collect();
+    Ok(CatalogEntry {
+        source,
+        id: id.clone(),
+        title: if content.manifest.title.is_empty() {
+            id
+        } else {
+            content.manifest.title
+        },
+        permissions,
+        runtime: if super::native_component(Path::new(&content.manifest.component)) {
+            "Native executable · may have full user access"
+        } else {
+            "Sandboxed WebAssembly"
+        }
+        .into(),
+        publisher: STANDARD.encode(key),
+        fingerprint: publisher_label(&key),
+        snapshot,
+        installed,
+    })
+}
+
+pub(crate) fn catalog(folder: &Path) -> Result<(Vec<CatalogEntry>, Vec<String>), String> {
+    let folder = local_dir(folder)?;
+    let root = crate::platform::writable_plugins_dir();
+    let mut entries = Vec::new();
+    let mut errors = Vec::new();
+    for (i, item) in fs::read_dir(&folder)
+        .map_err(|e| e.to_string())?
+        .enumerate()
+    {
+        if i == 128 {
+            errors.push("Stopped after 128 catalog entries.".into());
+            break;
+        }
+        let item = item.map_err(|e| e.to_string())?;
+        let path = item.path();
+        if !item.file_type().map_err(|e| e.to_string())?.is_dir() {
+            continue;
+        }
+        match catalog_entry(&path, &root) {
+            Ok(entry) => entries.push(entry),
+            Err(error) => errors.push(format!("{}: {error}", item.file_name().to_string_lossy())),
+        }
+    }
+    entries.sort_by(|a, b| a.id.cmp(&b.id).then(a.source.cmp(&b.source)));
+    Ok((entries, errors))
+}
+
+/// Refuse to install if the reviewed content changed, even if still signed.
+pub(crate) fn install_reviewed(entry: &CatalogEntry, trusted_key: &str) -> Result<String, String> {
+    let root = crate::platform::writable_plugins_dir();
+    let current = catalog_entry(&entry.source, &root)?;
+    if current.snapshot != entry.snapshot || current.publisher != entry.publisher {
+        return Err("Package changed since review. Refresh and review it again.".into());
+    }
+    install_checked(&root, &entry.source, trusted_key, Some(&entry.snapshot))
 }
 
 fn dir_exists(path: &Path) -> Result<bool, String> {
@@ -311,16 +437,49 @@ fn install_lock(state: &Path) -> Result<File, String> {
 }
 
 pub(crate) fn install(source: &Path, trusted_key: &str) -> Result<String, String> {
-    install_at(Path::new("plugins"), source, trusted_key)
+    install_at(
+        &crate::platform::writable_plugins_dir(),
+        source,
+        trusted_key,
+    )
 }
 
 fn install_at(root: &Path, source: &Path, trusted_key: &str) -> Result<String, String> {
+    install_checked(root, source, trusted_key, None)
+}
+
+fn install_checked(
+    root: &Path,
+    source: &Path,
+    trusted_key: &str,
+    snapshot: Option<&str>,
+) -> Result<String, String> {
     let key = decode::<32>(trusted_key, "trusted Ed25519 public key")?;
     let source = local_dir(source)?;
     let signature = read_bounded(&source.join(SIGNATURE), MAX_SIGNATURE_BYTES)?;
     let content = read_content(&source, None)?;
     check_signature(&signature, &content, &key)?;
+    if snapshot.is_some_and(|expected| {
+        expected != format!("{:x}", Sha256::digest(signed_message(&content)))
+    }) {
+        return Err("Package changed since review. Refresh and review it again.".into());
+    }
 
+    if root == crate::platform::writable_plugins_dir() {
+        for other in crate::platform::plugin_dirs() {
+            if other != root
+                && other
+                    .join(&content.manifest.id)
+                    .try_exists()
+                    .map_err(|e| e.to_string())?
+            {
+                return Err("Cannot replace a bundled or developer plugin package.".into());
+            }
+        }
+        if let Some(parent) = root.parent().filter(|p| !p.as_os_str().is_empty()) {
+            crate::platform::ensure_private_dir(parent).map_err(|e| e.to_string())?;
+        }
+    }
     let root = absolute_local(root)?;
     local_dir(root.parent().ok_or("Missing parent of plugin root.")?)?;
     make_dir(&root)?;
@@ -364,6 +523,17 @@ fn install_at(root: &Path, source: &Path, trusted_key: &str) -> Result<String, S
         &content.component_bytes,
         false,
     )?;
+    #[cfg(unix)]
+    if content.manifest.version == 3
+        && super::native_component(Path::new(&content.manifest.component))
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(
+            stage.join(&content.manifest.component),
+            fs::Permissions::from_mode(0o700),
+        )
+        .map_err(|error| error.to_string())?;
+    }
     write_new(&stage.join(SIGNATURE), &signature, false)?;
     if pin.is_none() {
         let pending = package_state.join("publisher.pending");
@@ -550,6 +720,30 @@ title = "Package test"
                 Some(&verified.component_sha256)
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn catalog_requires_independent_key_and_rejects_changed_review() {
+        let area = Area::new();
+        let (private, public) = area.key("publisher.der");
+        let (_, other) = area.key("other.der");
+        let source = area.source("source", ORIGINAL);
+        sign(&source, &private).unwrap();
+        let reviewed = catalog_entry(&source, &area.root()).unwrap();
+        assert_eq!(reviewed.publisher, public);
+        assert_eq!(reviewed.installed, "Not installed");
+        assert!(install_checked(&area.root(), &source, &other, Some(&reviewed.snapshot)).is_err());
+        fs::remove_file(source.join(SIGNATURE)).unwrap();
+        fs::write(source.join(COMPONENT), UPDATE).unwrap();
+        sign(&source, &private).unwrap();
+        assert!(install_checked(&area.root(), &source, &public, Some(&reviewed.snapshot)).is_err());
+        assert!(!area.root().exists());
+        let refreshed = catalog_entry(&source, &area.root()).unwrap();
+        install_checked(&area.root(), &source, &public, Some(&refreshed.snapshot)).unwrap();
+        assert_eq!(
+            catalog_entry(&source, &area.root()).unwrap().installed,
+            "Current"
         );
     }
 

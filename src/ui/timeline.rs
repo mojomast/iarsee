@@ -1,7 +1,7 @@
 use super::*;
 use gpui_kit::component::menu::ContextMenuExt;
 
-fn body(line: &Line, t: &Theme, color: u32, line_height: f32) -> AnyElement {
+pub(super) fn body(line: &Line, t: &Theme, color: u32, line_height: f32) -> AnyElement {
     if !line.text.chars().any(char::is_control) {
         return Label::new(line.text.clone())
             .selectable(true)
@@ -290,20 +290,14 @@ impl Iarsee {
                     ),
             )
             .when(!narrow && self.ws.appearance.artwork, |s| {
-                let variant = match title.as_str() {
-                    "#lounge" => 0,
-                    "#design" | "#rust" => 1,
-                    "#listening" | "#hardware" => 2,
-                    _ => title.bytes().fold(0usize, |a, b| (a + usize::from(b)) % 3),
-                };
-                match variant {
-                    1 => s.child(crate::orbital::horizon(t, self.ws.compact)),
-                    2 => s.child(crate::city::horizon(t, self.ws.compact)),
-                    _ if self.ws.appearance.pixel_icons => {
-                        s.child(crate::pixel_sky::horizon(t, self.ws.compact))
-                    }
-                    _ => s.child(landscape::horizon(t, self.ws.compact)),
-                }
+                let a = self.ws.appearance;
+                s.child(landscape::channel_art(
+                    t,
+                    self.ws.compact,
+                    &title,
+                    a.pixel_icons,
+                    (a.motion && !cx.reduce_motion()).then_some(self.art_frame),
+                ))
             })
             .when(!active, |s| s.child(tag("FOCUS", t.secondary).mr_4()));
         panel = panel.child(

@@ -153,9 +153,10 @@ fn open_database(path: &Path) -> Result<Connection, Box<dyn std::error::Error>> 
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
     {
-        std::fs::create_dir_all(parent)?;
+        crate::platform::ensure_private_dir(parent)?;
     }
     let mut connection = Connection::open(path)?;
+    let _ = crate::platform::harden_private_file(path);
     connection.busy_timeout(Duration::from_secs(2))?;
     connection.pragma_update(None, "journal_mode", "WAL")?;
     connection.pragma_update(None, "synchronous", "NORMAL")?;

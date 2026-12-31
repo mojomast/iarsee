@@ -1,0 +1,260 @@
+//! Local catalog: signatures establish integrity, never publisher identity.
+use super::*;
+use crate::plugins::packages::{self, CatalogEntry};
+use std::path::PathBuf;
+
+// Public verification key for the one bundled Maple demo, independent of the
+// selected folder. The private fixture key was discarded at packaging time.
+const MAPLE_KEY: &str = "caaSP0FeG17HSX11i8xH9wofHz6x5bdZzBlYIgTEX08=";
+
+pub(super) struct Catalog {
+    folder: Entity<InputState>,
+    key: Entity<InputState>,
+    entries: Vec<CatalogEntry>,
+    errors: Vec<String>,
+    selected: Option<usize>,
+    status: String,
+    busy: bool,
+}
+
+impl Catalog {
+    pub(super) fn new(window: &mut Window, cx: &mut Context<Iarsee>) -> Self {
+        let folder =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Local catalog folder path"));
+        folder.update(cx, |state, cx| {
+            state.set_value(
+                crate::platform::catalog_dir()
+                    .to_string_lossy()
+                    .into_owned(),
+                window,
+                cx,
+            )
+        });
+        let key = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Full independently verified public key")
+        });
+        Self {
+            folder,
+            key,
+            entries: Vec::new(),
+            errors: Vec::new(),
+            selected: None,
+            status: "Enter a local catalog folder and select Refresh.".into(),
+            busy: false,
+        }
+    }
+}
+
+impl Iarsee {
+    fn catalog_note(&self, text: impl Into<SharedString>) -> Div {
+        div()
+            .text_size(px(12.))
+            .text_color(rgb(self.ws.theme.muted))
+            .child(text.into())
+    }
+
+    fn catalog_field(&self, title: &'static str, input: &Entity<InputState>) -> Div {
+        col().gap_1().child(tag(title, self.ws.theme.text)).child(
+            row()
+                .h(px(36.))
+                .px_2()
+                .border_1()
+                .border_color(rgb(self.ws.theme.border))
+                .bg(rgb(self.ws.theme.bg))
+                .child(Input::new(input).appearance(false)),
+        )
+    }
+
+    pub(super) fn open_catalog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.catalog.folder.read(cx).value().trim().is_empty() && !self.catalog.busy {
+            self.refresh_catalog(window, cx);
+        }
+    }
+
+    fn refresh_catalog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.catalog.busy {
+            return;
+        }
+        let folder = self.catalog.folder.read(cx).value().trim().to_owned();
+        self.catalog.selected = None;
+        self.catalog.entries.clear();
+        self.catalog.errors.clear();
+        if folder.is_empty() {
+            self.catalog.status = "Enter a local catalog folder and select Refresh.".into();
+            cx.notify();
+            return;
+        }
+        self.catalog.busy = true;
+        self.catalog.status = "Scanning local packages…".into();
+        cx.notify();
+        let task = cx
+            .background_executor()
+            .spawn(async move { packages::catalog(&PathBuf::from(folder)) });
+        cx.spawn_in(window, async move |weak, cx| {
+            let result = task.await;
+            let _ = weak.update_in(cx, |this, _, cx| {
+                this.catalog.busy = false;
+                match result {
+                    Ok((entries, errors)) => {
+                        this.catalog.entries = entries;
+                        this.catalog.errors = errors;
+                        this.catalog.status = if this.catalog.entries.is_empty() {
+                            "No signed packages found. Put signed package folders inside this local folder, then refresh.".into()
+                        } else { "Select a package to inspect it. Publisher claims are not trusted.".into() };
+                    }
+                    Err(error) => this.catalog.status = format!("Cannot scan catalog: {error}. Create the local folder or enter an existing one, then refresh."),
+                }
+                cx.notify();
+            });
+        }).detach();
+    }
+
+    fn install_catalog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.catalog.busy {
+            return;
+        }
+        let Some(entry) = self
+            .catalog
+            .selected
+            .and_then(|i| self.catalog.entries.get(i))
+            .cloned()
+        else {
+            return;
+        };
+        let key = if entry.id == "maple" && entry.publisher == MAPLE_KEY {
+            MAPLE_KEY.to_owned()
+        } else {
+            self.catalog.key.read(cx).value().trim().to_owned()
+        };
+        if key.is_empty() {
+            self.catalog.status =
+                "Enter the complete publisher key obtained independently of this catalog.".into();
+            cx.notify();
+            return;
+        }
+        // Stop active apps and expire grants before changing any files.
+        self.docked = None;
+        self.ws.plugins.command("reload");
+        self.catalog.busy = true;
+        self.catalog.status = "Verifying and installing…".into();
+        cx.notify();
+        let task = cx
+            .background_executor()
+            .spawn(async move { packages::install_reviewed(&entry, &key) });
+        cx.spawn_in(window, async move |weak, cx| {
+            let result = task.await;
+            let _ = weak.update_in(cx, |this, _, cx| {
+                this.catalog.busy = false;
+                this.docked = None;
+                this.ws.plugins.command("reload");
+                this.catalog.selected = None;
+                this.catalog.entries.clear();
+                this.catalog.status = match result {
+                    Ok(message) => format!("{message}. Grants expired; review and enable separately. Refresh to update the catalog."),
+                    Err(error) => format!("Install failed: {error}. Grants expired; refresh before retrying."),
+                };
+                cx.notify();
+            });
+        }).detach();
+    }
+
+    pub(super) fn catalog_panel(&self, cx: &Context<Self>) -> Div {
+        let t = &self.ws.theme;
+        let button = |id: &'static str, label: &'static str| {
+            row()
+                .id(id)
+                .cursor_pointer()
+                .px_3()
+                .py_1()
+                .bg(rgb(t.raised))
+                .border_1()
+                .border_color(rgb(t.border))
+                .hover(move |s| s.border_color(rgb(t.accent)))
+                .child(label)
+        };
+        if let Some(entry) = self
+            .catalog
+            .selected
+            .and_then(|i| self.catalog.entries.get(i))
+        {
+            let sample = entry.id == "maple" && entry.publisher == MAPLE_KEY;
+            return col().flex_none().gap_2()
+                .child(row().gap_2()
+                    .child(self.icon(Glyph::Puzzle,18.,t.accent))
+                    .child(self.display(entry.title.clone(), t.text, 16.))
+                    .child(div().flex_1())
+                    .child(tag(entry.installed.clone(),t.secondary)))
+                .child(col().flex_none().gap_1().p_2().bg(rgb(t.bg)).border_l_2().border_color(rgb(t.accent))
+                    .child(tag(format!("{}  /  {}",entry.id,entry.runtime),t.accent))
+                    .child(self.catalog_note(format!("Publisher · {}",entry.fingerprint)))
+                    .child(self.catalog_note(entry.publisher.clone()))
+                    .child(tag("Requested permissions", t.text))
+                    .children(if entry.permissions.is_empty() { vec![self.catalog_note("None declared.")] } else {
+                        entry.permissions.iter().map(|p| self.catalog_note(p.clone())).collect()
+                    }))
+                .when(sample,|s|s.child(tag("Signed demo · matches the Maple key built into iarsee",t.accent)))
+                .when(!sample,|s|s.child(self.catalog_field("Paste the full key verified independently of this folder", &self.catalog.key)))
+                .child(self.catalog_note("Installing stops running apps and expires grants. Review access again in Plugins."))
+                .when(!self.catalog.status.is_empty(),|s|s.child(self.catalog_note(self.catalog.status.clone()).text_color(rgb(t.warning))))
+                .child(row().gap_2()
+                    .child(button("catalog-back","Back").on_click(cx.listener(|this,_,w,cx|this.refresh_catalog(w,cx))))
+                    .when(!self.catalog.busy,|s|s.child(button("catalog-install","Install / update").bg(rgb(t.accent)).text_color(rgb(t.bg))
+                        .on_click(cx.listener(|this,_,w,cx|this.install_catalog(w,cx))))));
+        }
+        let mut panel =
+            col()
+                .flex_none()
+                .gap_2()
+                .child(
+                    row()
+                        .gap_2()
+                        .child(div().flex_1().child(
+                            self.catalog_field("Local catalog folder", &self.catalog.folder),
+                        ))
+                        .child(button("catalog-refresh", "Refresh").mt_4().on_click(
+                            cx.listener(|this, _, window, cx| this.refresh_catalog(window, cx)),
+                        )),
+                )
+                .child(self.catalog_note(self.catalog.status.clone()));
+        for error in &self.catalog.errors {
+            panel = panel.child(
+                self.catalog_note(format!("Skipped: {error}"))
+                    .text_color(rgb(t.warning)),
+            );
+        }
+        for (index, entry) in self.catalog.entries.iter().enumerate() {
+            panel =
+                panel.child(
+                    row()
+                        .id(("catalog-entry", index))
+                        .cursor_pointer()
+                        .p_3()
+                        .gap_3()
+                        .border_1()
+                        .border_color(rgb(t.border))
+                        .hover(move |s| s.border_color(rgb(t.accent)))
+                        .bg(rgb(t.bg))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if this.catalog.busy {
+                                return;
+                            }
+                            this.catalog
+                                .key
+                                .update(cx, |s, cx| s.set_value("", window, cx));
+                            this.catalog.status.clear();
+                            this.catalog.selected = Some(index);
+                            cx.notify();
+                        }))
+                        .child(self.icon(Glyph::Puzzle, 20., t.accent))
+                        .child(col().flex_1().gap_1().child(entry.title.clone()).child(
+                            self.catalog_note(format!("{} · {}", entry.id, entry.installed)),
+                        ))
+                        .child(tag(entry.runtime.clone(), t.secondary))
+                        .child(self.icon(Glyph::ChevronRight, 14., t.muted)),
+                );
+        }
+        panel.child(self.catalog_note(
+            "Use a key from a trusted source. Installing a package never enables it.",
+        ))
+    }
+}
