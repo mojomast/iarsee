@@ -62,74 +62,69 @@ def generate_icns(source_png: Path, output_icns: Path) -> None:
         )
 
 
-def collect_crate_notices(manifest: Path) -> list:
-    """Resolve dependency metadata and full license texts via `cargo metadata --locked`."""
-    raw = subprocess.check_output(
-        ["cargo", "metadata", "--locked", "--format-version", "1", "--manifest-path", str(manifest)],
-        text=True,
-    )
-    meta = json.loads(raw)
+ARCH_TARGETS = {
+    "arm64": ["aarch64-apple-darwin"],
+    "x86_64": ["x86_64-apple-darwin"],
+    "universal": ["aarch64-apple-darwin", "x86_64-apple-darwin"],
+}
+
+
+def collect_crate_notices(manifest: Path, targets: list) -> list:
+    """Resolve macOS dependency metadata and full license texts offline via `cargo metadata`."""
     packages = []
     seen = set()
-    for pkg in sorted(meta.get("packages", []), key=lambda p: (p["name"].lower(), p["version"])):
-        # Skip workspace/path crates owned by iarsee itself (included in repo docs).
-        if pkg.get("source") is None:
-            continue
-        key = (pkg["name"], pkg["version"])
-        if key in seen:
-            continue
-        seen.add(key)
-        crate_dir = Path(pkg["manifest_path"]).parent
-        license_expr = pkg.get("license") or "See bundled license file"
-        license_files = []
-        if crate_dir.is_dir():
-            for child in sorted(crate_dir.iterdir()):
-                if not child.is_file():
-                    continue
-                upper = child.name.upper()
-                if any(
-                    upper.startswith(prefix)
-                    for prefix in ("LICENSE", "LICENCE", "COPYING", "NOTICE", "UNLICENSE", "COPYRIGHT")
-                ):
-                    try:
-                        text = child.read_text(encoding="utf-8", errors="replace").strip()
-                    except OSError:
+    for target in targets:
+        raw = subprocess.check_output(
+            [
+                "cargo",
+                "metadata",
+                "--locked",
+                "--offline",
+                "--format-version",
+                "1",
+                "--filter-platform",
+                target,
+                "--manifest-path",
+                str(manifest),
+            ],
+            text=True,
+        )
+        meta = json.loads(raw)
+        for pkg in sorted(meta.get("packages", []), key=lambda p: (p["name"].lower(), p["version"])):
+            # Skip workspace/path crates owned by iarsee itself (included in repo docs).
+            if pkg.get("source") is None:
+                continue
+            key = (pkg["name"], pkg["version"])
+            if key in seen:
+                continue
+            seen.add(key)
+            crate_dir = Path(pkg["manifest_path"]).parent
+            license_expr = pkg.get("license") or "See bundled license file"
+            license_files = []
+            if crate_dir.is_dir():
+                for child in sorted(crate_dir.iterdir()):
+                    if not child.is_file():
                         continue
-                    if text:
-                        license_files.append((child.name, text))
-        packages.append((pkg["name"], pkg["version"], license_expr, license_files))
+                    upper = child.name.upper()
+                    if any(
+                        upper.startswith(prefix)
+                        for prefix in ("LICENSE", "LICENCE", "COPYING", "NOTICE", "UNLICENSE", "COPYRIGHT")
+                    ):
+                        try:
+                            text = child.read_text(encoding="utf-8", errors="replace").strip()
+                        except OSError:
+                            continue
+                        if text:
+                            license_files.append((child.name, text))
+            packages.append((pkg["name"], pkg["version"], license_expr, license_files))
     return packages
 
 
-def generate_notices(resources_dir: Path) -> None:
-    """Generate third-party dependency notices with full license texts."""
-    if shutil.which("cargo-about") and Path("notices.hbs").is_file() and Path("about.toml").is_file():
-        for out_name, manifest in (
-            ("NOTICES.txt", "Cargo.toml"),
-            ("SDK-NOTICES.txt", "sdk/Cargo.toml"),
-            ("BEACON-NOTICES.txt", "sdk/beacon/Cargo.toml"),
-        ):
-            subprocess.run(
-                [
-                    "cargo",
-                    "about",
-                    "generate",
-                    "--frozen",
-                    "--fail",
-                    "-c",
-                    "about.toml",
-                    "-m",
-                    manifest,
-                    "-o",
-                    str(resources_dir / out_name),
-                    "notices.hbs",
-                ],
-                check=True,
-            )
-        return
-
+def generate_notices(resources_dir: Path, arch: str) -> None:
+    """Generate third-party dependency notices with full license texts for macOS targets."""
+    targets = ARCH_TARGETS[arch]
     lines = [
-        f"iarsee {VERSION} ({CODENAME}) for macOS — Third-Party Dependency Notices",
+        f"iarsee {VERSION} ({CODENAME}) for macOS ({arch}) — Third-Party Dependency Notices",
         "=" * 74,
         "",
         "Fonts:",
@@ -149,16 +144,15 @@ def generate_notices(resources_dir: Path) -> None:
             lines.append(extra_path.read_text(encoding="utf-8", errors="replace").strip())
             lines.append("")
 
-    # Deduplicate identical license texts while attributing every crate to its exact license text.
     all_crates = {}
     for manifest in (Path("Cargo.toml"), Path("sdk/Cargo.toml"), Path("sdk/beacon/Cargo.toml")):
         if not manifest.is_file():
             continue
-        for name, ver, expr, files in collect_crate_notices(manifest):
+        for name, ver, expr, files in collect_crate_notices(manifest, targets):
             all_crates.setdefault((name, ver), (expr, files))
 
     lines.append("=" * 74)
-    lines.append(f"Rust Crate Dependencies ({len(all_crates)} packages)")
+    lines.append(f"Rust Crate Dependencies ({len(all_crates)} packages for {', '.join(targets)})")
     lines.append("=" * 74)
     for (name, ver), (expr, files) in sorted(all_crates.items(), key=lambda kv: (kv[0][0].lower(), kv[0][1])):
         lines.append(f"\n--- {name} {ver} ({expr}) ---")
@@ -362,7 +356,7 @@ def main() -> None:
         (plugin_dir / "plugin.toml").write_text(manifest_text, encoding="utf-8")
 
     # Dependency notices
-    generate_notices(resources_dir)
+    generate_notices(resources_dir, args.arch)
 
     # Sign bundle (ad-hoc or Developer ID)
     sign_bundle(app_bundle, args.sign_identity, Path("macos/entitlements.plist"))
