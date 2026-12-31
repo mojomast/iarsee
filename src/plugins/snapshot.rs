@@ -30,7 +30,7 @@ impl Slot {
             Sha256::digest(format!("{id}\0{digest}\0{network}\0{channel}"))
         );
         Ok(Self {
-            path: Path::new("data").join(format!("app-{:x}.state", Sha256::digest(id))),
+            path: crate::platform::data_dir().join(format!("app-{:x}.state", Sha256::digest(id))),
             identity,
         })
     }
