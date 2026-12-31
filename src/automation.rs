@@ -355,39 +355,43 @@ pub fn notify_desktop(title: &str, body: &str) {
         return;
     }
 
-    let spawned = Command::new("notify-send")
-        .args(["--app-name=iarsee", "--icon=iarsee", "--", &title, &body])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .is_ok();
-    if spawned {
-        return;
-    }
-    let _ = Command::new("gdbus")
-        .args([
-            "call",
-            "--session",
-            "--dest",
-            "org.freedesktop.Notifications",
-            "--object-path",
-            "/org/freedesktop/Notifications",
-            "--method",
-            "org.freedesktop.Notifications.Notify",
-            "iarsee",
-            "0",
-            "iarsee",
-            &title,
-            &body,
-            "[]",
-            "{}",
-            "5000",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
+    let _ = std::thread::Builder::new()
+        .name("iarsee-notify".into())
+        .spawn(move || {
+            let sent = Command::new("notify-send")
+                .args(["--app-name=iarsee", "--icon=iarsee", "--", &title, &body])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            if sent {
+                return;
+            }
+            let _ = Command::new("gdbus")
+                .args([
+                    "call",
+                    "--session",
+                    "--dest",
+                    "org.freedesktop.Notifications",
+                    "--object-path",
+                    "/org/freedesktop/Notifications",
+                    "--method",
+                    "org.freedesktop.Notifications.Notify",
+                    "iarsee",
+                    "0",
+                    "iarsee",
+                    &title,
+                    &body,
+                    "[]",
+                    "{}",
+                    "5000",
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        });
 }
 
 #[cfg(test)]
