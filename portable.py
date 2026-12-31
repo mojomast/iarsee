@@ -6,7 +6,7 @@ import subprocess
 from zipfile import ZipFile, ZIP_DEFLATED
 
 
-NAME = "iarsee-0.1.2-Supernintendo-Chalmers"
+NAME = "iarsee-0.1.3-Vermont-Windows-x64"
 
 
 def files():
@@ -24,7 +24,7 @@ def files():
         yield name, Path("target") / name
     resources = subprocess.check_output([
         "git", "ls-files", "-z", "--", "*.md", "assets/OFL.txt", "assets/iarsee.png", "plugins",
-        "themes", "sdk", "demos/duet", "docs/screenshots",
+        "themes", "sdk", "demos/duet", "docs/screenshots", "catalog",
     ]).decode().strip("\0").split("\0")
     # Required even when assembling a development ZIP before the first commit.
     for app in ("quiz", "traffic", "studio", "faq"):

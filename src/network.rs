@@ -517,6 +517,27 @@ mod tests {
             .unwrap()
             .unwrap();
     }
+    #[tokio::test]
+    async fn tls_connector_rejects_plaintext_peer() {
+        let connector = tls_connector().expect("initialize TLS");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let peer = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = stream.write_all(b"NOT_TLS\r\n").await;
+        });
+        let server = Server {
+            host: "127.0.0.1".into(),
+            port,
+            tls: true,
+            ..Server::default()
+        };
+        assert!(matches!(
+            connect(&server, Some(&connector)).await,
+            Err("TLS handshake failed")
+        ));
+        peer.await.unwrap();
+    }
 }
 
 fn unescape_tag(value: &str) -> String {

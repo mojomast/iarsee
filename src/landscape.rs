@@ -1,5 +1,49 @@
 use gpui_kit::*;
 
+#[path = "landscape/vermont.rs"]
+mod vermont;
+
+pub const ART_FRAME_INTERVAL: std::time::Duration = std::time::Duration::from_millis(125);
+
+pub fn artwork_animates(theme: &crate::theme::Theme) -> bool {
+    theme.artwork == crate::theme::Artwork::Vermont && theme.motion_ms > 0
+}
+
+/// `frame` is the decorative animation tick, or `None` for a still scene.
+pub fn channel_art(
+    theme: &crate::theme::Theme,
+    compact: bool,
+    channel: &str,
+    pixel_icons: bool,
+    frame: Option<u64>,
+) -> AnyElement {
+    if theme.artwork == crate::theme::Artwork::Vermont {
+        return vermont::horizon(
+            theme,
+            compact,
+            channel,
+            frame.filter(|_| artwork_animates(theme)),
+        )
+        .into_any_element();
+    }
+
+    match channel {
+        "#lounge" if pixel_icons => crate::pixel_sky::horizon(theme, compact).into_any_element(),
+        "#lounge" => horizon(theme, compact).into_any_element(),
+        "#design" | "#rust" => crate::orbital::horizon(theme, compact).into_any_element(),
+        "#listening" | "#hardware" => crate::city::horizon(theme, compact).into_any_element(),
+        _ => match channel
+            .bytes()
+            .fold(0usize, |sum, b| (sum + usize::from(b)) % 3)
+        {
+            1 => crate::orbital::horizon(theme, compact).into_any_element(),
+            2 => crate::city::horizon(theme, compact).into_any_element(),
+            _ if pixel_icons => crate::pixel_sky::horizon(theme, compact).into_any_element(),
+            _ => horizon(theme, compact).into_any_element(),
+        },
+    }
+}
+
 const WIDTH: f32 = 280.0;
 const HEIGHT: f32 = 78.0;
 

@@ -3,8 +3,8 @@
 1 ICON "assets/iarsee.ico"
 
 1 VERSIONINFO
-FILEVERSION 0,1,2,0
-PRODUCTVERSION 0,1,2,0
+FILEVERSION 0,1,3,0
+PRODUCTVERSION 0,1,3,0
 FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
 FILEFLAGS 0
 FILEOS VOS_NT_WINDOWS32
@@ -14,12 +14,12 @@ BEGIN
     BEGIN
         BLOCK "040904B0"
         BEGIN
-            VALUE "Comments", "Supernintendo Chalmers"
+            VALUE "Comments", "Vermont"
             VALUE "FileDescription", "iarsee"
-            VALUE "FileVersion", "0.1.2"
+            VALUE "FileVersion", "0.1.3"
             VALUE "OriginalFilename", "iarsee.exe"
             VALUE "ProductName", "iarsee"
-            VALUE "ProductVersion", "0.1.2"
+            VALUE "ProductVersion", "0.1.3"
         END
     END
     BLOCK "VarFileInfo"

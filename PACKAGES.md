@@ -1,10 +1,44 @@
-# Signed local plugin packages in iarsee 0.1.2
+# Signed local plugin packages in iarsee
 
 iarsee can install and update signed plugins from local folders. There is no
 registry, download, background update, or automatic publisher trust. Ordinary
 unsigned folders under `plugins/` are supported for local development.
 
 ## Install or update
+
+### In-app local catalog
+
+Open `/catalog` or **iarsee → Plugin browser**, enter a local folder containing one subfolder per
+signed package, and select **Refresh**. Select an entry to inspect its runtime,
+requested permissions, claimed publisher and installed state. Invalid folders
+are reported and skipped. The catalog never downloads packages.
+The default is `catalog/` in iarsee's working directory; for example, a
+package can be placed in `catalog/maple/`. You can enter another local folder.
+
+**Try Maple.** Select **Maple tea break**. iarsee compares its signed publisher
+with a dedicated demo key embedded in the executable. Choose **Install / update**,
+then close the browser and enter `/demos maple` in `#lounge`. Allow the app,
+select **Open**, and dock it. Send `!maple tea` and `!maple cider`. Each request
+counts, including repeats, up to nine per choice. **Close** stops the vote and
+**Reset** clears the counts. The app cannot reply to IRC.
+
+The built-in demo key is `caaSP0FeG17HSX11i8xH9wofHz6x5bdZzBlYIgTEX08=`.
+The temporary private key was discarded; this is a single demonstration
+package. Use your own independently verified key for development and updates.
+
+The key inside a package is only a claim: obtain the full publisher public key
+independently through a trusted channel, compare it with the displayed claim,
+and enter it before explicitly choosing **Install / update**. iarsee verifies
+the signature and refuses an installation if the reviewed content changed.
+Updates must match the existing publisher pin. There is no release ordering:
+an older signed package can be installed over a newer one.
+
+Installation or an attempted installation stops running apps and expires
+session grants. Nothing is automatically enabled; review permissions and
+enable the app separately in the plugin manager. Refresh the catalog to see
+the current installed state.
+
+### Command line
 
 Get the publisher's **full base64 Ed25519 public key** through a trusted channel.
 Check it independently of the folder you received; the key listed in the

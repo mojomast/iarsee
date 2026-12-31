@@ -1,5 +1,7 @@
 //! Windows native apps run in a kill-on-close job. Isolated apps additionally
 //! use a capability-free AppContainer with no child processes.
+//! Linux uses bubblewrap namespaces and macOS uses a Seatbelt profile for
+//! isolated apps. Both supervise ordinary apps in a private process group.
 //!
 //! For a portable install, use an ordinary local NTFS directory. The plugin
 //! image, any DLLs it needs, and its working directory must be readable and
@@ -22,7 +24,8 @@ const DEADLINE: Duration = Duration::from_secs(3);
 pub struct Process(platform::Child);
 
 /// Launch an authorized absolute path. Hold `native::verified_file` open
-/// across this call to keep the approved image unchanged during launch.
+/// across this call to keep the approved image unchanged during launch on Windows.
+/// An isolated request requires the platform sandbox and never falls back.
 pub fn spawn(exe: &Path, isolated: bool) -> Result<Process, String> {
     platform::spawn(exe, isolated).map(Process)
 }
@@ -86,42 +89,257 @@ fn decode_reply(mut reply: Vec<u8>) -> Result<View, String> {
 #[cfg(not(windows))]
 mod platform {
     use super::*;
-    use std::{process::Stdio, sync::Mutex};
+    use std::process::Stdio;
     use tokio::{
         io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader},
-        process::{ChildStdin, ChildStdout},
+        process::{ChildStdin, ChildStdout, Command},
     };
 
     pub(super) struct Child {
-        process: Mutex<tokio::process::Child>,
+        process: tokio::process::Child,
         input: ChildStdin,
         output: BufReader<ChildStdout>,
         stopped: bool,
+        startup_hint: Option<&'static str>,
+    }
+
+    #[cfg(target_os = "linux")]
+    const ISOLATION_HINT: &str =
+        "Isolated native app did not start; check bubblewrap and unprivileged user namespaces";
+    #[cfg(target_os = "macos")]
+    const ISOLATION_HINT: &str =
+        "Isolated native app did not start; check macOS sandbox-exec and the Seatbelt profile";
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    const ISOLATION_HINT: &str = "Isolated native apps are unsupported on this platform";
+
+    #[cfg(target_os = "linux")]
+    fn isolated_command(exe: &Path, dir: &Path) -> Result<Command, String> {
+        const GUEST_DIR: &str = "/plugin";
+        let bwrap = ["/usr/bin/bwrap", "/bin/bwrap"]
+            .into_iter()
+            .map(Path::new)
+            .find(|path| path.is_file())
+            .ok_or("Isolated native apps require bubblewrap at /usr/bin/bwrap or /bin/bwrap")?;
+        let name = exe.file_name().ok_or("Invalid native app filename")?;
+        let mut cmd = super::super::native::command(bwrap);
+        cmd.args([
+            "--unshare-all",
+            "--unshare-user", // Required, whereas --unshare-all only tries it.
+            "--die-with-parent",
+            "--ro-bind",
+            "/usr",
+            "/usr",
+            "--ro-bind-try",
+            "/lib",
+            "/lib",
+            "--ro-bind-try",
+            "/lib64",
+            "/lib64",
+            "--tmpfs",
+            "/tmp",
+            "--proc",
+            "/proc",
+            "--dev",
+            "/dev",
+            "--ro-bind",
+        ])
+        .arg(dir)
+        .args([GUEST_DIR, "--chdir", GUEST_DIR, "--"])
+        .arg(Path::new(GUEST_DIR).join(name));
+        Ok(cmd)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn isolated_command(exe: &Path, dir: &Path) -> Result<Command, String> {
+        let sandbox_exec = Path::new("/usr/bin/sandbox-exec");
+        if !sandbox_exec.is_file() {
+            return Err("Isolated native apps require /usr/bin/sandbox-exec".into());
+        }
+        let mut cmd = super::super::native::command(sandbox_exec);
+        cmd.arg("-p").arg(seatbelt_profile(exe, dir)?).arg(exe);
+        Ok(cmd)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn seatbelt_path(path: &Path) -> Result<&str, String> {
+        let value = path.to_str().ok_or("Non-UTF-8 native app path")?;
+        if value
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '"' | '\\'))
+        {
+            return Err("Unsafe path characters for macOS Seatbelt profile".into());
+        }
+        Ok(value)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn seatbelt_profile(exe: &Path, dir: &Path) -> Result<String, String> {
+        let exe = seatbelt_path(exe)?;
+        let mut ancestors = String::new();
+        for path in dir.ancestors().skip(1) {
+            let value = seatbelt_path(path)?;
+            ancestors.push_str(&format!(" (literal \"{value}\")"));
+        }
+        let dir = seatbelt_path(dir)?;
+        Ok(format!(
+            concat!(
+                "(version 1)\n",
+                "(deny default)\n",
+                "(allow process-exec (literal \"{exe}\"))\n",
+                "(deny process-fork)\n",
+                "(allow file-read* (subpath \"/usr/lib\") (subpath \"/System/Library\") ",
+                "(subpath \"/Library/Apple\") (literal \"/dev/null\") (literal \"/dev/urandom\") ",
+                "(subpath \"{dir}\"))\n",
+                "(allow file-read-metadata (literal \"/usr\") (literal \"/System\") ",
+                "(literal \"/Library\") (literal \"/dev\"){ancestors})\n",
+                "(allow sysctl-read)\n",
+                "(deny network*)\n",
+                "(deny file-write*)\n"
+            ),
+            exe = exe,
+            dir = dir,
+            ancestors = ancestors,
+        ))
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    fn isolated_command(_: &Path, _: &Path) -> Result<Command, String> {
+        Err(ISOLATION_HINT.into())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn descriptor_ceiling() -> io::Result<libc::c_int> {
+        let mut ceiling: libc::c_int = 0;
+        let mut size = std::mem::size_of_val(&ceiling);
+        // SAFETY: The sysctl reads one integer into a correctly sized buffer.
+        let result = unsafe {
+            libc::sysctlbyname(
+                c"kern.maxfilesperproc".as_ptr(),
+                (&mut ceiling as *mut libc::c_int).cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if result == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(ceiling)
     }
 
     pub(super) fn spawn(exe: &Path, isolated: bool) -> Result<Child, String> {
-        if isolated {
-            return Err("Native AppContainer isolation requires Windows".into());
-        }
         if !exe.is_absolute() {
             return Err("Invalid native app path (expected an absolute path)".into());
         }
-        let mut process = super::super::native::command(exe)
-            .current_dir(exe.parent().ok_or("Invalid native app path")?)
+        let resolved;
+        let (exe, dir) = if isolated {
+            // Seatbelt matches resolved paths. Both backends expose the package
+            // directory to the guest, so never accept the filesystem root.
+            resolved = exe
+                .canonicalize()
+                .map_err(|_| "Could not resolve native app path")?;
+            let dir = resolved
+                .parent()
+                .filter(|dir| dir.parent().is_some())
+                .ok_or("Isolated native apps require a dedicated plugin directory")?;
+            (resolved.as_path(), dir)
+        } else {
+            (exe, exe.parent().ok_or("Invalid native app path")?)
+        };
+        let startup_hint = isolated.then_some(ISOLATION_HINT);
+        let mut cmd = if isolated {
+            isolated_command(exe, dir)?
+        } else {
+            super::super::native::command(exe)
+        };
+        cmd.current_dir(dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|_| "Could not launch native app")?;
+            .kill_on_drop(true);
+
+        #[cfg(target_os = "linux")]
+        let parent = std::process::id() as libc::pid_t;
+        #[cfg(target_os = "macos")]
+        let fd_ceiling = if isolated {
+            descriptor_ceiling().map_err(|error| format!("{ISOLATION_HINT}: {error}"))?
+        } else {
+            3
+        };
+        // SAFETY: The hook uses only syscalls and allocation-free errors.
+        unsafe {
+            cmd.pre_exec(move || {
+                // The launcher and guest start in a fresh process group and
+                // session, without a controlling terminal.
+                if libc::setsid() == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                let core = libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: 0,
+                };
+                if libc::setrlimit(libc::RLIMIT_CORE, &core) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    let zero: libc::c_ulong = 0;
+                    let enabled: libc::c_ulong = 1;
+                    let signal = libc::SIGKILL as libc::c_ulong;
+                    if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, enabled, zero, zero, zero) == -1
+                        || libc::prctl(libc::PR_SET_PDEATHSIG, signal, zero, zero, zero) == -1
+                    {
+                        return Err(io::Error::last_os_error());
+                    }
+                    if libc::getppid() != parent {
+                        return Err(io::ErrorKind::BrokenPipe.into());
+                    }
+                    // Keep Rust's exec-error pipe working until exec, but do
+                    // not pass arbitrary inherited handles to the sandbox.
+                    if isolated
+                        && libc::syscall(
+                            libc::SYS_close_range,
+                            3 as libc::c_uint,
+                            libc::c_uint::MAX,
+                            libc::CLOSE_RANGE_CLOEXEC,
+                        ) == -1
+                    {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
+                #[cfg(target_os = "macos")]
+                for fd in 3..fd_ceiling {
+                    if libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) == -1 {
+                        let error = io::Error::last_os_error();
+                        if error.raw_os_error() != Some(libc::EBADF) {
+                            return Err(error);
+                        }
+                    }
+                }
+                Ok(())
+            });
+        }
+        let mut process = cmd.spawn().map_err(|error| {
+            format!(
+                "{}: {error}",
+                startup_hint.unwrap_or("Could not launch native app")
+            )
+        })?;
         let input = process.stdin.take().ok_or("Missing app input")?;
         let output = BufReader::new(process.stdout.take().ok_or("Missing app output")?);
         Ok(Child {
-            process: Mutex::new(process),
+            process,
             input,
             output,
             stopped: false,
+            startup_hint,
         })
+    }
+
+    impl Drop for Child {
+        fn drop(&mut self) {
+            self.stop();
+        }
     }
 
     impl Child {
@@ -132,27 +350,105 @@ mod platform {
             self.input
                 .write_all(&request)
                 .await
-                .map_err(|_| "Could not write app event")?;
+                .map_err(|_| self.startup_hint.unwrap_or("Could not write app event"))?;
             self.input
                 .flush()
                 .await
-                .map_err(|_| "Could not flush app event")?;
+                .map_err(|_| self.startup_hint.unwrap_or("Could not flush app event"))?;
             let mut reply = Vec::new();
             (&mut self.output)
                 .take((FRAME + 1) as u64)
                 .read_until(b'\n', &mut reply)
                 .await
-                .map_err(|_| "Could not read native app reply")?;
-            decode_reply(reply)
+                .map_err(|_| {
+                    self.startup_hint
+                        .unwrap_or("Could not read native app reply")
+                })?;
+            if reply.is_empty()
+                && let Some(hint) = self.startup_hint
+            {
+                return Err(hint.into());
+            }
+            let view = decode_reply(reply)?;
+            self.startup_hint = None;
+            Ok(view)
         }
 
         pub(super) fn stop(&mut self) {
-            self.stopped = true;
-            let _ = self.process.get_mut().unwrap().start_kill();
+            if !self.stopped {
+                self.stopped = true;
+                if let Some(pid) = self.process.id() {
+                    // SAFETY: setsid made the child group leader, and waitid
+                    // below never reaps it, so its PID cannot have been reused.
+                    unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) };
+                }
+                let _ = self.process.start_kill();
+            }
         }
 
         pub(super) fn exited(&self) -> bool {
-            self.stopped || !matches!(self.process.lock().unwrap().try_wait(), Ok(None))
+            if self.stopped {
+                return true;
+            }
+            let Some(pid) = self.process.id() else {
+                return true;
+            };
+            // SAFETY: siginfo is writable and zeroed for WNOHANG. WNOWAIT
+            // observes a dead leader without reaping it ahead of group cleanup.
+            unsafe {
+                let mut info: libc::siginfo_t = std::mem::zeroed();
+                let status = libc::waitid(
+                    libc::P_PID,
+                    pid as libc::id_t,
+                    &mut info,
+                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                );
+                if status == -1 {
+                    return io::Error::last_os_error().kind() != io::ErrorKind::Interrupted;
+                }
+                info.si_signo != 0
+            }
+        }
+    }
+
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+    mod tests {
+        use super::*;
+
+        #[tokio::test]
+        async fn kills_group_after_leader_exits() {
+            let mut child = spawn(Path::new("/bin/sh"), false).unwrap();
+            // The background process inherits stdout, so it holds the pipe
+            // open after the shell exits unless group cleanup reaches it.
+            child.input.write_all(b"sleep 60 &\nexit\n").await.unwrap();
+            tokio::time::timeout(DEADLINE, async {
+                while !child.exited() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("shell did not exit");
+            child.stop();
+            tokio::time::timeout(DEADLINE, child.output.read_to_end(&mut Vec::new()))
+                .await
+                .expect("descendant still holds the app pipe")
+                .unwrap();
+        }
+
+        #[cfg(target_os = "macos")]
+        #[test]
+        fn seatbelt_denies_forks_network_and_writes() {
+            let dir = Path::new("/Applications/iarsee.app/Contents/Resources/plugins/poll");
+            let profile = seatbelt_profile(&dir.join("poll"), dir).unwrap();
+            for rule in [
+                "(deny default)",
+                "(deny process-fork)",
+                "(deny network*)",
+                "(deny file-write*)",
+            ] {
+                assert!(profile.contains(rule));
+            }
+            assert!(seatbelt_profile(&dir.join("bad\"path"), dir).is_err());
         }
     }
 }

@@ -77,7 +77,7 @@ impl Iarsee {
             crate::credentials::save(&profile, &self.password.read(cx).value())
         });
         self.ws.alert = match result {
-            Ok(()) => "Login saved in Windows Credential Manager.".into(),
+            Ok(()) => format!("Login saved in {}.", crate::credentials::PROVIDER),
             Err(error) => error,
         };
         cx.notify();
@@ -125,6 +125,15 @@ impl Iarsee {
     }
 
     pub(super) fn connection_profile(&self, cx: &Context<Self>) -> Result<Profile, String> {
+        for field in [
+            &self.prompt,
+            &self.nick,
+            &self.channels,
+            &self.account,
+            &self.password,
+        ] {
+            commands::reject_invitation(&field.read(cx).value())?;
+        }
         let (host, port) = endpoint(self.prompt.read(cx).value().trim(), self.tls)?;
         let profile = Profile {
             host,

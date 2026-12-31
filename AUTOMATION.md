@@ -1,7 +1,8 @@
 # Everyday automation
 
-Automation commands are typed locally. Incoming IRC content does not invoke
-these commands, timers, aliases, or local scripts. Separately, a plugin with an
+Automation commands are typed locally. Incoming IRC content never invokes
+commands, timers, aliases, or arbitrary script text. Explicitly registered
+local handlers can react to eligible channel chat as described below. Separately, a plugin with an
 explicit `channel.reply` grant can send a rate-limited response to a matching
 channel request; see the FAQ example in the [main guide](GUIDE.md#aliases-and-apps).
 
@@ -28,6 +29,54 @@ channel request; see the FAQ example in the [main guide](GUIDE.md#aliases-and-ap
 - `/alias name command` and `/unalias name`: existing aliases support `$1`,
   `$2`, etc., `$1-` for remaining arguments, `$*` for all arguments, `$chan`,
   `$me`, and `$$` for a literal dollar. Expansion is depth-limited.
+
+## Local scripting
+
+`/script help` summarizes the session-only scripting commands. Examples:
+
+```
+/script set %warnings 0
+/script routine count inc %warnings; if %warnings >= 3 then notice Warning count: %warnings
+/script run count
+/script get %warnings
+/script on watch contains urgent => run count
+/script test urgent
+/script off watch
+/script list
+```
+
+Counters are signed 64-bit integers; undefined counters start at zero. Names use
+letters, digits and underscores, are case-insensitive, and are at most 32
+characters. A routine has up to eight semicolon-separated steps: `inc %name`,
+`notice <text>`, or `if %name >= 3 then <action>`, where the conditional action
+is an `inc` or `notice`. Comparisons are `==`, `!=`, `<`, `<=`, `>`, and `>=`;
+use spaces around the comparison and `then`. Steps execute in order. Notices
+expand `%name` to the current counter value (zero when undefined); use `%%` for
+a literal percent. Notice text is limited to 300 bytes before expansion and
+1,024 bytes after expansion. Semicolons separate routine steps and cannot be
+used literally within a routine notice.
+
+A handler tests whether live channel chat contains one word, case-insensitively,
+and performs one `inc`, `notice`, `if`, or `run <routine>` action. Define the
+routine before registering its handler; later redefinitions take effect for
+that handler. Routines cannot call routines, so recursion is impossible. There
+are at most 64 handlers, variables, and routines of each kind, and at most 64
+steps execute per event, in registration order. When the remaining budget cannot
+fit a handler's whole routine, that handler and later handlers are skipped.
+Counter overflow or another action error stops the current routine; earlier
+counter changes are not rolled back and its buffered output is discarded.
+Notices appear only in the local timeline. Incoming message text is data, never
+interpolated or evaluated, and scripting actions cannot send IRC traffic.
+
+In a Lab channel, `/script on` registers handlers just as it does in a joined
+online channel. `/script test <synthetic message>` exercises those same
+channel-scoped handlers locally, updates counters, and displays their output;
+it does not send or echo a chat message. Tests are available only in Lab, accept
+up to 300 bytes, and do not simulate nicknames or ignore rules. Normal handlers
+require a joined online channel, are scoped to that connection and channel, and
+are removed when it is closed, parted, or disconnected. Ignored messages,
+private messages, historical/batched messages, and self echoes do not trigger
+handlers. All scripting state is memory-only and disappears on restart.
 
 Rules, menu options, and the notification switch are stored as preferences;
 timer messages are not persisted. Do not put passwords or secrets into rules,

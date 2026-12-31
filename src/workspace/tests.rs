@@ -45,6 +45,96 @@ fn wait_for_automation(ws: &mut Workspace) {
 }
 
 #[test]
+fn scripts_observe_only_live_joined_nonignored_channel_messages() {
+    let (mut ws, _runtime) = offline_workspace();
+    let (events, mut commands) = attach_local_link(&mut ws);
+    events.try_send(NetEvent::Online("Guest".into())).unwrap();
+    inject(&events, ":Guest!u@h JOIN #lab");
+    ws.tick();
+    ws.submit("/script on warning contains danger => notice Local warning")
+        .unwrap();
+    inject(&events, ":Alice!u@h PRIVMSG #lab :danger ahead");
+    ws.tick();
+    assert!(
+        ws.buffer(ws.active)
+            .lines
+            .iter()
+            .any(|l| l.text == "Local warning" && l.kind == Kind::Notice)
+    );
+    let count = ws
+        .buffer(ws.active)
+        .lines
+        .iter()
+        .filter(|l| l.text == "Local warning")
+        .count();
+    ws.automation
+        .command("ignore", "add Alice", 1, "#lab")
+        .unwrap();
+    inject(&events, ":Alice!u@h PRIVMSG #lab :danger again");
+    inject(&events, "@batch=old :Bob!u@h PRIVMSG #lab :danger history");
+    ws.tick();
+    assert_eq!(
+        ws.buffer(ws.active)
+            .lines
+            .iter()
+            .filter(|l| l.text == "Local warning")
+            .count(),
+        count
+    );
+    assert!(commands.try_recv().is_err());
+    ws.automation
+        .cancel_channel(ws.links[ws.active.0].connection_id, "#lab");
+    inject(&events, ":Bob!u@h PRIVMSG #lab :danger after cancellation");
+    ws.tick();
+    assert_eq!(
+        ws.buffer(ws.active)
+            .lines
+            .iter()
+            .filter(|l| l.text == "Local warning")
+            .count(),
+        count
+    );
+}
+
+#[test]
+fn lab_script_test_exercises_scoped_handlers_without_sending() {
+    let (mut ws, _runtime) = offline_workspace();
+    ws.submit("/script set %seen 1").unwrap();
+    ws.submit("/script routine tally inc %seen; if %seen >= 2 then notice Total %seen")
+        .unwrap();
+    ws.submit("/script on watch contains urgent => run tally")
+        .unwrap();
+    ws.submit("/script test urgent /quit").unwrap();
+    assert!(
+        ws.buffer(ws.active)
+            .lines
+            .iter()
+            .any(|l| l.text == "Total 2" && l.kind == Kind::Notice)
+    );
+    ws.submit("/script test ordinary").unwrap();
+    assert!(
+        ws.buffer(ws.active)
+            .lines
+            .iter()
+            .any(|l| l.text == "Script test: no local output")
+    );
+    ws.submit("/j #other").unwrap();
+    ws.submit("/script test urgent").unwrap();
+    assert!(
+        ws.buffer(ws.active)
+            .lines
+            .iter()
+            .any(|l| l.text == "Script test: no local output")
+    );
+    let (events, mut commands) = attach_local_link(&mut ws);
+    events.try_send(NetEvent::Online("Guest".into())).unwrap();
+    inject(&events, ":Guest!u@h JOIN #lab");
+    ws.tick();
+    assert!(ws.submit("/script test urgent").is_err());
+    assert!(commands.try_recv().is_err());
+}
+
+#[test]
 fn alias_routes_query_before_echoing_its_message() {
     let (mut ws, _runtime) = offline_workspace();
     let origin = ws.active;
@@ -201,6 +291,33 @@ fn automation_filters_and_highlights_only_live_nonself_chat() {
     inject(&events, ":Avery!u@host PRIVMSG #dock :urgent");
     ws.tick();
     assert!(ws.flash);
+}
+
+#[test]
+fn detached_composer_stays_bound_when_main_selection_changes() {
+    let (mut ws, _runtime) = offline_workspace();
+    let (events, mut commands) = attach_local_link(&mut ws);
+    events.try_send(NetEvent::Online("Rook".into())).unwrap();
+    inject(&events, ":rook!u@host JOIN #dock");
+    ws.tick();
+    let dock = ws.active;
+    ws.select((0, 0));
+    ws.send_chat_message(dock, "hello").unwrap();
+    assert_eq!(ws.active, (0, 0));
+    assert_eq!(ws.buffer(dock).lines.last().unwrap().text, "hello");
+    assert!(matches!(commands.try_recv(),Ok(NetCmd::Send(raw)) if raw=="PRIVMSG #dock :hello"));
+    for input in [
+        "/quit",
+        "/msg elsewhere hello",
+        "iarsee-peer-v1.example",
+        "bad\r\nline",
+    ] {
+        assert!(ws.send_chat_message(dock, input).is_err());
+    }
+    inject(&events, ":rook!u@host PART #dock");
+    ws.tick();
+    assert!(ws.send_chat_message(dock, "too late").is_err());
+    assert!(commands.try_recv().is_err());
 }
 
 #[test]

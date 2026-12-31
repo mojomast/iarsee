@@ -2,7 +2,7 @@
 
 Place a JSON file in `./themes` relative to the application's working directory.
 Themes are selected by their declared `name`, not their filename. The embedded
-themes are Orbit, Ember, Aurora, Graphite, and Paper. A local theme replaces an
+themes are Vermont (the default), Orbit, Ember, Aurora, Graphite, and Paper. A local theme replaces an
 embedded theme with the same name; local names must be unique, ignoring case.
 
 For example, save this as `themes/my-orbit.json`:
@@ -30,19 +30,21 @@ Use `/reload` to refresh manually if the folder cannot be watched.
 
 Every pack must be a JSON object with `version` set to `1` and a nonempty
 string `name`. `extends` is an optional nonempty parent theme name, matched
-case-insensitively. All fields below must be present after inheritance, except
-`colors`, which is optional.
+case-insensitively. All fields below must be present after inheritance unless
+marked optional.
 
 | Key | Value |
 | --- | --- |
 | `bg`, `surface`, `raised`, `border` | Background, surface, raised surface, and border colors |
 | `text`, `muted` | Text and muted text colors |
 | `accent`, `secondary`, `danger`, `warning` | Accent, secondary, danger, and warning colors |
-| `colors` | Object mapping token names to color strings |
+| `colors` | Optional object mapping token names to color strings |
 | `nicks` | Array of 1–256 nickname colors |
 | `font_size` | Chat font in logical pixels, 8–48. Compact layout uses one pixel less, minimum 9. |
 | `radius` | Number from 0 to 32, inclusive |
-| `motion_ms` | Integer from 0 to 10000, inclusive |
+| `motion_ms` | Integer from 0 to 10000, inclusive. Zero also freezes animated artwork. |
+| `artwork` | Optional: `classic` (the fallback for older packs) or `vermont` for Vermont channel artwork |
+| `vermont_season` | Optional: `auto` (local calendar), `spring`, `summer`, `autumn`, or `winter`. Applies to Vermont artwork only. |
 
 Colors are `#RRGGBB` strings or `$token` references. References can name an
 entry in `colors` or one of the ten color fields; token names are
@@ -50,6 +52,12 @@ case-sensitive, and `colors` entries take precedence over field names.
 References resolve after inheritance, so a child can change a value referenced
 by its parent. `colors` objects merge by token name; other fields, including
 `nicks`, replace the inherited value.
+
+Vermont draws a covered bridge in `#lounge`, the Burlington waterfront in
+`#design`, a granite quarry in `#rust`, Lake Willoughby in `#listening`, and an
+aerial tram in `#hardware`. The scenery changes with the seasons. The Artwork
+appearance toggle hides the scene; the Motion toggle and system reduced-motion
+setting leave a still view.
 
 ## Validation and limitations
 

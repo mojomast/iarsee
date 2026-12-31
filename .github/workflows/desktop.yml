@@ -1,0 +1,51 @@
+name: Desktop checks
+on:
+  push:
+    branches: [feature/vermont]
+    paths: ['src/**', 'sdk/**', 'themes/**', 'catalog/**', 'plugins/**', 'Cargo.*', 'build.rs', '.github/workflows/desktop.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: '0'
+      IARSEE_DATA_DIR: ${{ github.workspace }}/target/test-data
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake pkg-config libfontconfig1-dev libx11-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libegl-dev libvulkan-dev libasound2-dev
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustup override set stable
+          rustc -Vv
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - name: Exercise the desktop executable as a Wasm worker
+        run: |
+          cargo build --locked
+          python3 -c 'from verify_portable import Path, wasm; wasm(Path("target/debug/iarsee").resolve(), Path.cwd())'
+      - run: cargo test --locked --manifest-path sdk/Cargo.toml --all-targets
+      - run: cargo test --locked --manifest-path sdk/beacon/Cargo.toml

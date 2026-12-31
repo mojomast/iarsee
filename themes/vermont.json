@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "name": "Vermont",
+  "colors": {
+    "spruce-black": "#0D1719",
+    "spruce": "#152427",
+    "lichen": "#A3DBA5",
+    "maple": "#F1AE83",
+    "paper": "#E7EEE2"
+  },
+  "bg": "$spruce-black",
+  "surface": "$spruce",
+  "raised": "#1F3335",
+  "border": "#31494B",
+  "text": "$paper",
+  "muted": "#A4BDB6",
+  "accent": "$lichen",
+  "secondary": "$maple",
+  "danger": "#F89588",
+  "warning": "#F2CF85",
+  "nicks": ["$lichen", "$maple", "#9DCDE8", "#D2B5EA", "#EFCC85", "#87D4CB", "#E8A5B8", "#CDD997"],
+  "font_size": 14,
+  "radius": 7,
+  "motion_ms": 180,
+  "artwork": "vermont",
+  "vermont_season": "auto"
+}

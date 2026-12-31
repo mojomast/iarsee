@@ -71,7 +71,7 @@ def run(exe, args, cwd=None):
         startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
         startup.wShowWindow = wc.SW_SHOWNOACTIVATE
     process = subprocess.Popen(launch, cwd=cwd, startupinfo=startup)
-    hwnd = None
+    hwnd = main_window = None
     try:
         try:
             code = process.wait(timeout=2.5)
@@ -85,6 +85,7 @@ def run(exe, args, cwd=None):
             return True
         gui.EnumWindows(collect, None)
         hwnd = next(h for h in windows if "iarsee" in gui.GetWindowText(h))
+        main_window = hwnd
         if behind:
             gui.SetWindowPos(hwnd, wc.HWND_BOTTOM, 0, 0, 0, 0,
                              wc.SWP_NOMOVE | wc.SWP_NOSIZE | wc.SWP_NOACTIVATE)
@@ -108,13 +109,20 @@ def run(exe, args, cwd=None):
                 "DOWN": wc.VK_DOWN, "ENTER": wc.VK_RETURN, "UP": wc.VK_UP,
                 "SPACE": wc.VK_SPACE, "LEFT": wc.VK_LEFT}
         for i, command in enumerate(args):
-            if command == "POPOUT":
+            if command in ("POPOUT", "DETACHED"):
                 windows.clear()
                 gui.EnumWindows(collect, None)
-                popout = next(h for h in windows if h != hwnd and "iarsee" in gui.GetWindowText(h))
+                popout = next(h for h in windows if h != main_window and "iarsee" in gui.GetWindowText(h))
+                if command == "DETACHED":
+                    hwnd = popout
                 capture(popout, f"target/preview-{i}.png")
                 continue
-            if command == "EDIT-STUDIO" and cwd:
+            if command == "MAIN":
+                hwnd = main_window
+            elif command == "CHECK-MAPLE" and cwd:
+                for leaf in ("maple.wat", "plugin.toml", "package.toml"):
+                    assert (cwd / "plugins/maple" / leaf).read_bytes() == (cwd / "catalog/maple" / leaf).read_bytes()
+            elif command == "EDIT-STUDIO" and cwd:
                 # Only ever edit a disposable extracted fixture.
                 with (cwd / "plugins/studio/studio.wat").open("a", encoding="ascii") as wat:
                     wat.write("\n;; developer reload test\n")
@@ -147,8 +155,8 @@ def run(exe, args, cwd=None):
             time.sleep(.65)
             capture(hwnd, f"target/preview-{i}.png")
     finally:
-        if hwnd and gui.IsWindow(hwnd):
-            gui.PostMessage(hwnd, wc.WM_CLOSE, 0, 0)
+        if main_window and gui.IsWindow(main_window):
+            gui.PostMessage(main_window, wc.WM_CLOSE, 0, 0)
         try:
             process.wait(timeout=3)
         except subprocess.TimeoutExpired:

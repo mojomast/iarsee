@@ -51,21 +51,29 @@ pub fn watch_sources() -> Option<(notify::RecommendedWatcher, Receiver<()>)> {
         if let Ok(event) = event
             && !event.kind.is_access()
             && event.paths.iter().any(|path| {
-                path.extension().is_some_and(|ext| {
-                    ["toml", "wat", "wasm", "exe", "key"]
-                        .iter()
-                        .any(|suffix| ext.eq_ignore_ascii_case(suffix))
-                })
+                native_component(path)
+                    || path.extension().is_some_and(|ext| {
+                        ["toml", "wat", "wasm", "exe", "key"]
+                            .iter()
+                            .any(|suffix| ext.eq_ignore_ascii_case(suffix))
+                    })
             })
         {
             let _ = tx.try_send(());
         }
     })
     .ok()?;
-    watcher
-        .watch(Path::new("plugins"), notify::RecursiveMode::Recursive)
-        .ok()?;
-    Some((watcher, rx))
+    let mut watched = false;
+    for dir in crate::platform::plugin_dirs() {
+        if dir.is_dir()
+            && watcher
+                .watch(&dir, notify::RecursiveMode::Recursive)
+                .is_ok()
+        {
+            watched = true;
+        }
+    }
+    watched.then_some((watcher, rx))
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -377,15 +385,27 @@ impl Manifest {
             .strip_suffix(".wasm")
             .or_else(|| manifest.component.strip_suffix(".wat"))
             .or_else(|| {
-                manifest
-                    .component
-                    .strip_suffix(".exe")
-                    .filter(|_| manifest.version == 3)
+                let path = Path::new(&manifest.component);
+                (manifest.version == 3 && native_component(path)).then(|| {
+                    manifest
+                        .component
+                        .strip_suffix(".exe")
+                        .unwrap_or(&manifest.component)
+                })
             });
         if !stem.is_some_and(valid_id) {
-            return Err("Expected a local .wasm, .wat or v3 .exe filename".into());
+            return Err("Expected a local .wasm, .wat or v3 native executable filename".into());
         }
         Ok(manifest)
+    }
+}
+
+// Unix packaging can use extensionless executables. A native component must
+// still pass the manifest stem, explicit approval and fingerprint checks.
+fn native_component(path: &Path) -> bool {
+    match path.extension() {
+        Some(ext) => ext == "exe",
+        None => cfg!(unix),
     }
 }
 
@@ -404,19 +424,18 @@ struct Package {
     entry: Entry,
 }
 
-fn discover(root: &Path, notify: &impl Fn(String)) -> BTreeMap<String, Package> {
-    let mut packages = BTreeMap::new();
+fn discover(root: &Path, packages: &mut BTreeMap<String, Package>, notify: &impl Fn(String)) {
     if fs::symlink_metadata(root).is_ok_and(|metadata| is_link(&metadata)) {
         notify("Ignored linked plugin directory.".into());
-        return packages;
+        return;
     }
     let listed = fs::read_dir(root);
     let entries = match listed {
         Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return packages,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return,
         Err(error) => {
             notify(format!("Cannot list local plugins: {error}"));
-            return packages;
+            return;
         }
     };
     for (index, entry) in entries.enumerate() {
@@ -448,6 +467,9 @@ fn discover(root: &Path, notify: &impl Fn(String)) -> BTreeMap<String, Package> 
             notify("Ignored plugin directory with an invalid name.".into());
             continue;
         };
+        if packages.contains_key(name) {
+            continue;
+        }
         if packages.len() == MAX_PACKAGES {
             notify(format!(
                 "Stopped loading manifests after {MAX_PACKAGES} packages."
@@ -514,7 +536,6 @@ fn discover(root: &Path, notify: &impl Fn(String)) -> BTreeMap<String, Package> 
             Err(error) => notify(format!("Plugin {name}: {error}")),
         }
     }
-    packages
 }
 
 fn is_link(metadata: &fs::Metadata) -> bool {
@@ -551,6 +572,8 @@ fn engine() -> wasmtime::Result<Engine> {
     config.consume_fuel(true);
     config.max_wasm_stack(256 * 1024);
     config.wasm_component_model(true);
+    #[cfg(unix)]
+    wasm_worker::configure_engine(&mut config);
     Engine::new(&config)
 }
 
@@ -661,7 +684,10 @@ fn run_worker(
         notify("Cannot start plugin supervisor".into());
         return;
     };
-    let packages = discover(Path::new("plugins"), &notify);
+    let mut packages = BTreeMap::new();
+    for root in crate::platform::plugin_dirs() {
+        discover(&root, &mut packages, &notify);
+    }
     let mut enabled = BTreeMap::<String, wasm_worker::Worker>::new();
     let publish = |enabled: &BTreeMap<String, wasm_worker::Worker>| {
         let entries = packages

@@ -54,7 +54,7 @@ pub struct Spec {
 
 impl Spec {
     pub(super) fn new(path: &Path, permissions: &[Permission]) -> Self {
-        let native = path.extension().is_some_and(|ext| ext == "exe");
+        let native = native_component(path);
         let authorized = native.then(|| native_path(path).ok()).flatten();
         let fingerprint = authorized.as_deref().and_then(native::fingerprint);
         let isolated = authorized.as_ref().is_some_and(|exe| {
@@ -91,7 +91,8 @@ impl Spec {
 
 // Never infer native authorization from a manifest, a chat message or a stored preference.
 fn native_path(path: &Path) -> Result<PathBuf> {
-    let denied = "Native app locked. Pass --native-app and the absolute path of the trusted .exe.";
+    let denied =
+        "Native app locked. Pass --native-app and the absolute path of the trusted executable.";
     let absolute = std::path::absolute(path).map_err(|_| denied)?;
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
     if !args.windows(2).any(|pair| {
@@ -105,10 +106,10 @@ fn native_path(path: &Path) -> Result<PathBuf> {
             return Err(denied.into());
         }
     }
-    if !absolute.is_file()
-        || absolute
-            .to_str()
-            .is_none_or(|s| s.chars().any(unsafe_display_char))
+    crate::platform::validate_native_executable(&absolute)?;
+    if absolute
+        .to_str()
+        .is_none_or(|s| s.chars().any(unsafe_display_char))
     {
         return Err(denied.into());
     }
@@ -609,7 +610,7 @@ async fn run(
         return;
     }
     let guest = if spec.native {
-        start_native(&spec, state).map(Guest::Process)
+        start_native(&spec, state).map(Box::new).map(Guest::Process)
     } else {
         tokio::select! {
             biased;
@@ -788,8 +789,9 @@ fn valid_reply(text: &str) -> bool {
 }
 
 enum Guest {
-    Process(launcher::Process),
+    Process(Box<launcher::Process>),
     #[cfg(test)]
+    #[cfg_attr(not(windows), allow(dead_code))]
     Native(Box<Native>),
     #[cfg(test)]
     Wasm(Wasm),
@@ -903,6 +905,7 @@ fn start_native(spec: &Spec, state: &Mutex<AppState>) -> Result<launcher::Proces
 }
 
 #[cfg(test)]
+#[cfg_attr(not(windows), allow(dead_code))]
 impl Native {
     fn spawn(mut cmd: Command) -> Result<Self> {
         #[cfg(windows)]

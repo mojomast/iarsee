@@ -84,6 +84,10 @@ enum ProfileStorage {
 }
 
 impl Link {
+    pub(crate) fn connection_id(&self) -> u64 {
+        self.connection_id
+    }
+
     pub fn running(&self) -> bool {
         self.tx.as_ref().is_some_and(|tx| !tx.is_closed())
     }
@@ -91,7 +95,7 @@ impl Link {
 
 impl Workspace {
     pub fn new(runtime: Handle) -> Self {
-        let store = Store::open("data/iarsee.sqlite3".into());
+        let store = Store::open(crate::platform::database_path());
         Self::with_store(runtime, store)
     }
 
@@ -388,6 +392,33 @@ impl Workspace {
                         self.hidden.remove(&(n, *b));
                     }
                 }
+                if live_chat && app_chat && self.links[n].session.online {
+                    for (b, line) in &added {
+                        if self.joined.contains(&(n, *b))
+                            && matches!(line.kind, Kind::Chat | Kind::Action)
+                        {
+                            let channel = self.links[n].session.buffers[*b].name.clone();
+                            let notices = self.automation.channel_message(
+                                self.links[n].connection_id,
+                                &channel,
+                                &line.text,
+                            );
+                            for text in notices {
+                                self.links[n].session.push(
+                                    *b,
+                                    Line {
+                                        time: chrono::Local::now().format("%H:%M").to_string(),
+                                        text,
+                                        kind: Kind::Notice,
+                                        nick: "iarsee".into(),
+                                        highlight: false,
+                                    },
+                                    Some(*b),
+                                );
+                            }
+                        }
+                    }
+                }
                 self.record(n, added, app_chat);
                 dirty = true;
             }
@@ -579,6 +610,42 @@ impl Workspace {
                                 "Timers require a joined channel on an online connection".into()
                             );
                         }
+                        if name == "script"
+                            && args.split_whitespace().next() == Some("on")
+                            && !self.channel_joined((n, b))
+                        {
+                            return Err(
+                                "Script handlers require a joined channel or a Lab channel".into(),
+                            );
+                        }
+                        if name == "script" && args.split_whitespace().next() == Some("test") {
+                            if n != 0 || !self.channel_joined((n, b)) {
+                                return Err(
+                                    "Script tests are available only in a Lab channel".into()
+                                );
+                            }
+                            let text = args.trim().strip_prefix("test").unwrap().trim();
+                            if text.is_empty()
+                                || text.len() > 300
+                                || text.chars().any(char::is_control)
+                            {
+                                return Err(
+                                    "Usage: /script test <synthetic message> (maximum 300 bytes)"
+                                        .into(),
+                                );
+                            }
+                            let channel = self.buffer((n, b)).name.clone();
+                            let notices = self.automation.channel_message(0, &channel, text);
+                            if notices.is_empty() {
+                                self.print("Script test: no local output", Kind::Notice);
+                            } else {
+                                for notice in notices {
+                                    self.print(notice, Kind::Notice);
+                                }
+                            }
+                            self.revision += 1;
+                            continue;
+                        }
                         let channel = self.buffer((n, b)).name.clone();
                         let id = self.links[n].connection_id;
                         let (message, save) =
@@ -696,7 +763,49 @@ impl Workspace {
     }
 
     pub(crate) fn send(&mut self, raw: String) -> Result<(), String> {
-        let (n, b) = self.active;
+        self.send_from(self.active, raw)
+    }
+
+    /// Detached composers can address only their own conversation. Preserve
+    /// normal echo, opt-in logging and plugin events without selecting a tab.
+    pub(crate) fn send_chat_message(&mut self, key: Key, text: &str) -> Result<(), String> {
+        let (n, b) = key;
+        let link = self.links.get(n).ok_or("Connection closed")?;
+        let target = &link
+            .session
+            .buffers
+            .get(b)
+            .ok_or("Conversation closed")?
+            .name;
+        if b == 0
+            || self.hidden.contains(&key)
+            || link.session.find(target) != Some(b)
+            || target
+                .chars()
+                .any(|c| c == ',' || c.is_whitespace() || plugins::unsafe_display_char(c))
+        {
+            return Err("Conversation unavailable".into());
+        }
+        if let Some(channel) = link.session.channel_target(target)
+            && (channel != target || (n != 0 && !self.joined.contains(&key)))
+        {
+            return Err("Channel is no longer joined".into());
+        }
+        if text.chars().any(char::is_control) {
+            return Err("Message contains control characters.".into());
+        }
+        if text.trim_start().starts_with('/') && !text.starts_with("/me ") {
+            return Err("Use the main window for commands, or /me for an action.".into());
+        }
+        let actions = commands::parse(text, target, &link.session.nick, &HashMap::new())?;
+        match actions.as_slice() {
+            [Action::Send(line)] => self.send_from(key, line.clone()),
+            _ => Err("Use one message of at most 510 IRC bytes.".into()),
+        }
+    }
+
+    fn send_from(&mut self, (n, b): Key, raw: String) -> Result<(), String> {
+        commands::reject_invitation(&raw)?;
         let wire = network::parse(&raw).ok_or("Invalid IRC message")?;
         let link = &mut self.links[n];
         if n == 0 {
@@ -751,6 +860,7 @@ impl Workspace {
 
     /// Send a single plain channel message without changing selection or invoking apps.
     pub(crate) fn send_scoped(&mut self, key: Key, text: &str) -> Result<(), String> {
+        commands::reject_invitation(text)?;
         let (n, b) = key;
         let link = self.links.get(n).ok_or("Connection no longer exists")?;
         let buffer = link

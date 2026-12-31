@@ -6,6 +6,8 @@ use std::time::{Duration, Instant};
 pub const PREFERENCE: &str = "automation";
 const LIMIT: usize = 64;
 const MAX_TEXT: usize = 300;
+const MAX_STEPS: usize = 8;
+const EVENT_STEPS: usize = 64;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -36,6 +38,99 @@ pub struct Automation {
     pub config: Config,
     timers: Vec<Timer>,
     last_fire: Option<Instant>,
+    variables: std::collections::HashMap<String, i64>,
+    routines: std::collections::HashMap<String, Vec<LocalAction>>,
+    handlers: Vec<Handler>,
+}
+
+#[derive(Clone)]
+enum LocalAction {
+    Notice(String),
+    Inc(String),
+    If(String, Comparison, i64, Box<LocalAction>),
+    Run(String),
+}
+
+#[derive(Clone, Copy)]
+enum Comparison {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+struct Handler {
+    name: String,
+    connection: u64,
+    channel: String,
+    needle: String,
+    action: LocalAction,
+}
+
+fn identifier(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 32 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn local_action(s: &str, allow_run: bool) -> Result<LocalAction, String> {
+    let (op, value) = s
+        .trim()
+        .split_once(char::is_whitespace)
+        .ok_or("Expected notice, inc, if, or run action")?;
+    let value = value.trim();
+    match op {
+        "notice" if safe(value, MAX_TEXT) => Ok(LocalAction::Notice(value.into())),
+        "inc" if value.starts_with('%') && identifier(&value[1..]) => {
+            Ok(LocalAction::Inc(value[1..].to_ascii_lowercase()))
+        }
+        "run" if allow_run && identifier(value) => Ok(LocalAction::Run(value.to_ascii_lowercase())),
+        "if" => {
+            let (condition, body) = value
+                .split_once(" then ")
+                .ok_or("Usage: if %name >= 3 then notice <text>")?;
+            let parts: Vec<_> = condition.split_whitespace().collect();
+            if parts.len() != 3 || !parts[0].starts_with('%') || !identifier(&parts[0][1..]) {
+                return Err("Invalid counter condition".into());
+            }
+            let cmp = match parts[1] {
+                "==" => Comparison::Eq,
+                "!=" => Comparison::Ne,
+                "<" => Comparison::Lt,
+                "<=" => Comparison::Le,
+                ">" => Comparison::Gt,
+                ">=" => Comparison::Ge,
+                _ => return Err("Invalid counter comparison".into()),
+            };
+            let number = parts[2].parse().map_err(|_| "Invalid counter value")?;
+            // A condition can contain only one primitive action, never another condition or call.
+            if !matches!(body.split_whitespace().next(), Some("notice" | "inc")) {
+                return Err("Condition must contain notice or inc".into());
+            }
+            let action = local_action(body, false)?;
+            Ok(LocalAction::If(
+                parts[0][1..].to_ascii_lowercase(),
+                cmp,
+                number,
+                Box::new(action),
+            ))
+        }
+        _ => Err("Expected notice <text>, inc %name, if, or handler run <name>".into()),
+    }
+}
+
+fn routine_body(body: &str) -> Result<Vec<LocalAction>, String> {
+    if !safe(body, 2048) {
+        return Err("Invalid routine body".into());
+    }
+    let steps = body
+        .split(';')
+        .map(|s| local_action(s, false))
+        .collect::<Result<Vec<_>, _>>()?;
+    if steps.len() > MAX_STEPS {
+        return Err("Use at most eight routine steps".into());
+    }
+    Ok(steps)
 }
 
 struct Timer {
@@ -209,18 +304,218 @@ impl Automation {
                 });
                 Ok((format!("Timer {id} scheduled"), false))
             }
-            "script" => script(op, value, channel).map(|output| (output, false)),
+            "script" => self
+                .script_command(op, value, connection, channel)
+                .map(|output| (output, false)),
             _ => Err("Unknown automation command".into()),
         }
     }
 
     pub fn cancel_connection(&mut self, connection: u64) {
         self.timers.retain(|t| t.connection != connection);
+        self.handlers.retain(|h| h.connection != connection);
     }
 
     pub fn cancel_channel(&mut self, connection: u64, channel: &str) {
         self.timers
             .retain(|t| t.connection != connection || !t.channel.eq_ignore_ascii_case(channel));
+        self.handlers
+            .retain(|h| h.connection != connection || !h.channel.eq_ignore_ascii_case(channel));
+    }
+
+    fn run_action(&mut self, action: &LocalAction) -> Result<String, String> {
+        match action {
+            LocalAction::Notice(text) => self.expand_notice(text),
+            LocalAction::Inc(name) => {
+                if !self.variables.contains_key(name) && self.variables.len() >= LIMIT {
+                    return Err("Variable limit reached".into());
+                }
+                let value = self.variables.entry(name.clone()).or_default();
+                *value = value.checked_add(1).ok_or("Counter overflow")?;
+                Ok(format!("%{name} = {value}"))
+            }
+            LocalAction::If(name, cmp, rhs, action) => {
+                let lhs = self.variables.get(name).copied().unwrap_or(0);
+                let matched = match cmp {
+                    Comparison::Eq => lhs == *rhs,
+                    Comparison::Ne => lhs != *rhs,
+                    Comparison::Lt => lhs < *rhs,
+                    Comparison::Le => lhs <= *rhs,
+                    Comparison::Gt => lhs > *rhs,
+                    Comparison::Ge => lhs >= *rhs,
+                };
+                if matched {
+                    self.run_action(action)
+                } else {
+                    Ok(String::new())
+                }
+            }
+            LocalAction::Run(_) => Err("Routines cannot call routines".into()),
+        }
+    }
+
+    fn expand_notice(&self, text: &str) -> Result<String, String> {
+        let mut chars = text.chars().peekable();
+        let mut output = String::new();
+        while let Some(c) = chars.next() {
+            if c != '%' {
+                output.push(c);
+            } else if chars.peek() == Some(&'%') {
+                chars.next();
+                output.push('%');
+            } else {
+                let mut name = String::new();
+                while chars
+                    .peek()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
+                {
+                    name.push(chars.next().unwrap());
+                }
+                if name.is_empty() {
+                    output.push('%');
+                } else if identifier(&name) {
+                    output.push_str(
+                        &self
+                            .variables
+                            .get(&name.to_ascii_lowercase())
+                            .copied()
+                            .unwrap_or(0)
+                            .to_string(),
+                    );
+                } else {
+                    return Err("Invalid variable in notice".into());
+                }
+            }
+            if output.len() > 1024 {
+                return Err("Notice output exceeded its limit".into());
+            }
+        }
+        Ok(output)
+    }
+
+    fn run_routine(&mut self, name: &str) -> Result<Vec<String>, String> {
+        let steps = self
+            .routines
+            .get(&name.to_ascii_lowercase())
+            .cloned()
+            .ok_or("Unknown routine")?;
+        let mut output = Vec::new();
+        for step in &steps {
+            let result = self.run_action(step)?;
+            if !result.is_empty() {
+                output.push(result);
+            }
+        }
+        Ok(output)
+    }
+
+    fn script_command(
+        &mut self,
+        op: &str,
+        value: &str,
+        connection: u64,
+        channel: &str,
+    ) -> Result<String, String> {
+        match op {
+            "help" | "" => Ok("Script: set %n 0; get %n; routine count inc %n; if %n >= 3 then notice Count %n (the semicolon separates routine steps); run count; on watch contains urgent => run count; off watch; list; test urgent (Lab only). Prefix each command with /script. Transforms: upper|lower|length|words|sort|unique|reverse|channel <text>.".into()),
+            "set" => {
+                let (name, number) = value.split_once(char::is_whitespace).ok_or("Usage: /script set %name <integer>")?;
+                if !name.starts_with('%') || !identifier(&name[1..]) { return Err("Invalid variable name".into()); }
+                let number: i64 = number.trim().parse().map_err(|_| "Invalid integer")?;
+                let name = name[1..].to_ascii_lowercase();
+                if !self.variables.contains_key(&name) && self.variables.len() >= LIMIT { return Err("Variable limit reached".into()); }
+                self.variables.insert(name.clone(), number);
+                Ok(format!("%{name} = {number}"))
+            }
+            "inc" => self.run_action(&local_action(&format!("inc {value}"), false)?),
+            "get" => {
+                if !value.starts_with('%') || !identifier(&value[1..]) { return Err("Usage: /script get %name".into()); }
+                let name = value[1..].to_ascii_lowercase();
+                Ok(format!("%{name} = {}", self.variables.get(&name).copied().unwrap_or(0)))
+            }
+            "routine" => {
+                let (name, body) = value.split_once(char::is_whitespace).ok_or("Usage: /script routine <name> <action>")?;
+                if !identifier(name) { return Err("Invalid routine name".into()); }
+                let name = name.to_ascii_lowercase();
+                let action = routine_body(body)?;
+                if !self.routines.contains_key(&name) && self.routines.len() >= LIMIT { return Err("Routine limit reached".into()); }
+                self.routines.insert(name, action);
+                Ok("Routine saved for this session".into())
+            }
+            "run" => {
+                let output = self.run_routine(value)?;
+                Ok(if output.is_empty() { "Routine completed".into() } else { output.join(" · ") })
+            }
+            "on" => {
+                let (condition, body) = value.split_once(" => ").ok_or("Usage: /script on <name> contains <word> => <action>")?;
+                let parts: Vec<_> = condition.split_whitespace().collect();
+                if parts.len() != 3 || !identifier(parts[0]) || parts[1] != "contains" || !safe(parts[2], 128) || !safe(channel, 200) {
+                    return Err("Usage: /script on <name> contains <word> => <action> in a channel".into());
+                }
+                let action = local_action(body, true)?;
+                if let LocalAction::Run(name) = &action
+                    && !self.routines.contains_key(name)
+                {
+                    return Err("Unknown routine".into());
+                }
+                let name = parts[0].to_ascii_lowercase();
+                if self.handlers.iter().any(|h| h.name == name && h.connection == connection && h.channel.eq_ignore_ascii_case(channel)) { return Err("Handler already exists; remove it first".into()); }
+                if self.handlers.len() >= LIMIT { return Err("Handler limit reached".into()); }
+                self.handlers.push(Handler { name, connection, channel: channel.into(), needle: parts[2].to_lowercase(), action });
+                Ok("Handler enabled for this channel until leaving or disconnecting".into())
+            }
+            "off" => {
+                self.handlers.retain(|h| !(h.connection == connection && h.channel.eq_ignore_ascii_case(channel) && h.name.eq_ignore_ascii_case(value)));
+                Ok("Handler removed".into())
+            }
+            "list" if value.is_empty() => Ok(format!("{} handler(s), {} routine(s), {} variable(s)", self.handlers.len(), self.routines.len(), self.variables.len())),
+            _ => script(op, value, channel),
+        }
+    }
+
+    /// Process only caller-vetted live channel chat. Never execute message content.
+    pub fn channel_message(&mut self, connection: u64, channel: &str, text: &str) -> Vec<String> {
+        if text.len() > 4096 {
+            return Vec::new();
+        }
+        let text = text.to_lowercase();
+        let actions: Vec<_> = self
+            .handlers
+            .iter()
+            .filter(|h| {
+                h.connection == connection
+                    && h.channel.eq_ignore_ascii_case(channel)
+                    && text.contains(&h.needle)
+            })
+            .map(|h| h.action.clone())
+            .collect();
+        let mut output = Vec::new();
+        let mut budget = EVENT_STEPS;
+        for action in &actions {
+            let cost = match action {
+                LocalAction::Run(name) => self.routines.get(name).map_or(1, Vec::len),
+                _ => 1,
+            };
+            if cost > budget {
+                break;
+            }
+            budget -= cost;
+            match action {
+                LocalAction::Run(name) => {
+                    if let Ok(results) = self.run_routine(name) {
+                        output.extend(results);
+                    }
+                }
+                _ => {
+                    if let Ok(result) = self.run_action(action)
+                        && !result.is_empty()
+                    {
+                        output.push(result);
+                    }
+                }
+            }
+        }
+        output
     }
 
     /// At most one message per two seconds globally; overdue timers do not burst.
@@ -337,6 +632,73 @@ pub fn flash_window(hwnd: isize) {
     }
 }
 
+/// Display a generic notification without exposing message or identity data.
+#[cfg(target_os = "linux")]
+pub fn notify_desktop() {
+    use std::process::{Command, Stdio};
+    let _ = std::thread::Builder::new()
+        .name("iarsee-notify".into())
+        .spawn(|| {
+            let sent = Command::new("notify-send")
+                .args([
+                    "--app-name=iarsee",
+                    "--icon=iarsee",
+                    "--",
+                    "Iarsee",
+                    "New activity",
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success());
+            if !sent {
+                let _ = Command::new("gdbus")
+                    .args([
+                        "call",
+                        "--session",
+                        "--dest",
+                        "org.freedesktop.Notifications",
+                        "--object-path",
+                        "/org/freedesktop/Notifications",
+                        "--method",
+                        "org.freedesktop.Notifications.Notify",
+                        "iarsee",
+                        "0",
+                        "iarsee",
+                        "Iarsee",
+                        "New activity",
+                        "[]",
+                        "{}",
+                        "5000",
+                    ])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        });
+}
+
+/// Display a generic notification without exposing message or identity data.
+#[cfg(target_os = "macos")]
+pub fn notify_desktop() {
+    use std::process::{Command, Stdio};
+    let _ = std::thread::Builder::new()
+        .name("iarsee-notify".into())
+        .spawn(|| {
+            let _ = Command::new("/usr/bin/osascript")
+                .args([
+                    "-e",
+                    "display notification \"New activity\" with title \"Iarsee\"",
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -384,5 +746,131 @@ mod tests {
         let saved = a.save().unwrap();
         assert!(a.load(&saved).is_ok());
         assert!(a.load(r#"{"popup":["arbitrary command"]}"#).is_err());
+    }
+
+    #[test]
+    fn local_handlers_counters_and_routines_are_bounded_and_scoped() {
+        let mut a = Automation::default();
+        a.command("script", "set %seen 4", 1, "#lab").unwrap();
+        a.command("script", "routine count inc %seen", 1, "#lab")
+            .unwrap();
+        assert_eq!(
+            a.command("script", "run count", 1, "#lab").unwrap().0,
+            "%seen = 5"
+        );
+        a.command("script", "on watch contains alert => inc %seen", 1, "#lab")
+            .unwrap();
+        a.command(
+            "script",
+            "on note contains alert => notice Local warning",
+            1,
+            "#lab",
+        )
+        .unwrap();
+        assert!(a.channel_message(2, "#lab", "alert").is_empty());
+        assert!(a.channel_message(1, "#other", "alert").is_empty());
+        assert!(a.channel_message(1, "#lab", "ordinary").is_empty());
+        assert_eq!(
+            a.channel_message(1, "#LAB", "ALERT /quit"),
+            vec!["%seen = 6", "Local warning"]
+        );
+        assert!(
+            a.command("script", "routine bad send /quit", 1, "#lab")
+                .is_err()
+        );
+        a.cancel_channel(1, "#LAB");
+        assert!(a.channel_message(1, "#lab", "alert").is_empty());
+    }
+
+    #[test]
+    fn routines_run_bounded_steps_conditions_and_safe_expansion() {
+        let mut a = Automation::default();
+        a.command(
+            "script",
+            "routine tally inc %n; if %n >= 3 then notice Seen %n times (%% done)",
+            1,
+            "#x",
+        )
+        .unwrap();
+        a.command("script", "on count contains ping => run tally", 1, "#x")
+            .unwrap();
+        assert_eq!(a.channel_message(1, "#x", "ping"), vec!["%n = 1"]);
+        assert_eq!(a.channel_message(1, "#x", "ping"), vec!["%n = 2"]);
+        assert_eq!(
+            a.channel_message(1, "#x", "ping /quit"),
+            vec!["%n = 3", "Seen 3 times (% done)"]
+        );
+        assert_eq!(
+            a.command("script", "run tally", 1, "#x").unwrap().0,
+            "%n = 4 · Seen 4 times (% done)"
+        );
+        assert!(
+            a.command("script", "routine bad run tally", 1, "#x")
+                .is_err()
+        );
+        assert!(
+            a.command("script", "routine bad if %n > 0 then run tally", 1, "#x")
+                .is_err()
+        );
+        assert!(
+            a.command(
+                "script",
+                "routine bad if %n > 0 then if %n > 0 then inc %n",
+                1,
+                "#x"
+            )
+            .is_err()
+        );
+        assert!(
+            a.command(
+                "script",
+                &format!("routine bad {}", ["inc %n"; 9].join("; ")),
+                1,
+                "#x"
+            )
+            .is_err()
+        );
+        assert!(
+            a.command("script", "routine tally inc %n; send /quit", 1, "#x")
+                .is_err()
+        );
+        assert_eq!(
+            a.command("script", "run tally", 1, "#x").unwrap().0,
+            "%n = 5 · Seen 5 times (% done)"
+        );
+        assert!(
+            a.command("script", "on bad contains ping => run missing", 1, "#x")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn handler_event_work_is_bounded_and_counter_overflow_is_checked() {
+        let mut a = Automation::default();
+        a.command(
+            "script",
+            &format!("routine many {}", ["inc %n"; 8].join("; ")),
+            1,
+            "#x",
+        )
+        .unwrap();
+        for i in 0..10 {
+            a.command(
+                "script",
+                &format!("on h{i} contains ping => run many"),
+                1,
+                "#x",
+            )
+            .unwrap();
+        }
+        assert_eq!(a.channel_message(1, "#x", "ping").len(), 64);
+        assert_eq!(a.command("script", "get %n", 1, "#x").unwrap().0, "%n = 64");
+        a.command("script", "set %n 9223372036854775807", 1, "#x")
+            .unwrap();
+        assert!(a.command("script", "inc %n", 1, "#x").is_err());
+        assert_eq!(
+            a.command("script", "get %n", 1, "#x").unwrap().0,
+            "%n = 9223372036854775807"
+        );
     }
 }
