@@ -83,7 +83,206 @@ fn decode_reply(mut reply: Vec<u8>) -> Result<View, String> {
     serde_json::from_slice(&reply).map_err(|_| "Invalid native app reply".into())
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+mod platform {
+    use super::*;
+    use std::{process::Stdio, sync::Mutex};
+    use tokio::{
+        io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader},
+        process::{ChildStdin, ChildStdout},
+    };
+
+    const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
+
+    pub(super) struct Child {
+        process: Mutex<tokio::process::Child>,
+        pgid: i32,
+        input: ChildStdin,
+        output: BufReader<ChildStdout>,
+        stopped: bool,
+    }
+
+    impl Drop for Child {
+        fn drop(&mut self) {
+            self.kill_group();
+        }
+    }
+
+    fn kill_pgid(pgid: i32) {
+        if pgid > 0 {
+            unsafe extern "C" {
+                fn kill(pid: i32, sig: i32) -> i32;
+            }
+            const SIGKILL: i32 = 9;
+            unsafe {
+                kill(-pgid, SIGKILL);
+            }
+        }
+    }
+
+    fn seatbelt_escape(value: &str) -> Result<String, String> {
+        if value.contains('\0')
+            || value.contains('"')
+            || value.contains('\\')
+            || value.contains('\n')
+        {
+            return Err("Unsafe path characters for macOS sandbox profile".into());
+        }
+        Ok(value.to_owned())
+    }
+
+    fn seatbelt_profile(exe: &Path) -> Result<String, String> {
+        let exe_str = seatbelt_escape(exe.to_str().ok_or("Non-UTF-8 native app path")?)?;
+        let dir_str = seatbelt_escape(
+            exe.parent()
+                .and_then(Path::to_str)
+                .ok_or("Invalid native app directory")?,
+        )?;
+        // Deny network, file writes, and arbitrary process execution by default.
+        Ok(format!(
+            concat!(
+                "(version 1)",
+                "(deny default)",
+                "(allow process-exec (literal \"{exe}\"))",
+                "(allow file-read* (subpath \"/usr/lib\") (subpath \"/System/Library\") ",
+                "(subpath \"/Library/Apple\") (literal \"/dev/null\") (literal \"/dev/urandom\") ",
+                "(subpath \"{dir}\"))",
+                "(allow file-read-metadata (literal \"/\") (literal \"/usr\") (literal \"/System\") ",
+                "(literal \"/Library\") (literal \"/dev\"))",
+                "(allow sysctl-read)",
+                "(deny network*)",
+                "(deny file-write*)"
+            ),
+            exe = exe_str,
+            dir = dir_str,
+        ))
+    }
+
+    fn apply_macos_limits() -> io::Result<()> {
+        #[repr(C)]
+        struct Rlimit {
+            rlim_cur: u64,
+            rlim_max: u64,
+        }
+        unsafe extern "C" {
+            fn setpgid(pid: i32, pgid: i32) -> i32;
+            fn setrlimit(resource: i32, rlp: *const Rlimit) -> i32;
+        }
+        const RLIMIT_CORE: i32 = 4;
+        unsafe {
+            if setpgid(0, 0) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let zero = Rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            let _ = setrlimit(RLIMIT_CORE, &zero);
+        }
+        Ok(())
+    }
+
+    pub(super) fn spawn(exe: &Path, isolated: bool) -> Result<Child, String> {
+        if !exe.is_absolute() {
+            return Err("Invalid native app path (expected an absolute path)".into());
+        }
+        let parent = exe.parent().ok_or("Invalid native app path")?;
+        let mut cmd = if isolated {
+            if !Path::new(SANDBOX_EXEC).is_file() {
+                return Err("macOS sandbox-exec is unavailable; refusing unisolated launch".into());
+            }
+            let profile = seatbelt_profile(exe)?;
+            let mut c = super::super::native::command(Path::new(SANDBOX_EXEC));
+            c.arg("-p").arg(profile).arg(exe);
+            c
+        } else {
+            super::super::native::command(exe)
+        };
+        cmd.current_dir(parent)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        unsafe {
+            cmd.pre_exec(apply_macos_limits);
+        }
+        let mut process = cmd.spawn().map_err(|_| {
+            if isolated {
+                "Could not launch isolated native app under macOS sandbox-exec"
+            } else {
+                "Could not launch native app"
+            }
+        })?;
+        let pgid = process.id().unwrap_or(0) as i32;
+        let input = process.stdin.take().ok_or("Missing app input")?;
+        let output = BufReader::new(process.stdout.take().ok_or("Missing app output")?);
+        Ok(Child {
+            process: Mutex::new(process),
+            pgid,
+            input,
+            output,
+            stopped: false,
+        })
+    }
+
+    impl Child {
+        fn kill_group(&mut self) {
+            kill_pgid(self.pgid);
+            self.pgid = 0;
+        }
+
+        pub(super) async fn exchange(&mut self, request: Vec<u8>) -> Result<View, String> {
+            if self.stopped {
+                return Err("Native app exited".into());
+            }
+            self.input
+                .write_all(&request)
+                .await
+                .map_err(|_| "Could not write app event")?;
+            self.input
+                .flush()
+                .await
+                .map_err(|_| "Could not flush app event")?;
+            let mut reply = Vec::new();
+            (&mut self.output)
+                .take((FRAME + 1) as u64)
+                .read_until(b'\n', &mut reply)
+                .await
+                .map_err(|_| "Could not read native app reply")?;
+            decode_reply(reply)
+        }
+
+        pub(super) fn stop(&mut self) {
+            self.stopped = true;
+            self.kill_group();
+            let _ = self.process.get_mut().unwrap().start_kill();
+        }
+
+        pub(super) fn exited(&self) -> bool {
+            self.stopped || !matches!(self.process.lock().unwrap().try_wait(), Ok(None))
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn seatbelt_profile_denies_network_and_writes_and_rejects_quotes() {
+            let profile = seatbelt_profile(Path::new(
+                "/Applications/iarsee.app/Contents/Resources/plugins/poll/poll",
+            ))
+            .unwrap();
+            assert!(profile.contains("(deny default)"));
+            assert!(profile.contains("(deny network*)"));
+            assert!(profile.contains("(deny file-write*)"));
+            assert!(profile.contains("(allow process-exec (literal \"/Applications/iarsee.app/Contents/Resources/plugins/poll/poll\"))"));
+            assert!(seatbelt_profile(Path::new("/tmp/bad\"path/poll")).is_err());
+        }
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 mod platform {
     use super::*;
     use std::{process::Stdio, sync::Mutex};

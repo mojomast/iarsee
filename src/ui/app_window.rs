@@ -105,6 +105,11 @@ impl Render for AppWindow {
                 .unwrap_or_default();
             col()
                 .size_full()
+                .on_action(|_: &menu_actions::CloseWindow, window, _| window.remove_window())
+                .on_action(|_: &menu_actions::Minimize, window, _| window.minimize_window())
+                .on_action(|_: &menu_actions::ToggleFullscreen, window, _| {
+                    window.toggle_fullscreen()
+                })
                 .bg(rgb(t.surface))
                 .text_color(rgb(t.text))
                 .text_size(px(13.))

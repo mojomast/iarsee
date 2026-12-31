@@ -156,6 +156,31 @@ panes keep their own scroll positions, and Escape returns focus to the
 composer. Test a reviewed draft with an empty composer and an existing draft.
 Keep fixtures fictional; never publish live chat screenshots or `data/`.
 
+## macOS build and packaging
+
+Platform-specific paths, modifiers, and OS boundaries live in `src/platform.rs`. On macOS:
+
+- Resources resolve from `Contents/Resources/` inside `iarsee.app` (falling back to the executable directory and working directory when running from Cargo).
+- SQLite data and app storage snapshots live in `~/Library/Application Support/iarsee/` (overridable via `IARSEE_DATA_DIR`).
+- Saved TLS SASL passwords use the macOS Keychain via `Security.framework` (`src/credentials.rs`, service `com.mojomast.iarsee`), identity-bound by SHA-256 of host, port, nick, and account.
+- Wasm worker subprocesses (`src/plugins/wasm_worker.rs`) run in dedicated process groups killed on drop (`SIGKILL`) with `setrlimit` caps (`RLIMIT_CORE=0`, `RLIMIT_FSIZE=0`, `RLIMIT_NOFILE=64`). Isolated native apps (`--isolated-app` in `src/plugins/launcher.rs`) run under `/usr/bin/sandbox-exec` with a default-deny Seatbelt profile blocking network and filesystem writes, and fail closed if `sandbox-exec` is unavailable (macOS does not provide Windows AppContainer SIDs).
+- Background highlight/mention alerts bounce the Dock icon via `NSApplication::requestUserAttention:` (`src/automation.rs`).
+- Native application menus (`iarsee`, `File`, `Edit`, `View`, `Window`, `Help`) and `QuitMode::Default` with Dock reopen handling are installed in `src/main.rs`.
+- Native traffic-light controls replace custom caption buttons; title-bar double-click and drag use GPUI's native macOS window APIs.
+- Hardened Runtime entitlements (`macos/entitlements.plist`) request only `com.apple.security.cs.allow-unsigned-executable-memory` (required by Wasmtime JIT's `mprotect(PROT_EXEC)` without `MAP_JIT`) and `com.apple.security.network.client` (for IRC/TLS).
+
+To build and package Universal 2 (`arm64` + `x86_64`) release artifacts on macOS:
+
+```bash
+rustup target add aarch64-apple-darwin x86_64-apple-darwin
+python3 build_macos.py --arch universal
+python3 package_macos.py --arch universal
+```
+
+Use `--arch arm64` or `--arch x86_64` for single-architecture builds, and `--sign-identity "<Developer ID Application: ...>"` when signing with an Apple Developer ID certificate. Without `--sign-identity`, `package_macos.py` produces an ad-hoc-signed development preview and verifies it with `codesign --verify --deep --strict`.
+
+macOS screenshots in `docs/screenshots/macos/` were captured on macOS 26.6.2 (build 25G83), Apple Silicon (`arm64`), running the Universal 2 `iarsee.app` bundle at 1600×1200 display resolution.
+
 ## Rebuild artwork
 
 Generated artwork and fonts are checked in. With Pillow, NumPy and SciPy,

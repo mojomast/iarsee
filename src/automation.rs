@@ -337,6 +337,40 @@ pub fn flash_window(hwnd: isize) {
     }
 }
 
+#[cfg(target_os = "macos")]
+pub fn flash_window(_hwnd: isize) {
+    use std::ffi::{c_char, c_void};
+
+    #[link(name = "objc")]
+    unsafe extern "C" {
+        fn objc_getClass(name: *const c_char) -> *mut c_void;
+        fn sel_registerName(name: *const c_char) -> *mut c_void;
+        fn objc_msgSend();
+    }
+
+    unsafe {
+        let cls = objc_getClass(c"NSApplication".as_ptr());
+        if cls.is_null() {
+            return;
+        }
+        let shared_sel = sel_registerName(c"sharedApplication".as_ptr());
+        let get_app: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+            std::mem::transmute(objc_msgSend as *const ());
+        let app = get_app(cls, shared_sel);
+        if app.is_null() {
+            return;
+        }
+        // NSInformationalRequest = 10: bounces the Dock icon once when inactive.
+        let req_sel = sel_registerName(c"requestUserAttention:".as_ptr());
+        let req: unsafe extern "C" fn(*mut c_void, *mut c_void, usize) -> isize =
+            std::mem::transmute(objc_msgSend as *const ());
+        req(app, req_sel, 10);
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn flash_window(_hwnd: isize) {}
+
 #[cfg(test)]
 mod tests {
     use super::*;

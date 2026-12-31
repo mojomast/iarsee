@@ -62,9 +62,14 @@ pub fn watch_sources() -> Option<(notify::RecommendedWatcher, Receiver<()>)> {
         }
     })
     .ok()?;
-    watcher
-        .watch(Path::new("plugins"), notify::RecursiveMode::Recursive)
-        .ok()?;
+    let primary = crate::platform::plugins_dir();
+    let _ = watcher.watch(&primary, notify::RecursiveMode::Recursive);
+    if let Some(user_dir) = crate::platform::user_plugins_dir()
+        && user_dir != primary
+    {
+        let _ = fs::create_dir_all(&user_dir);
+        let _ = watcher.watch(&user_dir, notify::RecursiveMode::Recursive);
+    }
     Some((watcher, rx))
 }
 
@@ -377,13 +382,15 @@ impl Manifest {
             .strip_suffix(".wasm")
             .or_else(|| manifest.component.strip_suffix(".wat"))
             .or_else(|| {
-                manifest
-                    .component
-                    .strip_suffix(".exe")
-                    .filter(|_| manifest.version == 3)
+                if manifest.version != 3 {
+                    return None;
+                }
+                manifest.component.strip_suffix(".exe").or_else(|| {
+                    (!manifest.component.contains('.')).then_some(manifest.component.as_str())
+                })
             });
         if !stem.is_some_and(valid_id) {
-            return Err("Expected a local .wasm, .wat or v3 .exe filename".into());
+            return Err("Expected a local .wasm, .wat or v3 native executable filename".into());
         }
         Ok(manifest)
     }
@@ -661,7 +668,16 @@ fn run_worker(
         notify("Cannot start plugin supervisor".into());
         return;
     };
-    let packages = discover(Path::new("plugins"), &notify);
+    let primary = crate::platform::plugins_dir();
+    let mut packages = discover(&primary, &notify);
+    if let Some(user_dir) = crate::platform::user_plugins_dir()
+        && std::path::absolute(&user_dir).ok() != std::path::absolute(&primary).ok()
+        && user_dir.is_dir()
+    {
+        for (id, pkg) in discover(&user_dir, &notify) {
+            packages.entry(id).or_insert(pkg);
+        }
+    }
     let mut enabled = BTreeMap::<String, wasm_worker::Worker>::new();
     let publish = |enabled: &BTreeMap<String, wasm_worker::Worker>| {
         let entries = packages

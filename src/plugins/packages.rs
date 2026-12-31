@@ -65,7 +65,9 @@ fn read_content(dir: &Path, expected_id: Option<&str>) -> Result<Content, String
         return Err("Package id or component uses a reserved device name.".into());
     }
     let limit = match manifest.version {
-        3 if manifest.component.ends_with(".exe") => MAX_V3_EXE_BYTES,
+        3 if !manifest.component.ends_with(".wasm") && !manifest.component.ends_with(".wat") => {
+            MAX_V3_EXE_BYTES
+        }
         3 => MAX_V3_WASM_BYTES,
         _ => MAX_COMPONENT_BYTES,
     };
@@ -311,7 +313,25 @@ fn install_lock(state: &Path) -> Result<File, String> {
 }
 
 pub(crate) fn install(source: &Path, trusted_key: &str) -> Result<String, String> {
-    install_at(Path::new("plugins"), source, trusted_key)
+    let dest = crate::platform::writable_plugins_dir();
+    let primary = crate::platform::plugins_dir();
+    let same_dir = std::path::absolute(&dest)
+        .ok()
+        .zip(std::path::absolute(&primary).ok())
+        .is_some_and(|(a, b)| a == b);
+    if !same_dir {
+        let src = local_dir(source)?;
+        let content = read_content(&src, None)?;
+        if primary.join(&content.manifest.id).exists() {
+            return Err("Cannot replace a bundled or developer plugin package.".into());
+        }
+    }
+    if let Some(parent) = dest.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    install_at(&dest, source, trusted_key)
 }
 
 fn install_at(root: &Path, source: &Path, trusted_key: &str) -> Result<String, String> {
@@ -359,11 +379,17 @@ fn install_at(root: &Path, source: &Path, trusted_key: &str) -> Result<String, S
     }
     make_dir(&stage)?;
     write_new(&stage.join(MANIFEST), &content.manifest_bytes, false)?;
-    write_new(
-        &stage.join(&content.manifest.component),
-        &content.component_bytes,
-        false,
-    )?;
+    let component_dest = stage.join(&content.manifest.component);
+    write_new(&component_dest, &content.component_bytes, false)?;
+    #[cfg(unix)]
+    if content.manifest.version == 3
+        && !content.manifest.component.ends_with(".wasm")
+        && !content.manifest.component.ends_with(".wat")
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&component_dest, fs::Permissions::from_mode(0o755))
+            .map_err(|error| error.to_string())?;
+    }
     write_new(&stage.join(SIGNATURE), &signature, false)?;
     if pin.is_none() {
         let pending = package_state.join("publisher.pending");

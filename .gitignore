@@ -1,5 +1,6 @@
 /target/
 /data/
+/dist/
 **/target/
 __pycache__/
 /iarsee-*-Genesis/

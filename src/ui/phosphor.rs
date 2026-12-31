@@ -166,7 +166,7 @@ pub(super) struct Ink(RefCell<VecDeque<Arc<Sheet>>>);
 impl Ink {
     fn sheet(&self, size: f32, scale: f32, color: u32, a: Appearance) -> Arc<Sheet> {
         let key = Key {
-            em: (size * scale).round().clamp(10., 40.) as usize,
+            em: (size * scale).round().clamp(10., 64.) as usize,
             color,
             glow: a.glow,
             texture: a.texture,
@@ -216,7 +216,7 @@ impl Iarsee {
     ) -> Option<Div> {
         if !self.ws.appearance.pixel_chat
             || !supported(text)
-            || size * self.scale > 40.
+            || size * self.scale > 64.
             || size * self.scale < 10.
         {
             return None;
@@ -260,7 +260,7 @@ mod tests {
     #[test]
     fn readable_at_common_display_scales() {
         let cache = Ink::default();
-        for scale in [1., 1.25, 1.5, 2.] {
+        for scale in [1., 1.25, 1.5, 2., 3.] {
             let sheet = cache.sheet(13., scale, 0x53ebc2, Appearance::default());
             assert!(sheet.advances.iter().all(|w| *w > 0.));
             assert_eq!(sheet.width("10:08"), sheet.width("23:59"));

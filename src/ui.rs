@@ -32,6 +32,40 @@ mod pixel_icons;
 mod shell;
 mod timeline;
 
+pub mod menu_actions {
+    gpui_kit::actions!(
+        iarsee,
+        [
+            About,
+            Settings,
+            Hide,
+            HideOthers,
+            ShowAll,
+            Quit,
+            Connect,
+            Join,
+            CloseConversation,
+            CloseWindow,
+            Search,
+            Palette,
+            ToggleSplit,
+            FloatOrDock,
+            ToggleMembers,
+            Themes,
+            Appearance,
+            ToggleCompact,
+            ToggleFullscreen,
+            Minimize,
+            Zoom,
+            NextConversation,
+            PrevConversation,
+            CommandHelp,
+            Demos,
+            Plugins,
+        ]
+    );
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Overlay {
     Welcome,
@@ -138,6 +172,7 @@ pub struct Iarsee {
     scratch: String,
     split_ratio: f32,
     resizing: bool,
+    titlebar_drag: bool,
     swapped: bool,
     light: Option<bool>,
     theme_list: Vec<Theme>,
@@ -291,10 +326,16 @@ impl Iarsee {
                         }
                         if std::mem::take(&mut this.ws.flash) {
                             use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-                            if let Ok(handle) = window.window_handle()
-                                && let RawWindowHandle::Win32(win) = handle.as_raw()
-                            {
-                                crate::automation::flash_window(win.hwnd.get());
+                            if let Ok(handle) = window.window_handle() {
+                                match handle.as_raw() {
+                                    RawWindowHandle::Win32(win) => {
+                                        crate::automation::flash_window(win.hwnd.get());
+                                    }
+                                    RawWindowHandle::AppKit(_) => {
+                                        crate::automation::flash_window(0);
+                                    }
+                                    _ => {}
+                                }
                             }
                         }
                         this.layout_tick(window, cx);
@@ -350,24 +391,34 @@ impl Iarsee {
             scratch: String::new(),
             split_ratio: 0.5,
             resizing: false,
+            titlebar_drag: false,
             swapped: false,
             light: None,
             theme_list: Vec::new(),
         }
     }
 
-    fn tap(&self, id: impl Into<ElementId>, action: Choice, cx: &Context<Self>) -> Stateful<Div> {
-        let hover = self.ws.theme.raised;
+    fn tap_plain(
+        &self,
+        id: impl Into<ElementId>,
+        action: Choice,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
         row()
             .id(id)
             .cursor_pointer()
             .rounded(px(self.ws.theme.radius.min(self.metric(2., 6.))))
-            .hover(move |s| s.bg(rgb(hover)))
             .active({
                 let pressed = self.ws.theme.secondary;
                 move |s| s.bg(dim(pressed, 64))
             })
             .on_click(cx.listener(move |this, _, window, cx| this.act(action.clone(), window, cx)))
+    }
+
+    fn tap(&self, id: impl Into<ElementId>, action: Choice, cx: &Context<Self>) -> Stateful<Div> {
+        let hover = self.ws.theme.raised;
+        self.tap_plain(id, action, cx)
+            .hover(move |s| s.bg(rgb(hover)))
     }
 
     fn button(
@@ -377,17 +428,32 @@ impl Iarsee {
         action: Choice,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        let tip = match id {
-            "split" => "Tile conversations   Ctrl+\\",
-            "float" => "Float or dock conversation",
-            "find" => "Search messages   Ctrl+F",
-            "users" | "hide-members" => "Toggle members",
-            "join" => "Join a channel   Ctrl+T",
-            "themes" => "Themes",
-            "plugins" => "Extensions",
-            "settings" => "Settings   Ctrl+,",
-            "command" => "Command palette   Ctrl+K",
-            _ => id,
+        let tip = if crate::platform::IS_MACOS {
+            match id {
+                "split" => "Tile conversations   ⌘\\",
+                "float" => "Float or dock conversation",
+                "find" => "Search messages   ⌘F",
+                "users" | "hide-members" => "Toggle members",
+                "join" => "Join a channel   ⌘T",
+                "themes" => "Themes",
+                "plugins" => "Extensions",
+                "settings" => "Settings   ⌘,",
+                "command" => "Command palette   ⌘K",
+                _ => id,
+            }
+        } else {
+            match id {
+                "split" => "Tile conversations   Ctrl+\\",
+                "float" => "Float or dock conversation",
+                "find" => "Search messages   Ctrl+F",
+                "users" | "hide-members" => "Toggle members",
+                "join" => "Join a channel   Ctrl+T",
+                "themes" => "Themes",
+                "plugins" => "Extensions",
+                "settings" => "Settings   Ctrl+,",
+                "command" => "Command palette   Ctrl+K",
+                _ => id,
+            }
         };
         let t = &self.ws.theme;
         let colors = (t.raised, t.border, t.text, t.accent);
@@ -808,7 +874,9 @@ impl Iarsee {
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let k = &event.keystroke;
         let key = k.key.as_str();
+        let primary = crate::platform::primary_modifier(&k.modifiers);
         if let Some(m) = self.menu
+            && !primary
             && !k.modifiers.control
         {
             cx.stop_propagation();
@@ -826,16 +894,62 @@ impl Iarsee {
             }
             return;
         }
-        let action = match (k.modifiers.control, key) {
+        #[cfg(target_os = "macos")]
+        if k.modifiers.platform && !k.modifiers.alt {
+            match (k.modifiers.control, k.modifiers.shift, key) {
+                (false, false, "q") => {
+                    cx.stop_propagation();
+                    window.prevent_default();
+                    cx.quit();
+                    return;
+                }
+                (false, false, "h") => {
+                    cx.stop_propagation();
+                    window.prevent_default();
+                    cx.hide();
+                    return;
+                }
+                (false, false, "w") => {
+                    cx.stop_propagation();
+                    window.prevent_default();
+                    window.remove_window();
+                    return;
+                }
+                (false, false, "m") => {
+                    cx.stop_propagation();
+                    window.prevent_default();
+                    window.minimize_window();
+                    return;
+                }
+                (true, false, "f") => {
+                    cx.stop_propagation();
+                    window.prevent_default();
+                    window.toggle_fullscreen();
+                    return;
+                }
+                _ => {}
+            }
+        }
+        let action = match (primary, key) {
             (_, "f10") => Choice::Menu(Menu::Iarsee),
             (_, "f1") => Choice::Open(Overlay::About),
             (true, "k") => Choice::Open(Overlay::Palette),
-            (true, "f") => Choice::Open(Overlay::Search),
+            (true, "f") if !k.modifiers.control || !crate::platform::IS_MACOS => {
+                Choice::Open(Overlay::Search)
+            }
             (true, "t") => Choice::Open(Overlay::Join),
             (true, "n") => Choice::Open(Overlay::Connect),
             (true, "s") if self.overlay == Some(Overlay::Connect) => Choice::SaveProfile,
             (true, "\\") => Choice::Run("/split".into()),
-            (true, "tab") => Choice::Run(if k.modifiers.shift { "/prev" } else { "/next" }.into()),
+            (true, "[") if crate::platform::IS_MACOS && k.modifiers.shift => {
+                Choice::Run("/prev".into())
+            }
+            (true, "]") if crate::platform::IS_MACOS && k.modifiers.shift => {
+                Choice::Run("/next".into())
+            }
+            (_, "tab") if k.modifiers.control => {
+                Choice::Run(if k.modifiers.shift { "/prev" } else { "/next" }.into())
+            }
             (true, ",") => Choice::Open(Overlay::Settings),
             (_, "escape") if self.overlay == Some(Overlay::Profiles) && self.forget.is_some() => {
                 Choice::CancelForget
@@ -867,7 +981,7 @@ impl Iarsee {
                 Choice::Dismiss
             }
             _ if self.overlay.is_some() || self.ws.results.is_some() => return,
-            (false, "up" | "down") => {
+            (false, "up" | "down") if !k.modifiers.control => {
                 if self.history_pos == self.history.len() {
                     self.scratch = self.composer.read(cx).value().to_string();
                 }
@@ -883,7 +997,7 @@ impl Iarsee {
                         .clone(),
                 )
             }
-            (false, "tab") => {
+            (false, "tab") if !k.modifiers.control => {
                 let val = self.composer.read(cx).value().to_string();
                 let (prefix, last) = val
                     .rsplit_once(' ')

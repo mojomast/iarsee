@@ -488,7 +488,7 @@ impl Iarsee {
             ("READ MODE", LILAC)
         };
         let button = |id, label, command, selected: bool| {
-            self.tap(id, Choice::Reel(command), cx)
+            self.tap_plain(id, Choice::Reel(command), cx)
                 .h(px(30.))
                 .px_3()
                 .border_1()
@@ -523,7 +523,7 @@ impl Iarsee {
                     .child(div().w(px(1.)).h(px(12.)).bg(rgb(BORDER)))
                     .child(tag("IARSEE / RELEASE REEL", PAPER))
                     .child(div().flex_1())
-                    .child(tag("WINDOWS EDITION", LILAC))
+                    .child(tag(crate::platform::edition_label(), LILAC))
                     .child(self.display(format!("V{}", crate::VERSION), GOLD, 13.)),
             )
             .child(artwork(time, running))
@@ -539,10 +539,7 @@ impl Iarsee {
                         col()
                             .gap(px(2.))
                             .child(self.display(crate::CODENAME, PAPER, 23.))
-                            .child(tag(
-                                "An IRC client for Windows. Made for the people behind the nicks.",
-                                LILAC,
-                            )),
+                            .child(tag(crate::platform::about_tagline(), LILAC)),
                     )
                     .child(div().flex_1())
                     .child(
@@ -632,7 +629,7 @@ impl Iarsee {
                         ]
                     })
                     .child(
-                        self.tap("about-close", Choice::Close, cx)
+                        self.tap_plain("about-close", Choice::Close, cx)
                             .h(px(30.))
                             .px_4()
                             .bg(rgb(MINT))

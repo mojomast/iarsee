@@ -61,10 +61,25 @@ pub fn watch() -> Option<(notify::RecommendedWatcher, std::sync::mpsc::Receiver<
         }
     })
     .ok()?;
-    watcher
-        .watch(Path::new("themes"), notify::RecursiveMode::NonRecursive)
-        .ok()?;
-    Some((watcher, rx))
+    let mut watching = false;
+    let primary = crate::platform::themes_dir();
+    if primary.is_dir()
+        && watcher
+            .watch(&primary, notify::RecursiveMode::NonRecursive)
+            .is_ok()
+    {
+        watching = true;
+    }
+    if let Some(user_dir) = crate::platform::user_themes_dir()
+        && user_dir != primary
+        && user_dir.is_dir()
+        && watcher
+            .watch(&user_dir, notify::RecursiveMode::NonRecursive)
+            .is_ok()
+    {
+        watching = true;
+    }
+    watching.then_some((watcher, rx))
 }
 
 fn parse_pack(source: &str, label: &str) -> Result<Pack, String> {
@@ -134,11 +149,10 @@ fn builtin_packs() -> BTreeMap<String, Pack> {
         .collect()
 }
 
-fn packs_from(dir: &Path) -> Result<BTreeMap<String, Pack>, String> {
-    let mut packs = builtin_packs();
+fn load_dir_packs(dir: &Path, packs: &mut BTreeMap<String, Pack>) -> Result<(), String> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(packs),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(format!("{}: {e}", dir.display())),
     };
     let mut paths = entries
@@ -165,6 +179,12 @@ fn packs_from(dir: &Path) -> Result<BTreeMap<String, Pack>, String> {
         }
         packs.insert(name, pack);
     }
+    Ok(())
+}
+
+fn packs_from(dir: &Path) -> Result<BTreeMap<String, Pack>, String> {
+    let mut packs = builtin_packs();
+    load_dir_packs(dir, &mut packs)?;
     Ok(packs)
 }
 
@@ -307,10 +327,21 @@ fn resolve(pack: &Pack) -> Result<Theme, String> {
     })
 }
 
+fn packs_all() -> Result<BTreeMap<String, Pack>, String> {
+    let primary = crate::platform::themes_dir();
+    let mut packs = packs_from(&primary)?;
+    if let Some(user_dir) = crate::platform::user_themes_dir()
+        && user_dir != primary
+    {
+        load_dir_packs(&user_dir, &mut packs)?;
+    }
+    Ok(packs)
+}
+
 /// List embedded and local pack names. An unreadable or malformed local directory
 /// leaves the embedded names available; `load` reports the detailed error.
 pub fn names() -> Vec<String> {
-    let packs = packs_from(Path::new("./themes")).unwrap_or_else(|_| builtin_packs());
+    let packs = packs_all().unwrap_or_else(|_| builtin_packs());
     let mut result: Vec<_> = packs
         .values()
         .filter_map(|p| p.get("name")?.as_str().map(str::to_owned))
@@ -327,7 +358,7 @@ pub fn load(name: &str) -> Result<Theme, String> {
 /// Apply optional JSON object overrides after inheritance and before resolving
 /// references. Overrides accept the same fields as a pack except metadata.
 pub fn load_with_overrides(name: &str, overrides: Option<&str>) -> Result<Theme, String> {
-    let packs = packs_from(Path::new("./themes"))?;
+    let packs = packs_all()?;
     let mut pack = inherited(name, &packs, &mut Vec::new())?;
     if let Some(source) = overrides {
         let value: Value = serde_json::from_str(source).map_err(|e| format!("overrides: {e}"))?;
@@ -396,5 +427,23 @@ mod tests {
         pack.insert("text".into(), Value::String("#xyzxyz".into()));
         assert!(resolve(&pack).is_err());
         assert!(parse_pack(r#"{"version":2,"name":"x"}"#, "test").is_err());
+    }
+
+    #[test]
+    fn user_dir_overlay_preserves_primary_edits() {
+        let base = std::env::temp_dir().join(format!("iarsee-theme-test-{}", std::process::id()));
+        let primary = base.join("primary");
+        let missing_user = base.join("missing-user");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&primary).unwrap();
+        let edited = include_str!("../themes/orbit.json").replace("#53ebc2", "#abcdef");
+        fs::write(primary.join("orbit.json"), edited).unwrap();
+
+        let mut packs = packs_from(&primary).unwrap();
+        load_dir_packs(&missing_user, &mut packs).unwrap();
+        let resolved = resolve(&inherited("orbit", &packs, &mut Vec::new()).unwrap()).unwrap();
+        assert_eq!(resolved.accent, 0xabcdef);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

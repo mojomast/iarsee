@@ -114,7 +114,185 @@ mod platform {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+mod platform {
+    use super::*;
+    use std::{ffi::c_void, ptr, slice};
+
+    const SERVICE: &[u8] = b"com.mojomast.iarsee";
+    const ERR_SEC_SUCCESS: i32 = 0;
+    const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
+    const KEYCHAIN_ERROR: &str = "macOS Keychain operation failed.";
+
+    #[link(name = "Security", kind = "framework")]
+    unsafe extern "C" {
+        fn SecKeychainAddGenericPassword(
+            keychain: *mut c_void,
+            service_name_length: u32,
+            service_name: *const u8,
+            account_name_length: u32,
+            account_name: *const u8,
+            password_length: u32,
+            password_data: *const c_void,
+            item_ref: *mut *mut c_void,
+        ) -> i32;
+
+        fn SecKeychainFindGenericPassword(
+            keychain_or_array: *const c_void,
+            service_name_length: u32,
+            service_name: *const u8,
+            account_name_length: u32,
+            account_name: *const u8,
+            password_length: *mut u32,
+            password_data: *mut *mut c_void,
+            item_ref: *mut *mut c_void,
+        ) -> i32;
+
+        fn SecKeychainItemModifyAttributesAndData(
+            item_ref: *mut c_void,
+            attr_list: *const c_void,
+            length: u32,
+            data: *const c_void,
+        ) -> i32;
+
+        fn SecKeychainItemDelete(item_ref: *mut c_void) -> i32;
+
+        fn SecKeychainItemFreeContent(attr_list: *mut c_void, data: *mut c_void) -> i32;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFRelease(cf: *const c_void);
+    }
+
+    pub fn save(profile: &Profile, password: &str) -> Result<(), String> {
+        let account = target(profile)?;
+        if password.is_empty() || password.contains('\0') || password.len() > 2560 {
+            return Err("Enter a valid SASL password of at most 2560 bytes.".into());
+        }
+        let mut item: *mut c_void = ptr::null_mut();
+        let find_status = unsafe {
+            SecKeychainFindGenericPassword(
+                ptr::null(),
+                SERVICE.len() as u32,
+                SERVICE.as_ptr(),
+                account.len() as u32,
+                account.as_ptr(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut item,
+            )
+        };
+        if find_status == ERR_SEC_SUCCESS && !item.is_null() {
+            let status = unsafe {
+                let s = SecKeychainItemModifyAttributesAndData(
+                    item,
+                    ptr::null(),
+                    password.len() as u32,
+                    password.as_ptr().cast(),
+                );
+                CFRelease(item);
+                s
+            };
+            return if status == ERR_SEC_SUCCESS {
+                Ok(())
+            } else {
+                Err(KEYCHAIN_ERROR.into())
+            };
+        }
+        let status = unsafe {
+            SecKeychainAddGenericPassword(
+                ptr::null_mut(),
+                SERVICE.len() as u32,
+                SERVICE.as_ptr(),
+                account.len() as u32,
+                account.as_ptr(),
+                password.len() as u32,
+                password.as_ptr().cast(),
+                ptr::null_mut(),
+            )
+        };
+        if status == ERR_SEC_SUCCESS {
+            Ok(())
+        } else {
+            Err(KEYCHAIN_ERROR.into())
+        }
+    }
+
+    pub fn load(profile: &Profile) -> Result<String, String> {
+        let account = target(profile)?;
+        let mut len: u32 = 0;
+        let mut data: *mut c_void = ptr::null_mut();
+        let status = unsafe {
+            SecKeychainFindGenericPassword(
+                ptr::null(),
+                SERVICE.len() as u32,
+                SERVICE.as_ptr(),
+                account.len() as u32,
+                account.as_ptr(),
+                &mut len,
+                &mut data,
+                ptr::null_mut(),
+            )
+        };
+        if status != ERR_SEC_SUCCESS || data.is_null() {
+            return Err(KEYCHAIN_ERROR.into());
+        }
+        let result = unsafe {
+            if len == 0 || len > 2560 {
+                Err(KEYCHAIN_ERROR.into())
+            } else {
+                let bytes = slice::from_raw_parts(data.cast::<u8>(), len as usize);
+                match std::str::from_utf8(bytes) {
+                    Ok(value) if !value.contains('\0') => Ok(value.to_owned()),
+                    _ => Err(KEYCHAIN_ERROR.into()),
+                }
+            }
+        };
+        unsafe {
+            SecKeychainItemFreeContent(ptr::null_mut(), data);
+        }
+        result
+    }
+
+    pub fn forget(profile: &Profile) -> Result<(), String> {
+        if !profile.tls {
+            return Ok(());
+        }
+        let account = target(profile)?;
+        let mut item: *mut c_void = ptr::null_mut();
+        let status = unsafe {
+            SecKeychainFindGenericPassword(
+                ptr::null(),
+                SERVICE.len() as u32,
+                SERVICE.as_ptr(),
+                account.len() as u32,
+                account.as_ptr(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut item,
+            )
+        };
+        if status == ERR_SEC_ITEM_NOT_FOUND {
+            return Ok(());
+        }
+        if status != ERR_SEC_SUCCESS || item.is_null() {
+            return Err(KEYCHAIN_ERROR.into());
+        }
+        let del_status = unsafe {
+            let s = SecKeychainItemDelete(item);
+            CFRelease(item);
+            s
+        };
+        if del_status == ERR_SEC_SUCCESS || del_status == ERR_SEC_ITEM_NOT_FOUND {
+            Ok(())
+        } else {
+            Err(KEYCHAIN_ERROR.into())
+        }
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 mod platform {
     use super::*;
     pub fn save(_: &Profile, _: &str) -> Result<(), String> {

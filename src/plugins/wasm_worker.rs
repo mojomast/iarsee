@@ -2,9 +2,10 @@
 //! paths, compiled artifacts or runtime handles. One job per enabled guest.
 use super::{Permission, Plugin, apps, engine, native, plain_notice};
 use iarsee_sdk::View;
+#[cfg(windows)]
+use std::os::windows::io::{FromRawHandle, OwnedHandle};
 use std::{
     io::{self, Read, Write},
-    os::windows::io::{FromRawHandle, OwnedHandle},
     process::Stdio,
     time::Duration,
 };
@@ -13,6 +14,7 @@ use tokio::{
     process::{Child, ChildStdin, ChildStdout},
     time::timeout,
 };
+#[cfg(windows)]
 use windows_sys::Win32::System::JobObjects::*;
 
 const ARG: &str = "--iarsee-wasm-worker";
@@ -94,7 +96,11 @@ fn serve(mut input: impl Read, mut output: impl Write) -> io::Result<()> {
     }
 }
 
-fn contain(child: &Child) -> io::Result<OwnedHandle> {
+#[cfg(windows)]
+type Containment = OwnedHandle;
+
+#[cfg(windows)]
+fn contain(child: &Child) -> io::Result<Containment> {
     // The trusted helper waits for a frame. No component data can reach it
     // until both limits and job membership have been successfully installed.
     unsafe {
@@ -126,8 +132,74 @@ fn contain(child: &Child) -> io::Result<OwnedHandle> {
     }
 }
 
+#[cfg(unix)]
+struct ProcessGroup(i32);
+
+#[cfg(unix)]
+impl Drop for ProcessGroup {
+    fn drop(&mut self) {
+        if self.0 > 0 {
+            unsafe extern "C" {
+                fn kill(pid: i32, sig: i32) -> i32;
+            }
+            const SIGKILL: i32 = 9;
+            unsafe {
+                kill(-self.0, SIGKILL);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+type Containment = ProcessGroup;
+
+#[cfg(unix)]
+fn apply_unix_limits() -> io::Result<()> {
+    #[repr(C)]
+    struct Rlimit {
+        rlim_cur: u64,
+        rlim_max: u64,
+    }
+    unsafe extern "C" {
+        fn setpgid(pid: i32, pgid: i32) -> i32;
+        fn setrlimit(resource: i32, rlp: *const Rlimit) -> i32;
+    }
+    #[cfg(target_os = "macos")]
+    const RLIMIT_FSIZE: i32 = 1;
+    #[cfg(target_os = "macos")]
+    const RLIMIT_CORE: i32 = 4;
+    #[cfg(target_os = "macos")]
+    const RLIMIT_NOFILE: i32 = 8;
+    #[cfg(not(target_os = "macos"))]
+    const RLIMIT_FSIZE: i32 = 1;
+    #[cfg(not(target_os = "macos"))]
+    const RLIMIT_CORE: i32 = 4;
+    #[cfg(not(target_os = "macos"))]
+    const RLIMIT_NOFILE: i32 = 7;
+
+    unsafe {
+        if setpgid(0, 0) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        for (res, limit) in [(RLIMIT_CORE, 0), (RLIMIT_FSIZE, 0), (RLIMIT_NOFILE, 64)] {
+            let rl = Rlimit {
+                rlim_cur: limit,
+                rlim_max: limit,
+            };
+            let _ = setrlimit(res, &rl);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn contain(child: &Child) -> io::Result<Containment> {
+    let pid = child.id().ok_or(io::ErrorKind::BrokenPipe)? as i32;
+    Ok(ProcessGroup(pid))
+}
+
 pub(super) struct Worker {
-    _job: OwnedHandle,
+    _job: Containment,
     _child: Child,
     input: ChildStdin,
     output: ChildStdout,
@@ -142,15 +214,18 @@ impl Worker {
             return Err("Invalid component size".into());
         }
         let mut cmd = native::command(&std::env::current_exe().map_err(|_| err)?);
-        let mut child = cmd
-            .arg(ARG)
-            .creation_flags(0x08000000)
+        cmd.arg(ARG)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|_| err)?;
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        cmd.creation_flags(0x08000000);
+        #[cfg(unix)]
+        unsafe {
+            cmd.pre_exec(apply_unix_limits);
+        }
+        let mut child = cmd.spawn().map_err(|_| err)?;
         let job = contain(&child).map_err(|_| err)?;
         let mut worker = Self {
             _job: job,
