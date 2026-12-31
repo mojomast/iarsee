@@ -4,6 +4,7 @@ from hashlib import sha256
 from pathlib import Path
 import json
 import plistlib
+import re
 import shutil
 import subprocess
 import sys
@@ -120,6 +121,39 @@ def collect_crate_notices(manifest: Path, targets: list) -> list:
     return packages
 
 
+def extract_spdx_ids(expr: str) -> list:
+    """Split an SPDX expression (e.g. 'MIT OR Apache-2.0', 'MIT/Apache-2.0') into license IDs."""
+    parts = re.split(r"\s+(?:OR|AND)\s+|/", expr.replace("(", "").replace(")", ""))
+    return [p.strip() for p in parts if p.strip()]
+
+
+def build_spdx_texts(all_crates: dict) -> dict:
+    """Collect canonical full license texts from crates that ship matching LICENSE files."""
+    spdx_texts = {}
+    filename_map = {
+        "APACHE": "Apache-2.0",
+        "MIT": "MIT",
+        "ZLIB": "Zlib",
+        "BSD": "BSD-3-Clause",
+        "ISC": "ISC",
+        "UNLICENSE": "Unlicense",
+        "MPL": "MPL-2.0",
+        "UNICODE": "Unicode-3.0",
+    }
+    for (_, _), (expr, files) in all_crates.items():
+        ids = extract_spdx_ids(expr)
+        for fname, text in files:
+            upper = fname.upper()
+            matched = False
+            for token, spdx_id in filename_map.items():
+                if token in upper and spdx_id in ids:
+                    spdx_texts.setdefault(spdx_id, text)
+                    matched = True
+            if not matched and len(ids) == 1 and upper.startswith(("LICENSE", "LICENCE", "COPYING")):
+                spdx_texts.setdefault(ids[0], text)
+    return spdx_texts
+
+
 def generate_notices(resources_dir: Path, arch: str) -> None:
     """Generate third-party dependency notices with full license texts for macOS targets."""
     targets = ARCH_TARGETS[arch]
@@ -151,6 +185,9 @@ def generate_notices(resources_dir: Path, arch: str) -> None:
         for name, ver, expr, files in collect_crate_notices(manifest, targets):
             all_crates.setdefault((name, ver), (expr, files))
 
+    spdx_texts = build_spdx_texts(all_crates)
+    referenced_spdx = set()
+
     lines.append("=" * 74)
     lines.append(f"Rust Crate Dependencies ({len(all_crates)} packages for {', '.join(targets)})")
     lines.append("=" * 74)
@@ -161,7 +198,27 @@ def generate_notices(resources_dir: Path, arch: str) -> None:
                 lines.append(f"[{fname}]")
                 lines.append(text)
         else:
-            lines.append(f"Declared SPDX license: {expr} (no separate license file shipped in crate archive).")
+            ids = extract_spdx_ids(expr)
+            linked = [sid for sid in ids if sid in spdx_texts]
+            if linked:
+                referenced_spdx.update(linked)
+                refs = ", ".join(linked)
+                lines.append(
+                    f"Declared SPDX license: {expr}. Full license text included below under "
+                    f'"Standard SPDX License Texts" ({refs}).'
+                )
+            else:
+                lines.append(f"Declared SPDX license: {expr}.")
+
+    if referenced_spdx:
+        lines.append("")
+        lines.append("=" * 74)
+        lines.append("Standard SPDX License Texts")
+        lines.append("=" * 74)
+        for spdx_id in sorted(referenced_spdx):
+            lines.append(f"\n=== {spdx_id} ===")
+            lines.append(spdx_texts[spdx_id])
+
     lines.append("")
     (resources_dir / "NOTICES.txt").write_text("\n".join(lines), encoding="utf-8")
 
