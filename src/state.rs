@@ -552,7 +552,16 @@ impl Session {
                     .map(String::as_str)
                     .collect::<Vec<_>>()
                     .join(" ");
-                vec![(STATUS, make_line(Some(wire), nick, text, kind))]
+                let line = make_line(Some(wire), nick, text, kind);
+                // These denials name the channel immediately after our nick.
+                // Keep Status intact and never create a tab from an error.
+                if matches!(command.as_str(), "404" | "442" | "482")
+                    && let Some(channel) = self.channel_target(second)
+                    && let Some(index) = self.find(channel)
+                {
+                    return vec![(STATUS, line.clone()), (index, line)];
+                }
+                vec![(STATUS, line)]
             }
             _ => Vec::new(),
         }
@@ -728,6 +737,32 @@ mod tests {
     fn receive(session: &mut Session, line: &str) -> Vec<(usize, Line)> {
         let wire = crate::network::parse(line).unwrap();
         session.receive_highlights(NetEvent::Message(wire), None, &["alert".into()])
+    }
+
+    #[test]
+    fn channel_denials_also_reach_only_the_named_open_channel() {
+        let mut session = Session::new("network", "Me");
+        receive(&mut session, ":Me!u@h JOIN #dock");
+        receive(&mut session, ":Me!u@h JOIN #other");
+        let dock = session.find("#dock").unwrap();
+        for code in ["482", "404", "442"] {
+            let lines = receive(&mut session, &format!(":srv {code} Me #DOCK :Denied"));
+            assert_eq!(lines.len(), 2);
+            assert_eq!((lines[0].0, lines[1].0), (STATUS, dock));
+            assert!(lines.iter().all(|(_, line)| line.kind == Kind::Error));
+            assert_eq!(lines[1].1.text, "#DOCK Denied");
+        }
+        session.ensure("Guest");
+        for raw in [
+            ":srv 482 Me #unknown :Denied",
+            ":srv 482 Me Guest :Denied",
+            ":srv 481 Me :No privileges",
+        ] {
+            let lines = receive(&mut session, raw);
+            assert_eq!(lines.len(), 1);
+            assert_eq!(lines[0].0, STATUS);
+        }
+        assert!(session.find("#unknown").is_none());
     }
 
     #[test]

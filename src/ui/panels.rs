@@ -1565,7 +1565,9 @@ impl Iarsee {
 
     fn result_rows(&self, lines: &[Line]) -> Div {
         let t = &self.ws.theme;
+        // Let the dialog scroll the full page instead of compressing its cards.
         col()
+            .flex_none()
             .gap_2()
             .children(lines.is_empty().then(|| {
                 col()
@@ -1580,6 +1582,7 @@ impl Iarsee {
                     .map(|span| span.text)
                     .collect();
                 col()
+                    .flex_none()
                     .gap_1()
                     .px_3()
                     .py_2()

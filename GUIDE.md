@@ -115,8 +115,9 @@ main window without moving the detached draft. See [chat windows](CHAT-WINDOWS.m
 ## History and boundaries
 
 Logging is off by default and can be enabled in settings. When enabled, iarsee
-stores live network channel chat and actions in the local SQLite database;
-private conversations, status buffers, and iarsee Lab are not logged by this
+stores live network channel chat and actions in the local SQLite database,
+including messages sent by timers and automatic app replies. Private
+conversations, status buffers, and iarsee Lab are not logged by this
 path. `/history` shows recent history and `/search text` searches the active
 buffer. Without logging, search uses the current in-memory buffer. Stored chat
 is local data: protect the database accordingly.

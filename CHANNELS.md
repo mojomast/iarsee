@@ -41,8 +41,10 @@ Every edit shows the exact IRC command for review. Choose **Send command** to
 send it or **Back** to return to the editor. A read-only refresh requests the
 topic, channel modes, and ban list. The live panel reflects replies and
 broadcasts from the server; channel operator permissions are enforced by the
-server. If you switch channel, leave, lose the connection, or change nickname,
-open the manager again before submitting a change.
+server. If the server denies a command because you lack operator privileges,
+aren't in the channel, or can't send there, the error appears in both the
+open channel and Status. If you switch channel, leave, lose the connection,
+or change nickname, open the manager again before submitting a change.
 
 ## Offline Lab
 

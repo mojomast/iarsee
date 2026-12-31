@@ -415,6 +415,41 @@ fn scoped_sends_preserve_selection_and_require_joined_channel() {
 }
 
 #[test]
+fn scoped_history_records_only_successful_opted_in_sends_once() {
+    let (mut ws, _runtime) = offline_workspace();
+    wait_for_automation(&mut ws);
+    let (events, commands) = attach_local_link(&mut ws);
+    assert!(events.try_send(NetEvent::Online("Rook".into())).is_ok());
+    inject(&events, ":rook!u@host JOIN #dock");
+    ws.tick();
+    let dock = ws.active;
+    ws.send_scoped(dock, "logging off").unwrap();
+    ws.toggle_logging();
+    ws.submit("/timer add 1 scheduled").unwrap();
+    ws.select((1, 0));
+    ws.automation.make_timers_due();
+    ws.tick();
+    ws.send_scoped(dock, "FAQ reply").unwrap();
+    drop(commands);
+    assert!(ws.send_scoped(dock, "queue closed").is_err());
+    assert_eq!(ws.active, (1, 0));
+    ws.select(dock);
+    ws.search("");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while ws.results.is_none() && Instant::now() < deadline {
+        ws.tick();
+        std::thread::yield_now();
+    }
+    let (_, rows) = ws.results.as_ref().unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>(),
+        ["scheduled", "FAQ reply"]
+    );
+}
+
+#[test]
 fn timer_is_cancelled_on_part_and_disconnect() {
     let (mut ws, _runtime) = offline_workspace();
     let (events, _commands) = attach_local_link(&mut ws);

@@ -1027,7 +1027,11 @@ impl Workspace {
                 .try_send(NetCmd::Send(raw))
                 .map_err(|_| "Unable to queue message; try again")?;
         }
-        link.session.echo(wire, Some(b));
+        let added = link.session.echo(wire, Some(b));
+        // Skip Lab's message counter and never feed automated replies back to apps.
+        if n != 0 {
+            self.record(n, added, false);
+        }
         self.revision += 1;
         Ok(())
     }
