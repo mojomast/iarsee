@@ -1,4 +1,4 @@
-# Apps and plugins in iarsee 0.1.2
+# Apps and plugins in iarsee 0.1.3
 
 Start iarsee from the project root or extracted portable folder. It scans
 `plugins/<id>/plugin.toml` with all plugins disabled. Use `/demos` for examples
@@ -12,8 +12,10 @@ apps and expires their grants; review and enable them again. For development,
 launch with `--watch-plugins` to rescan after changes to `.toml`, `.wat`,
 `.wasm`, `.exe` or `.key` files under `plugins/`. The watcher is off by
 default, and its rescans also expire grants without restarting apps.
-Unsigned developer folders are supported. Install signed releases through the
-[local package CLI](../PACKAGES.md) with an explicit publisher key; the manager
+Unsigned developer folders are supported. Browse signed local releases in
+`/catalog` or use the [package CLI](../PACKAGES.md). Maple is an optional
+signed example with a dedicated demo key. For other publishers, verify the
+full key independently before installing. The manager
 labels verified publishers. Signing grants neither channel access nor native
 launch approval.
 
@@ -132,8 +134,10 @@ gap count; there is no replay. `/plugin` reports missed events and why an
 app stopped. A successful restart clears the error. Wasm v3 components
 have a 4 MiB file limit, one linear memory up to 16 MiB and two million fuel
 units for instantiation and per call. All Wasm versions use an empty linker
-(no WASI or host imports) and a separate Windows helper per enabled plugin.
-Each helper has a one-process, 512 MiB kill-on-close job, with ten seconds
+(no WASI or host imports) and a separate helper per enabled plugin.
+Windows uses a one-process, 512 MiB kill-on-close job. See
+[Unix workers and native launchers](../UNIX-WORKERS.md) for Linux and macOS
+resource and teardown policies. All platforms allow ten seconds
 for startup and three seconds per event. Invalid replies, timeouts and traps
 stop the app.
 See the [security rationale and test plan](../PLUGIN-RESEARCH.md).

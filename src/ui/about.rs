@@ -489,7 +489,7 @@ impl Iarsee {
                     .child(dot(tone))
                     .child(tag(status, tone))
                     .child(div().w(px(1.)).h(px(12.)).bg(rgb(BORDER)))
-                    .child(tag("IARSEE / RELEASE REEL", PAPER))
+                    .child(tag("iarsee / RELEASE REEL", PAPER))
                     .child(div().flex_1())
                     .child(tag("VERMONT", LILAC))
                     .child(self.display(format!("V{}", crate::VERSION), GOLD, 13.)),

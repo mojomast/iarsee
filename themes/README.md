@@ -1,6 +1,8 @@
 # Theme packs
 
-Place a JSON file in `./themes` relative to the application's working directory.
+In a Windows portable folder, place a JSON file in `./themes`. On Linux use
+`${XDG_CONFIG_HOME:-$HOME/.config}/iarsee/themes`; on macOS use
+`~/Library/Application Support/iarsee/themes`.
 Themes are selected by their declared `name`, not their filename. The embedded
 themes are Vermont (the default), Orbit, Ember, Aurora, Graphite, and Paper. A local theme replaces an
 embedded theme with the same name; local names must be unique, ignoring case.
@@ -67,7 +69,7 @@ cycles are errors. Even unused color tokens are validated. Inheritance and
 reference chains are limited to 64 levels. A parent must exist, and a local
 theme that replaces an embedded name cannot extend that same name.
 
-Only files directly in `./themes` with a `.json` extension are loaded. A
+Only files directly in a theme directory with a `.json` extension are loaded. A
 malformed or duplicate local pack can prevent theme loading; the name list
 falls back to embedded themes if the local directory cannot be read or parsed.
 Packs are data only: they cannot define arbitrary UI properties, fonts, images,

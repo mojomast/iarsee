@@ -22,41 +22,15 @@ trap 'rm -rf -- "$STAGE"' EXIT
 
 # Generate notices for the host (including Tailcat), SDK examples and Beacon.
 NOTICES="$STAGE/NOTICES.txt"
-python3 - "$NOTICES" <<'PY'
-import json
+python3 - "$STAGE" <<'PY'
 from pathlib import Path
 import subprocess
 import sys
+from package_macos import generate_notices
 
-out = Path(sys.argv[1])
-lines = [
-    "iarsee — Third-Party Dependency Notices (Linux)",
-    "================================================",
-    "",
-    "Fonts:",
-    "- Geist (SIL Open Font License 1.1; see OFL.txt)",
-    "- iarsee Pixel & iarsee Display (project fonts)",
-    "",
-]
-for label, manifest in [
-    ("iarsee (main binary)", "Cargo.toml"),
-    ("iarsee-sdk (poll, spark)", "sdk/Cargo.toml"),
-    ("Beacon", "sdk/beacon/Cargo.toml"),
-]:
-    metadata = json.loads(subprocess.check_output(
-        ["cargo", "metadata", "--locked", "--format-version", "1", "--manifest-path", manifest],
-        encoding="utf-8",
-    ))
-    packages = sorted({
-        (p["name"], p["version"], p.get("license") or "SEE CRATE", p.get("repository") or "")
-        for p in metadata["packages"]
-    })
-    lines.append(f"## {label} ({len(packages)} packages)")
-    for name, version, license_name, repository in packages:
-        suffix = f"  {repository}" if repository else ""
-        lines.append(f"- {name} {version} ({license_name}){suffix}")
-    lines.append("")
-out.write_text("\n".join(lines), encoding="utf-8")
+info = subprocess.check_output(["rustc", "-vV"], encoding="utf-8")
+host = next(line.removeprefix("host: ") for line in info.splitlines() if line.startswith("host: "))
+generate_notices(Path(sys.argv[1]), "Linux", [host])
 PY
 
 # Change only the top-level native component in the copied manifest. Fail if

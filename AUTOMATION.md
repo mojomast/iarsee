@@ -4,14 +4,15 @@ Automation commands are typed locally. Incoming IRC content never invokes
 commands, timers, aliases, or arbitrary script text. Explicitly registered
 local handlers can react to eligible channel chat as described below. Separately, a plugin with an
 explicit `channel.reply` grant can send a rate-limited response to a matching
-channel request; see the FAQ example in the [main guide](GUIDE.md#aliases-and-apps).
+channel request; see the FAQ example in the [main guide](GUIDE.md#aliases-scripts-and-apps).
 
 - `/highlight add <text>`, `/highlight remove <text>`, `/highlight list`:
   case-insensitive substring highlights.
 - `/ignore add <nick-pattern>`, `/ignore remove <nick-pattern>`, `/ignore list`:
   ASCII case-insensitive nickname patterns with `*` and `?`. Only PRIVMSG and
   NOTICE are filtered; protocol and membership events are never filtered.
-- `/notify on|off`: enable or disable Windows taskbar flashing for new highlights.
+- `/notify on|off`: toggle Windows taskbar flashing or generic desktop
+  notifications on Linux and macOS for new highlights.
 - `/popup on|off message|mention|copy|whois|kick|voice|op`: choose existing
   nickname menu entries. Moderation entries prepare a draft for review.
 - `/timer add <seconds> <plain message>`: schedule one channel message in the

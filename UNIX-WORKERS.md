@@ -5,18 +5,9 @@ Keep the `wasm_worker::maybe_run()` dispatch before desktop initialization
 on all platforms, including inside the macOS bundle. The worker needs neither
 a display nor a staged copy of the component on disk.
 
-## Integration
-
-- `Cargo.toml` needs `libc = "0.2"` in `[target.'cfg(unix)'.dependencies]`.
-- In `src/plugins.rs`, call `wasm_worker::configure_engine` before
-  `Engine::new(&config)` so all three worker protocol versions use a small
-  linear-memory reservation. The default multi-GiB Wasmtime reservations
-  exceed the Unix worker budget:
-
-  ```rust
-  #[cfg(unix)]
-  wasm_worker::configure_engine(&mut config);
-  ```
+`src/plugins.rs` calls `wasm_worker::configure_engine` before constructing
+the Wasmtime engine. This keeps linear-memory reservations within the Unix
+worker budget for all three protocol versions.
 
 ## Supervision
 
@@ -27,10 +18,10 @@ a display nor a staged copy of the component on disk.
 - On Linux and macOS, the helper applies hard resource limits before reading
   any stdin. It preserves stricter inherited limits. The budget is 60
   cumulative CPU seconds, 64 open file descriptors, no core dumps or regular
-  file writes, and 512 MiB of virtual address space on Linux. On macOS the 512 MiB budget is
-  added to its measured post-exec virtual size to account for the image and
-  dyld shared cache. These limits are per worker. Setup failure closes the
-  streams before the startup acknowledgement.
+  file writes, and 512 MiB of virtual address space on Linux. On macOS the
+  512 MiB budget is added to its measured post-exec virtual size to account for
+  the image and dyld shared cache. These limits are per worker. Setup failure
+  closes the streams before the startup acknowledgement.
 - Unix teardown sends `SIGKILL` to the worker's private process group
   before handing the direct child back to Tokio for reaping. Linux also
   sets `no_new_privs` and a parent-death signal before exec. On macOS an

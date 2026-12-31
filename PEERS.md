@@ -4,11 +4,17 @@
 
 The native Contacts panel in **iarsee 0.1.3 Vermont** opens one temporary, encrypted Tailcat session for two people who already trust each other. It uses `tailcat-rust` 0.2.2 and Tokio in the desktop host. Chat and files stay in this panel, separate from IRC and extensions. Closing a session discards its in-memory state; there is no peer history, offline delivery, or automatic session reconnect.
 
-1. Keep both clients open. Compare their full **public keys** in person or through an already authenticated, end-to-end encrypted channel. Each client has an in-memory key that changes when iarsee restarts. An IRC nick, account, or hostmask does not verify a key.
-2. The inviter enters the verified recipient key and explicitly starts an invitation. Share the resulting invitation through the same out-of-band channel. It contains a secret: keep it out of IRC, including direct messages, tags, bots, and scrollback. Both users must opt in before their client makes a network connection.
+1. Open `/peers` on both clients. Use **Copy my key** and compare the full **public keys** in person or through an already authenticated, end-to-end encrypted channel. Each client has an in-memory key that changes when iarsee restarts. An IRC nick, account, or hostmask does not verify a key.
+2. The inviter enters the verified recipient key and chooses **Create invitation** to connect to the relay. Share the resulting invitation through the same out-of-band channel. It contains a secret: keep it out of IRC, including direct messages, tags, bots, and scrollback.
 3. The recipient pastes the invitation into Contacts and compares the displayed host key with the key verified independently. Join only if they match. The inviter admits only the recipient key, and each side checks its authenticated peer before accepting any chat or files.
-4. After connecting, send chat or select a local file to offer. An offer shows a basename and byte count. To receive it, explicitly accept and select a destination. The recipient can decline without creating any file.
-5. **End** cancels a pending invitation or closes the active session. A session requires a fresh invitation each time; unused invitations last at most two minutes and a session lasts at most 30 minutes. A disconnected contact may take up to about 20 seconds to detect the loss of its peer. Ending cannot recall a file that has already been published to the selected path.
+4. After connecting, send chat or choose **Share a file** and enter a full local path. An offer shows a basename and byte count. To receive it, enter a new absolute path including the filename and choose **Accept and save**. The recipient can decline without creating any file.
+5. **End session** cancels a pending invitation or closes the active session. Escape hides the panel and keeps the session active. A session requires a fresh invitation each time; unused invitations last at most two minutes and a session lasts at most 30 minutes. A disconnected contact may take up to about 20 seconds to detect the loss of its peer. Ending cannot recall a file that has already been published to the selected path.
+
+![Trusted contacts before either side connects](docs/screenshots/peers.png)
+
+The IRC composer blocks the Vermont invitation marker to catch accidental
+pastes. Use the masked invitation field in Contacts. Clear the clipboard and
+its history after sharing; the operating system may keep copies.
 
 ### Limits and network behavior
 
@@ -17,7 +23,7 @@ The native Contacts panel in **iarsee 0.1.3 Vermont** opens one temporary, encry
 - The host validates frame sizes, filenames, offer IDs and exact byte counts. Incoming names are display text; they cannot choose a disk path. Vermont buffers accepted transfers within the file size limit. It stages the complete file in the selected directory, then publishes it with an atomic no-overwrite hard link and removes the staging entry. Select a local filesystem that supports hard links, such as NTFS. A process or system crash during publication may leave a `.iarsee-*.part` file in that directory. The recipient never automatically opens a file.
 - This is a private preview. The transport and file exchange have loopback-relay tests. Public-relay behavior, cross-NAT use, and the native interaction on two physical machines still need release verification.
 
-## What you can try in Genesis
+## Standalone peer demos from Genesis
 
 | Example | Implementation | What has been exercised |
 | --- | --- | --- |

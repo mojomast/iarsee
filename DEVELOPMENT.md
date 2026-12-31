@@ -50,6 +50,11 @@ Paths are relative to the [source tree](https://github.com/mojomast/iarsee).
 | Text and color | `src/ui/phosphor.rs`, `src/formatting.rs`, `src/theme.rs` | Font fallback, wrapping, selection and invalid theme edits. |
 | Persistence | `src/storage.rs` | Queue pressure, search scope and logging exclusions. |
 | Extensions | `src/plugins.rs`, `src/plugins/apps.rs`, `sdk/src/lib.rs` | Grant lifecycle, limits, gaps, failure isolation and draft review. |
+| Signed browser | `src/ui/catalog.rs`, `src/plugins/packages.rs` | Verify the key independently and recheck the reviewed bytes at install. |
+| Local routines | `src/automation.rs`, `src/workspace.rs` | Bound work per event, reject history and self echoes, revoke on leave. |
+| Detached windows | `src/ui/chat_window.rs` | Check connection identity and destination before sending. |
+| Contacts | `src/ui/contacts.rs`, `src/peers.rs`, `src/peers/session.rs` | Invitation expiry, identity checks, transfer consent and revocation. |
+| Desktop ports | `src/platform.rs`, `src/credentials.rs`, `src/plugins/launcher.rs` | [Native checklist](PORTING.md), [Linux](LINUX.md), [macOS](MACOS.md) and [worker supervision](UNIX-WORKERS.md). |
 
 ### Rendering method
 
@@ -90,8 +95,8 @@ stops all apps and requires fresh review. `/plugin reload` triggers it manually.
 
 ## Run checks
 
-From a source checkout on Windows with Rust MSVC, the C++ Build Tools and
-Windows SDK installed:
+From a source checkout on Windows with Rust MSVC, the C++ Build Tools,
+Windows SDK, CMake and NASM installed:
 
 ```powershell
 cargo fmt --check
@@ -105,6 +110,10 @@ cargo test --locked portable_examples_run_in_appcontainer_and_stop_on_drop -- --
 ```
 
 The host tests use scripted loopback IRC and injected session events.
+`cargo test --locked peers::tests` uses a private relay fixture for encrypted
+chat and transfer checks. It exercises wrong recipients, stale tokens,
+declines, destination collisions and revocation. Public-relay and physical
+device tests require two consenting testers. See [Contacts](PEERS.md).
 `src/workspace/tests.rs` drives Pulse with ordinary chat, a DM, a notice,
 batch-tagged history, a different channel and an action. It checks counts,
 the draft, the outbound queue and revocation on PART. The Spark tests
@@ -116,8 +125,8 @@ separately. Local relay tests leave Internet connectivity unverified.
 
 Use a clean checkout. The full package additionally needs Python 3.11+,
 `cargo-about`, CMake, NASM and `clang` on PATH. The packaging build uses
-Clang in MSVC mode to remap C diagnostic paths in Beacon's dependencies;
-the base client uses Rust MSVC. The Go demo ships as source. The following
+Clang in MSVC mode to remap C diagnostic paths in both the host and Beacon;
+both use AWS-LC and Tailcat. The Go demo ships as source. The following
 commands build the Windows binaries, gather dependency notices, and package
 tracked resources with an explicit list of executables. Fetching in advance
 lets `cargo-about` inspect all locked metadata offline.
@@ -131,22 +140,25 @@ cargo about generate --frozen --fail -o target/NOTICES.txt notices.hbs
 cargo about generate --frozen --fail -c about.toml -m sdk/Cargo.toml -o target/SDK-NOTICES.txt notices.hbs
 cargo about generate --frozen --fail -c about.toml -m sdk/beacon/Cargo.toml -o target/BEACON-NOTICES.txt notices.hbs
 python portable.py
-python -B verify_portable.py iarsee-0.1.2-Supernintendo-Chalmers.zip
+python -B verify_portable.py iarsee-0.1.3-Vermont-Windows-x64.zip
 ```
 
 Use `python portable.py --development` for a separate local
 `target/iarsee-windows-dev.zip` and checksum during development.
 The verifier compares every entry against the build outputs, runs all Wasm
-worker protocols and tests a signed install and update in a temporary folder.
+worker protocols, checks the signed Maple demo and tests a signed install,
+tamper rejection and update in a temporary folder.
 Inspect the archive and notices before publishing. Compare its SHA-256
-with `Get-FileHash .\iarsee-0.1.2-Supernintendo-Chalmers.zip`. The checksum verifies
+with `Get-FileHash .\iarsee-0.1.3-Vermont-Windows-x64.zip`. The checksum verifies
 file integrity; it does not identify the publisher.
 
 For a desktop smoke check on an interactive Windows session with Pillow and
 pywin32 installed, run:
 
 ```powershell
-python smoke.py --portable iarsee-0.1.2-Supernintendo-Chalmers.zip F1 RIGHT SPACE SPACE LEFT ESC /split /float /effects ESC /demos
+python smoke.py --portable iarsee-0.1.3-Vermont-Windows-x64.zip --behind F1 RIGHT SPACE SPACE LEFT ESC /split /float /effects ESC /demos
+python smoke.py --portable target/iarsee-windows-dev.zip --behind /catalog CLICK:503:405 CLICK:443:470 CHECK-MAPLE ESC '/demos maple'
+python smoke.py --portable target/iarsee-windows-dev.zip --behind /detach DETACHED 'Hello from the second window' 'TYPE:New draft' MAIN /next /prev /peers
 ```
 
 This extracts the ZIP under `target`, opens its own process, asserts Windows
@@ -162,7 +174,9 @@ Generated artwork and fonts are checked in. With Pillow, NumPy and SciPy,
 run `python assets/make_icon.py` before `python assets/make_genesis.py`.
 The first script draws the stacked logo, horizontal wordmark and multi-size
 icon. The second places the wordmark over the original Genesis landscape.
-Run `python assets/make_chalmers.py` to rebuild the 0.1.2 title card.
+Run `python assets/make_vermont.py` for the Vermont title card. The seasonal
+channel scenes are rendered by `src/landscape/vermont.rs`. The previous card
+can be rebuilt with `python assets/make_chalmers.py`.
 `src/ui/about.rs` renders the starfield, copper bars and looping release
 text, with a separate reader for reduced motion. The two type generators
 `assets/make_pixel.py` and `assets/make_display.py` use fontTools.

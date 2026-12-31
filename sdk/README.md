@@ -1,4 +1,4 @@
-# iarsee 0.1.2 native plugin SDK
+# Native plugin SDK for iarsee 0.1.3
 
 `iarsee-sdk` is a standalone Rust crate for native iarsee plugins. From a
 neighboring crate, add `iarsee-sdk = { path = "../sdk" }` to `[dependencies]`.
@@ -77,11 +77,14 @@ replies are dropped. The two directives are removed from the panel.
 
 ## Native launch modes
 
-Pass one flag and an exact absolute `.exe` path per app, then review its
+Pass one flag and the exact absolute path per app, then review its
 runtime, file SHA-256, and any channel grant in `/plugin` or `/demos`.
 Approval is for this host launch; a [signed package](../PACKAGES.md) still
 requires the flag and review. The host checks the executable again before
-launch. It does not verify adjacent DLLs.
+launch. It does not verify adjacent libraries. Use a `.exe` component on
+Windows and an extensionless executable on [Linux](../LINUX.md) or
+[macOS](../MACOS.md). See [Unix launch modes](../UNIX-WORKERS.md) for
+bubblewrap and Seatbelt requirements.
 
 | Flag | Windows boundary | Job limits |
 | --- | --- | --- |

@@ -73,7 +73,7 @@ ARCH_TARGETS = {
 
 
 def collect_crate_notices(manifest: Path, targets: list) -> list:
-    """Resolve macOS dependency metadata and full license texts offline via `cargo metadata`."""
+    """Resolve dependency metadata and available license texts offline for each target."""
     packages = []
     seen = set()
     for target in targets:
@@ -90,7 +90,7 @@ def collect_crate_notices(manifest: Path, targets: list) -> list:
                 "--manifest-path",
                 str(manifest),
             ],
-            text=True,
+            encoding="utf-8",
         )
         meta = json.loads(raw)
         for pkg in sorted(meta.get("packages", []), key=lambda p: (p["name"].lower(), p["version"])):
@@ -181,11 +181,10 @@ def build_spdx_texts(all_crates: dict) -> dict:
     return spdx_texts
 
 
-def generate_notices(resources_dir: Path, arch: str) -> None:
-    """Generate third-party dependency notices with full license texts for macOS targets."""
-    targets = ARCH_TARGETS[arch]
+def generate_notices(resources_dir: Path, platform: str, targets: list[str]) -> None:
+    """Include crate license files and attribution in both Unix packages."""
     lines = [
-        f"iarsee {VERSION} ({CODENAME}) for macOS ({arch}) — Third-Party Dependency Notices",
+        f"iarsee {VERSION} ({CODENAME}) for {platform} — Third-Party Dependency Notices",
         "=" * 74,
         "",
         "Fonts:",
@@ -207,8 +206,6 @@ def generate_notices(resources_dir: Path, arch: str) -> None:
 
     all_crates = {}
     for manifest in (Path("Cargo.toml"), Path("sdk/Cargo.toml"), Path("sdk/beacon/Cargo.toml")):
-        if not manifest.is_file():
-            continue
         for name, ver, expr, authors, repo, files in collect_crate_notices(manifest, targets):
             all_crates.setdefault((name, ver), (expr, authors, repo, files))
 
@@ -455,7 +452,7 @@ def main() -> None:
         (plugin_dir / "plugin.toml").write_text(manifest_text, encoding="utf-8")
 
     # Dependency notices
-    generate_notices(resources_dir, args.arch)
+    generate_notices(resources_dir, f"macOS ({args.arch})", ARCH_TARGETS[args.arch])
 
     # Structural preflight is not a substitute for native execution and signing checks.
     from check_desktop import check

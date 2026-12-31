@@ -1,8 +1,10 @@
-# Using iarsee 0.1.2 on Windows
+# Using iarsee 0.1.3 · Vermont
 
-iarsee is a Windows-first IRC client with a command-driven workspace.
+iarsee is a desktop IRC client with a command-driven workspace.
 It starts in an offline sample workspace, iarsee Lab; it does not connect to a
-network or enable plugins on startup.
+network or enable plugins on startup. This guide uses Windows shortcuts.
+See [Linux](LINUX.md) and [macOS](MACOS.md) for native builds and paths.
+On macOS use Command for the main shortcuts, including `⌘K`, `⌘N` and `⌘,`.
 
 Open `/start` or **iarsee → Getting started** for the in-app introduction.
 Press **F1**, enter `/about`, or choose **iarsee → About iarsee** for the
@@ -13,16 +15,17 @@ Escape or **Close** returns to chat.
 
 ## Build and run on Windows
 
-Install Rust with the MSVC toolchain and the Visual Studio C++ build tools.
+Install Rust 1.100.1 or newer with the MSVC toolchain, Visual Studio C++ build
+tools, Windows SDK, CMake and NASM.
 From the workspace root in PowerShell:
 
 ```powershell
-cargo build --release
+cargo build --locked --release
 .\target\release\iarsee.exe
 ```
 
 For the portable preview, extract the entire ZIP to a writable folder and
-open `iarsee.exe` alongside the `themes` and `plugins` directories. Use that
+open `iarsee.exe` alongside the `themes`, `plugins` and `catalog` directories. Use that
 folder as the working directory when launching from a shortcut. iarsee
 creates `data\iarsee.sqlite3` relative to the working directory for preferences
 and optional history; the folder must be writable.
@@ -56,6 +59,9 @@ Escape closes a panel. Use `/float` to float or dock the second conversation,
 drag its top bar to move it, and drag its bottom-right corner to resize it.
 Select a pane's channel header to direct the composer to that pane.
 `/layout` toggles optional workspace restoration; see [layout](LAYOUT.md).
+For a separate native window, use `/detach`. Its composer sends one line
+or a `/me` action to the channel or query in the title. Switch tabs in the
+main window without moving the detached draft. See [chat windows](CHAT-WINDOWS.md).
 
 ## Profiles and nickname actions
 
@@ -68,10 +74,10 @@ Select a pane's channel header to direct the composer to that pane.
 - The database stores up to 32 profiles with server, port, TLS, nickname,
   optional account name and up to 16 channels each. Saving the same host,
   port and nick updates the entry. **Forget… → Remove** removes it from the
-  list and deletes its matching Windows login. Existing connections and chat
+  list and deletes its matching saved login. Existing connections and chat
   logs are unaffected. Protect the
   database: profiles are readable locally. Passwords are session-only unless
-  you explicitly save a login in Windows Credential Manager. See
+  you explicitly save a login in the system credential store. See
   [saved SASL logins](CREDENTIALS.md).
 - **Nickname actions:** Right-click a member or a chat nickname in the active
   pane to start a query, append a mention, copy a name or request WHOIS.
@@ -98,11 +104,37 @@ Turning off logging stops new writes; it does not erase existing history.
 `/clear` clears the current display. `/close` hides the conversation; use
 `/part` when you intend to leave the channel.
 
-## Aliases and apps
+## Trusted contacts
+
+`/peers` opens a separate, experimental Tailcat conversation. Both people
+use **Copy my key** and compare keys over an authenticated channel outside
+IRC. One chooses **Invite a contact**; the other chooses **Join privately**,
+inspects the invitation and verifies the host key before connecting.
+Invitations expire after two minutes. Clear the clipboard and its history.
+
+**Share a file** offers a local file up to 16 MiB. Enter the full path. The
+recipient chooses **Decline** or supplies a new filename and chooses **Accept
+and save**. Use a filesystem with hard links. Closing the panel keeps a
+session active; choose **End session** to stop it. Sessions last at most
+30 minutes. See [relay privacy and testing limits](PEERS.md).
+
+## Aliases, scripts and apps
 
 In the Lab try `/alias wave /me waves to $1`, then `/wave fern`. Aliases,
 highlights, ignore rules, manual timers and local text operations are covered
 in [automation](AUTOMATION.md).
+
+For a local counter, enter `/script on bell contains kettle => inc %tea`
+in a Lab channel, then `/script test kettle` and `/script get %tea`.
+Remove it with `/script off bell`. The test updates real session counters
+without sending anything. See [routines and conditions](AUTOMATION.md#local-scripting).
+
+Open the [plugin browser](docs/screenshots/catalog.png) with `/catalog`.
+Select **Maple tea break**, review its key and channel access, then choose
+**Install / update**. This stops running apps and expires grants. In `#lounge`,
+enter `/demos maple`, approve access, choose **Open** and then **Dock**.
+Send `!maple tea` or `!maple cider` to [see the tally](docs/screenshots/maple.png).
+For any other publisher, verify the full key independently before installing.
 
 `/demos` browses examples, `/plugin` manages packages and grants, and
 `/app id` opens an enabled app. Try `/demos studio` in **#lounge**, review its
@@ -125,8 +157,8 @@ stops all apps and expires previous grants. Review each app before enabling
 it again. `/reload` refreshes the current theme.
 
 `/plugin disable <id>` stops one app. Native apps require explicit executable
-approval. `--isolated-app` launches a compatible app in Windows AppContainer;
-`--native-app` grants your full Windows user privileges. See the
+approval. `--isolated-app` requires Windows AppContainer, Linux bubblewrap
+or macOS Seatbelt; `--native-app` grants your full user privileges. See the
 [plugin walkthrough](plugins/README.md), [signed packages](PACKAGES.md)
 and [widgets](WIDGETS.md).
 
@@ -134,12 +166,15 @@ and [widgets](WIDGETS.md).
 
 Open `/effects` to switch between Phosphor, Hybrid and Smooth. Customize pixel
 labels, chat, controls, lighting, scanlines, header artwork and motion independently.
-The About reel respects the motion switch and Windows reduced motion.
+The About reel and Vermont scenery respect the motion switch and system
+reduced motion. Scenery pauses in the background. The header is hidden in
+narrow panes. Use `/theme Vermont` to try the new look with a saved profile.
 Use `/theme` to choose a palette, `/theme Ember` to switch directly and
 `/reload` after editing a pack. See [theme inheritance and validation](themes/README.md).
 
 The app embeds iarsee Pixel and iarsee Display, two icon sets, 12 nickname
-sprites and four illustrated channel headers. Short plain ASCII chat uses a
+sprites and [five seasonal landscapes](docs/screenshots/landscapes.png) alongside
+the classic headers. Short plain ASCII chat uses a
 device-pixel glyph atlas by default. Wrapped, styled or multilingual text uses
 native shaping. Geist is bundled under the [SIL Open Font License](assets/OFL.txt).
 The portable version requires no system font installation.
@@ -148,7 +183,9 @@ The portable version requires no system font installation.
 
 [Getting started](docs/screenshots/welcome.png) · [Credits](docs/screenshots/credits.png) · [Plugin manager](docs/screenshots/plugins.png)
 
-![Chalmers About reel](docs/screenshots/chalmers.png)
+![Vermont About reel](docs/screenshots/vermont.png)
+
+[Themes](docs/screenshots/themes.png) · [Detached chat](docs/screenshots/detached.png) · [Local scripting](docs/screenshots/scripting.png) · [Trusted contacts](docs/screenshots/peers.png)
 
 ![Signal Studio](docs/screenshots/studio.png)
 
@@ -156,11 +193,11 @@ The portable version requires no system font installation.
 
 ![Channel manager](docs/screenshots/channel.png)
 
-[Genesis](docs/screenshots/genesis.png) shows the original 0.1.0 preview.
+Earlier previews: [Genesis](docs/screenshots/genesis.png) and [Supernintendo Chalmers](docs/screenshots/chalmers.png).
 
 ## More guides
 
 - [Layout and restoration](LAYOUT.md) · [Saved SASL logins](CREDENTIALS.md)
 - [Automation](AUTOMATION.md) · [Channel manager](CHANNELS.md)
 - [Signed local packages](PACKAGES.md) · [App widgets](WIDGETS.md)
-- [Plugins](plugins/README.md) · [Optional peer experiments](PEERS.md)
+- [Plugins](plugins/README.md) · [Trusted contacts and peer experiments](PEERS.md)

@@ -1,4 +1,4 @@
-# App panel widgets in iarsee 0.1.2
+# App panel widgets in iarsee 0.1.3
 
 Apps can return compact declarative widgets in their normal panel text. The
 host renders them with its own theme and controls. Widgets carry no HTML,

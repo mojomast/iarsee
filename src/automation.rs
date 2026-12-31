@@ -644,7 +644,7 @@ pub fn notify_desktop() {
                     "--app-name=iarsee",
                     "--icon=iarsee",
                     "--",
-                    "Iarsee",
+                    "iarsee",
                     "New activity",
                 ])
                 .stdin(Stdio::null())
@@ -666,7 +666,7 @@ pub fn notify_desktop() {
                         "iarsee",
                         "0",
                         "iarsee",
-                        "Iarsee",
+                        "iarsee",
                         "New activity",
                         "[]",
                         "{}",
@@ -690,7 +690,7 @@ pub fn notify_desktop() {
             let _ = Command::new("/usr/bin/osascript")
                 .args([
                     "-e",
-                    "display notification \"New activity\" with title \"Iarsee\"",
+                    "display notification \"New activity\" with title \"iarsee\"",
                 ])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())

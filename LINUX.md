@@ -1,12 +1,13 @@
 # iarsee on Linux (`0.1.3 — Vermont`)
 
-iarsee runs natively on Linux using Rust, GPUI Kit with X11 and Wayland
+The Linux port targets X11 and Wayland using Rust, GPUI Kit with both display
 backends, Wasmtime, and bundled SQLite. Vermont includes six themes, a
 local plugin catalog, and a separate [Tailcat Contacts panel](PEERS.md).
 
 ## Installation
 
-Examples below use `x86_64` release filenames. The Debian package declares
+These commands assume a locally built or verified Vermont package. Examples
+use `x86_64` release filenames. The Debian package declares
 the corresponding Debian architecture (`amd64`).
 
 ```bash
@@ -35,7 +36,7 @@ For Debian 12 or Ubuntu 24.04 and later:
 ```bash
 sudo apt install build-essential cmake pkg-config \
   libfontconfig1-dev libx11-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev \
-  libwayland-dev libegl-dev libvulkan-dev
+  libwayland-dev libegl-dev libvulkan-dev libasound2-dev
 ```
 
 The application itself builds `tailcat-rust` and AWS-LC for Contacts and TLS.
@@ -64,6 +65,10 @@ prefix before writing a `.tar.gz` and `.deb` to `dist/linux/`. It also builds an
 `.AppImage` if `appimagetool` is in `PATH` or `APPIMAGETOOL` points to its
 executable. `SHA256SUMS.txt` covers the files produced by that run. Set
 `SKIP_BUILD=1` to package release binaries already built by `build.sh`.
+Build on the target Linux architecture. The packager uses the host triple
+and offline, locked Cargo metadata to collect available license texts for
+the client, SDK examples and Beacon. Review `NOTICES.txt` before distribution,
+especially entries with only an SPDX declaration.
 
 To recheck an extracted tarball or a Debian package's extracted `usr/`
 directory from the source checkout:
@@ -112,11 +117,10 @@ manifest to a stable location, such as
 mount path can change between launches.
 
 Source manifests target Windows `.exe` files. Packaging rewrites the copies
-for Linux to name extensionless ELF programs. Duet is supplied as source
-only; its staged manifest names `duet`, so use that filename if building
-the experiment on Linux.
+for Linux to name extensionless ELF programs. Duet is a separate source
+experiment. This branch ships its Windows helper sources only.
 
-## Screenshots & display notes
+## Windows reference screenshots and Linux display notes
 
 - [Workspace](docs/screenshots/workspace.png)
 - [Channel manager](docs/screenshots/channel.png)

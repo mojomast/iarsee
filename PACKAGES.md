@@ -12,8 +12,9 @@ Open `/catalog` or **iarsee → Plugin browser**, enter a local folder containin
 signed package, and select **Refresh**. Select an entry to inspect its runtime,
 requested permissions, claimed publisher and installed state. Invalid folders
 are reported and skipped. The catalog never downloads packages.
-The default is `catalog/` in iarsee's working directory; for example, a
-package can be placed in `catalog/maple/`. You can enter another local folder.
+The Windows portable default is `catalog/` in iarsee's working directory.
+Linux and macOS also look in their packaged resources. Signed installs go into
+the writable plugin directory. On Unix, bundled package IDs are reserved.
 
 **Try Maple.** Select **Maple tea break**. iarsee compares its signed publisher
 with a dedicated demo key embedded in the executable. Choose **Install / update**,
@@ -25,6 +26,8 @@ counts, including repeats, up to nine per choice. **Close** stops the vote and
 The built-in demo key is `caaSP0FeG17HSX11i8xH9wofHz6x5bdZzBlYIgTEX08=`.
 The temporary private key was discarded; this is a single demonstration
 package. Use your own independently verified key for development and updates.
+
+![Maple publisher and channel permission review](docs/screenshots/maple-review.png)
 
 The key inside a package is only a claim: obtain the full publisher public key
 independently through a trusted channel, compare it with the displayed claim,
@@ -68,8 +71,8 @@ package whose files were edited must be signed again and installed with its
 pinned publisher key. Use a separate unsigned ID for local development.
 
 Publisher verification does not enable an app or grant channel access.
-A signed native `.exe` still needs an absolute path at host launch via
-`--isolated-app` (Windows AppContainer) or `--native-app` (full user access),
+A signed native program still needs an absolute path at host launch via
+`--isolated-app` (AppContainer, bubblewrap or Seatbelt) or `--native-app` (full user access),
 followed by review. See the [launcher limits](sdk/README.md#native-launch-modes).
 
 ## Publish a folder

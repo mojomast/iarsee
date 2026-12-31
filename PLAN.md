@@ -1,6 +1,6 @@
 # iarsee roadmap
 
-This roadmap covers the Windows x64 previews. The order reflects priorities, with
+This roadmap covers the desktop previews. The order reflects priorities, with
 acceptance criteria for deciding when a feature is ready. There are no
 committed dates for later milestones.
 
@@ -32,6 +32,18 @@ for the tests and packaging process.
   executable approval, signed local installs and updates, reload with revocation
   and missed-event diagnostics. See [security decisions](PLUGIN-RESEARCH.md).
 
+## 0.1.3 · Vermont
+
+- [Signed local catalog](PACKAGES.md) with permission review, pinned updates
+  and Maple, a separately installable Wasm vote.
+- [Channel scripts](AUTOMATION.md) with counters, conditional routines and
+  synthetic Lab events. Scripts emit local notices only.
+- [Detached conversations](CHAT-WINDOWS.md) with independent drafts and scrolling.
+- [Trusted contacts](PEERS.md) with temporary encrypted chat and file offers.
+- [Vermont](themes/README.md) with five seasonal scenes and a new release reel.
+- [Linux and macOS integration](PORTING.md): platform storage, native menus,
+  notifications, worker supervision, build scripts and staging checks.
+
 ## Next · everyday use
 
 | Work | What would demonstrate readiness |
@@ -53,8 +65,8 @@ for the tests and packaging process.
 3. **Classic workflows.** Track `.mrc` commands, identifiers, events and timers
    against fixtures individually. Require explicit consent for executing a
    script. Existing aliases cover a small subset of these use cases.
-4. **More windows.** Explore detached conversations and additional chat tiles
-   alongside the existing app windows.
+4. **More windows.** Test cross-monitor scaling and text selection. Consider
+   opt-in restoration of detached conversations after manual reconnect.
 
 The [extension research](PLUGIN-RESEARCH.md) explains the API tradeoffs.
 A public package catalog depends on provenance, updates and rollback.
@@ -65,7 +77,7 @@ Beacon exercises a private loopback relay in Rust. Duet exchanges a pair of
 signal lights through an explicitly started Go helper. Neither grants a
 general network capability to a Wasm app.
 
-Before a built-in peer service, verify mutual device identity, expiry, visible
+Before expanding the experimental peer service, verify mutual device identity, expiry, visible
 connection status and immediate revocation across two Windows machines. Test
 LAN, independent NATs, blocked UDP, relay outages and changed keys. Require a
 security review before widening access. See [peer design and risks](PEERS.md).
