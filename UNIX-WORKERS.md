@@ -7,7 +7,9 @@ a display nor a staged copy of the component on disk.
 
 `src/plugins.rs` calls `wasm_worker::configure_engine` before constructing
 the Wasmtime engine. This keeps linear-memory reservations within the Unix
-worker budget for all three protocol versions.
+worker budget for all three protocol versions. Linux workers initialize guest
+memory directly. Wasmtime's default copy-on-write image can require writing
+to a `memfd`, which Linux counts against the zero file-size limit.
 
 ## Supervision
 

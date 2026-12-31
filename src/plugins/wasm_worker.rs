@@ -39,6 +39,10 @@ pub(crate) fn maybe_run() -> bool {
 
 #[cfg(unix)]
 pub(super) fn configure_engine(config: &mut wasmtime::Config) {
+    // Linux counts Wasmtime's copy-on-write memfd image against RLIMIT_FSIZE.
+    // Initialize guest memory directly so workers can keep a zero file limit.
+    #[cfg(target_os = "linux")]
+    config.memory_init_cow(false);
     // Wasmtime's default 4 GiB reservation and 2 GiB growth reservation
     // cannot fit our address-space budget. Leave guard pages, fuel and
     // StoreLimits intact.
