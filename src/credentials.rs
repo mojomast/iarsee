@@ -198,29 +198,18 @@ mod platform {
             return Ok(());
         }
         let name = target(profile)?;
-        let lookup = secret_tool()
-            .args(["lookup", "service", "iarsee", "target", &name])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output();
-        match lookup {
-            // No saved secret exists (or secret-tool is not installed, so none could be stored).
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(_) => return Err(LINUX_ERROR.into()),
-            Ok(out) if !out.status.success() || out.stdout.is_empty() => return Ok(()),
-            Ok(_) => {}
-        }
-        let status = secret_tool()
+        match secret_tool()
             .args(["clear", "service", "iarsee", "target", &name])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
-            .map_err(|_| LINUX_ERROR.to_string())?;
-        if !status.success() {
-            return Err(LINUX_ERROR.into());
+        {
+            Ok(status) if status.success() => Ok(()),
+            // If secret-tool is not installed, no Secret Service login could have been saved.
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            _ => Err(LINUX_ERROR.into()),
         }
-        Ok(())
     }
 }
 
