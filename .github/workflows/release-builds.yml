@@ -138,9 +138,9 @@ jobs:
           python3 package_macos.py --arch universal
           (cd dist/macos && shasum -a 256 -c iarsee-0.1.4-Ritz-macos-universal-SHA256SUMS.txt)
           codesign --verify --deep --strict --verbose=2 dist/macos/iarsee.app
-          lipo -verify_arch arm64 x86_64 dist/macos/iarsee.app/Contents/MacOS/iarsee
+          lipo dist/macos/iarsee.app/Contents/MacOS/iarsee -verify_arch arm64 x86_64
           for app in poll spark beacon; do
-            lipo -verify_arch arm64 x86_64 "dist/macos/iarsee.app/Contents/Resources/plugins/$app/$app"
+            lipo "dist/macos/iarsee.app/Contents/Resources/plugins/$app/$app" -verify_arch arm64 x86_64
           done
       - name: Exercise signed packages and Wasm natively
         run: |
