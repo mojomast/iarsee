@@ -193,6 +193,16 @@ mod platform {
         Ok(trimmed.to_owned())
     }
 
+    pub(super) fn classify_clear_output(code: Option<i32>, stderr: &[u8]) -> Result<(), String> {
+        match code {
+            Some(0) => Ok(()),
+            // libsecret's `secret-tool clear` exits 1 with empty stderr when no item matched,
+            // and prints a diagnostic to stderr on Secret Service / D-Bus errors.
+            Some(1) if stderr.is_empty() => Ok(()),
+            _ => Err(LINUX_ERROR.into()),
+        }
+    }
+
     pub fn forget(profile: &Profile) -> Result<(), String> {
         if !profile.tls {
             return Ok(());
@@ -202,13 +212,12 @@ mod platform {
             .args(["clear", "service", "iarsee", "target", &name])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
+            .output()
         {
-            Ok(status) if status.success() => Ok(()),
+            Ok(out) => classify_clear_output(out.status.code(), &out.stderr),
             // If secret-tool is not installed, no Secret Service login could have been saved.
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            _ => Err(LINUX_ERROR.into()),
+            Err(_) => Err(LINUX_ERROR.into()),
         }
     }
 }
@@ -282,5 +291,18 @@ mod tests {
         let key = target(&p).unwrap();
         p.account = p.nick.clone();
         assert_eq!(key, target(&p).unwrap());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_clear_distinguishes_missing_entry_from_keyring_error() {
+        assert!(platform::classify_clear_output(Some(0), b"").is_ok());
+        assert!(platform::classify_clear_output(Some(1), b"").is_ok());
+        assert!(
+            platform::classify_clear_output(Some(1), b"secret-tool: Cannot autolaunch D-Bus\n")
+                .is_err()
+        );
+        assert!(platform::classify_clear_output(Some(2), b"").is_err());
+        assert!(platform::classify_clear_output(None, b"").is_err());
     }
 }
