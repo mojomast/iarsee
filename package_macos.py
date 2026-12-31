@@ -117,7 +117,9 @@ def collect_crate_notices(manifest: Path, targets: list) -> list:
                             continue
                         if text:
                             license_files.append((child.name, text))
-            packages.append((pkg["name"], pkg["version"], license_expr, license_files))
+            authors = pkg.get("authors") or []
+            repository = pkg.get("repository") or ""
+            packages.append((pkg["name"], pkg["version"], license_expr, authors, repository, license_files))
     return packages
 
 
@@ -127,8 +129,25 @@ def extract_spdx_ids(expr: str) -> list:
     return [p.strip() for p in parts if p.strip()]
 
 
+def strip_copyright_header(text: str) -> str:
+    """Remove crate-specific Copyright lines so shared SPDX license texts stay generic."""
+    out = []
+    skipping_header = True
+    for line in text.splitlines():
+        stripped = line.strip()
+        if skipping_header and (
+            stripped.lower().startswith("copyright")
+            or stripped.lower().startswith("the mit license")
+            or stripped == ""
+        ):
+            continue
+        skipping_header = False
+        out.append(line)
+    return "\n".join(out).strip() or text.strip()
+
+
 def build_spdx_texts(all_crates: dict) -> dict:
-    """Collect canonical full license texts from crates that ship matching LICENSE files."""
+    """Collect generic full license texts from crates that ship matching LICENSE files."""
     spdx_texts = {}
     filename_map = {
         "APACHE": "Apache-2.0",
@@ -140,17 +159,17 @@ def build_spdx_texts(all_crates: dict) -> dict:
         "MPL": "MPL-2.0",
         "UNICODE": "Unicode-3.0",
     }
-    for (_, _), (expr, files) in all_crates.items():
+    for (_, _), (expr, _, _, files) in all_crates.items():
         ids = extract_spdx_ids(expr)
         for fname, text in files:
             upper = fname.upper()
             matched = False
             for token, spdx_id in filename_map.items():
                 if token in upper and spdx_id in ids:
-                    spdx_texts.setdefault(spdx_id, text)
+                    spdx_texts.setdefault(spdx_id, strip_copyright_header(text))
                     matched = True
             if not matched and len(ids) == 1 and upper.startswith(("LICENSE", "LICENCE", "COPYING")):
-                spdx_texts.setdefault(ids[0], text)
+                spdx_texts.setdefault(ids[0], strip_copyright_header(text))
     return spdx_texts
 
 
@@ -182,8 +201,8 @@ def generate_notices(resources_dir: Path, arch: str) -> None:
     for manifest in (Path("Cargo.toml"), Path("sdk/Cargo.toml"), Path("sdk/beacon/Cargo.toml")):
         if not manifest.is_file():
             continue
-        for name, ver, expr, files in collect_crate_notices(manifest, targets):
-            all_crates.setdefault((name, ver), (expr, files))
+        for name, ver, expr, authors, repo, files in collect_crate_notices(manifest, targets):
+            all_crates.setdefault((name, ver), (expr, authors, repo, files))
 
     spdx_texts = build_spdx_texts(all_crates)
     referenced_spdx = set()
@@ -191,20 +210,26 @@ def generate_notices(resources_dir: Path, arch: str) -> None:
     lines.append("=" * 74)
     lines.append(f"Rust Crate Dependencies ({len(all_crates)} packages for {', '.join(targets)})")
     lines.append("=" * 74)
-    for (name, ver), (expr, files) in sorted(all_crates.items(), key=lambda kv: (kv[0][0].lower(), kv[0][1])):
+    for (name, ver), (expr, authors, repo, files) in sorted(
+        all_crates.items(), key=lambda kv: (kv[0][0].lower(), kv[0][1])
+    ):
         lines.append(f"\n--- {name} {ver} ({expr}) ---")
         if files:
             for fname, text in files:
                 lines.append(f"[{fname}]")
                 lines.append(text)
         else:
+            if authors:
+                lines.append(f"Authors: {', '.join(authors)}")
+            if repo:
+                lines.append(f"Repository: {repo}")
             ids = extract_spdx_ids(expr)
             linked = [sid for sid in ids if sid in spdx_texts]
             if linked:
                 referenced_spdx.update(linked)
                 refs = ", ".join(linked)
                 lines.append(
-                    f"Declared SPDX license: {expr}. Full license text included below under "
+                    f"Declared SPDX license: {expr}. Generic license text included below under "
                     f'"Standard SPDX License Texts" ({refs}).'
                 )
             else:
