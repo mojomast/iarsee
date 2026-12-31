@@ -1,0 +1,6 @@
+version = 2
+id = "tally"
+component = "tally.wat"
+permissions = []
+title = "Quick tally"
+actions = ["A", "B", "Reset"]

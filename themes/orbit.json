@@ -1,0 +1,9 @@
+{
+  "version": 1, "name": "Orbit",
+  "bg": "#0b0f19", "surface": "#111827", "raised": "#192334",
+  "border": "#2a374b", "text": "#f3f6fc", "muted": "#a1b0c5",
+  "accent": "#53ebc2", "secondary": "#a8b4ff", "danger": "#ff8192",
+  "warning": "#f3c879",
+  "nicks": ["#53ebc2", "#a8b4ff", "#f3c879", "#f29fb4", "#87c9ed", "#c8a7ed"],
+  "font_size": 14.0, "radius": 8.0, "motion_ms": 160
+}

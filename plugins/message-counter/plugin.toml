@@ -1,0 +1,4 @@
+version = 1
+id = "message-counter"
+component = "counter.wat"
+permissions = ["demo.channel-chat"]

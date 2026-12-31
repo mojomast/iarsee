@@ -1,0 +1,6 @@
+package iarsee:commands@1.0.0;
+
+/// Only explicit user arguments and declared action labels cross this boundary.
+world local-command {
+    export on-command: func(input: string) -> string;
+}

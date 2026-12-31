@@ -1,0 +1,8 @@
+{
+  "version": 1, "name": "Aurora", "extends": "Orbit",
+  "bg": "#101522", "surface": "#182033", "raised": "#222c42",
+  "border": "#34435c", "text": "#eef4ff", "muted": "#a7b6cf",
+  "accent": "#8adbcf", "secondary": "#c1aaff", "danger": "#fa91a5",
+  "warning": "#ebcb8b",
+  "nicks": ["#8adbcf", "#c1aaff", "#ebcb8b", "#f0a8c0", "#8bc5ee", "#b9d69b"]
+}

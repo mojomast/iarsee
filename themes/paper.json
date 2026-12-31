@@ -1,0 +1,8 @@
+{
+  "version": 1, "name": "Paper", "extends": "Orbit",
+  "bg": "#f2f3f2", "surface": "#ffffff", "raised": "#e9eeed",
+  "border": "#c8d2d0", "text": "#172c2c", "muted": "#526c6b",
+  "accent": "#087c69", "secondary": "#5259a3", "danger": "#b63849",
+  "warning": "#8a5a13",
+  "nicks": ["#087c69", "#5259a3", "#8a5a13", "#a23c60", "#236d96", "#75509a"]
+}

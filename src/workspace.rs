@@ -1,0 +1,520 @@
+use crate::{
+    commands, demo,
+    model::{Action, Buffer, Kind, Line, NetCmd, NetEvent, Server, Session},
+    network, plugins,
+    storage::{Reply, Store},
+    theme::{self, Theme},
+};
+use std::collections::{HashMap, HashSet};
+use tokio::{runtime::Handle, sync::mpsc};
+
+#[cfg(test)]
+mod tests;
+
+pub type Key = (usize, usize);
+
+pub struct Link {
+    pub session: Session,
+    tx: Option<mpsc::Sender<NetCmd>>,
+    rx: mpsc::Receiver<NetEvent>,
+    pub endpoint: String,
+    pub tls: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Appearance {
+    pub pixel_ui: bool,
+    pub pixel_chat: bool,
+    pub pixel_icons: bool,
+    pub glow: bool,
+    pub texture: bool,
+    pub motion: bool,
+    pub artwork: bool,
+}
+
+impl Default for Appearance {
+    fn default() -> Self {
+        Self {
+            pixel_ui: true,
+            pixel_chat: true,
+            pixel_icons: true,
+            glow: true,
+            texture: true,
+            motion: true,
+            artwork: true,
+        }
+    }
+}
+
+pub struct Workspace {
+    pub links: Vec<Link>,
+    pub active: Key,
+    pub other: Option<Key>,
+    pub hidden: HashSet<Key>,
+    pub members: bool,
+    pub compact: bool,
+    pub appearance: Appearance,
+    pub theme: Theme,
+    pub aliases: HashMap<String, String>,
+    pub alert: String,
+    pub results: Option<(String, Vec<Line>)>,
+    pub logging: bool,
+    pub plugins: plugins::Host,
+    store: Store,
+    runtime: Handle,
+    pub revision: u64,
+}
+
+impl Link {
+    pub fn running(&self) -> bool {
+        self.tx.as_ref().is_some_and(|tx| !tx.is_closed())
+    }
+}
+
+impl Workspace {
+    pub fn new(runtime: Handle) -> Self {
+        let store = Store::open("data/iarsee.sqlite3".into());
+        for key in [
+            "theme",
+            "members",
+            "aliases",
+            "logging",
+            "compact",
+            "appearance",
+        ] {
+            store.load(key);
+        }
+        Self {
+            links: vec![Link {
+                session: demo::session(),
+                tx: None,
+                rx: mpsc::channel(1).1,
+                endpoint: "iarsee Lab".to_string(),
+                tls: false,
+            }],
+            active: (0, 1),
+            other: None,
+            hidden: HashSet::new(),
+            members: true,
+            compact: true,
+            appearance: Appearance::default(),
+            theme: Theme::default(),
+            aliases: HashMap::new(),
+            alert: String::new(),
+            results: None,
+            logging: false,
+            plugins: plugins::Host::new(),
+            store,
+            runtime,
+            revision: 0,
+        }
+    }
+
+    pub fn buffer(&self, (n, b): Key) -> &Buffer {
+        &self.links[n].session.buffers[b]
+    }
+
+    pub fn select(&mut self, key: Key) {
+        if self.other == Some(key) {
+            self.other = Some(self.active);
+        }
+        self.active = key;
+        self.hidden.remove(&key);
+        let b = &mut self.links[key.0].session.buffers[key.1];
+        b.unread = 0;
+        b.mentions = 0;
+        self.revision += 1;
+    }
+
+    pub fn keys(&self) -> Vec<Key> {
+        self.links
+            .iter()
+            .enumerate()
+            .flat_map(|(n, l)| (0..l.session.buffers.len()).map(move |b| (n, b)))
+            .filter(|key| !self.hidden.contains(key))
+            .collect()
+    }
+
+    fn cycle(&mut self, forward: bool) {
+        let keys = self.keys();
+        let i = keys.iter().position(|&k| k == self.active).unwrap_or(0);
+        let step = if forward { 1 } else { keys.len() - 1 };
+        self.select(keys[(i + step) % keys.len()]);
+    }
+
+    pub fn split(&mut self) {
+        if self.other.take().is_none() {
+            self.other = self
+                .keys()
+                .into_iter()
+                .filter(|&k| k != self.active)
+                .min_by_key(|&(n, b)| (n != self.active.0, b == 0, b < self.active.1));
+        }
+    }
+
+    pub fn connect(&mut self, server: Server) {
+        if server.host.is_empty()
+            || server.host.chars().any(char::is_whitespace)
+            || server.port == 0
+            || server.nick.is_empty()
+            || server.nick.chars().any(char::is_whitespace)
+        {
+            self.alert = "Check server, port and nickname".into();
+            return;
+        }
+        let endpoint = format!("{}:{}", server.host.to_ascii_lowercase(), server.port);
+        let previous = self.links.iter().position(|l| l.endpoint == endpoint);
+        if let Some(n) = previous
+            && self.links[n].running()
+        {
+            self.select((n, 0));
+            self.alert = "That connection is already open".into();
+            return;
+        }
+        let (tx, commands) = mpsc::channel(128);
+        let (events, rx) = mpsc::channel(2048);
+        let mut link = Link {
+            session: Session::new(&server.host, &server.nick),
+            tx: Some(tx),
+            rx,
+            endpoint,
+            tls: server.tls,
+        };
+        let n = previous.unwrap_or(self.links.len());
+        if previous.is_some() {
+            self.plugins.revoke(n, None);
+            link.session.buffers = std::mem::take(&mut self.links[n].session.buffers);
+            self.links[n] = link;
+        } else {
+            self.links.push(link);
+        }
+        self.runtime.spawn(network::run(server, commands, events));
+        self.other = None;
+        self.select((n, 0));
+    }
+
+    pub fn print(&mut self, text: impl Into<String>, kind: Kind) {
+        let (n, b) = self.active;
+        let line = Line {
+            time: chrono::Local::now().format("%H:%M").to_string(),
+            text: text.into(),
+            kind,
+            nick: "iarsee".into(),
+            highlight: false,
+        };
+        self.links[n].session.push(b, line, Some(b));
+    }
+
+    pub fn app_scope(&self) -> Option<plugins::Scope> {
+        let (n, b) = self.active;
+        let link = &self.links[n];
+        let channel = &self.buffer(self.active).name;
+        if b == 0
+            || (n != 0 && !link.session.online)
+            || !channel.starts_with(['#', '&'])
+            || channel.len() < 2
+            || channel
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace() || c == ',')
+            || link.session.channel_target(channel) != Some(channel.as_str())
+        {
+            return None;
+        }
+        Some(plugins::Scope {
+            key: self.active,
+            network: link.endpoint.clone(),
+            channel: channel.clone(),
+        })
+    }
+
+    fn record(&mut self, n: usize, lines: Vec<(usize, Line)>, app_chat: bool) {
+        for (b, line) in lines {
+            let link = &self.links[n];
+            let target = &link.session.buffers[b].name;
+            if link.session.channel_target(target).is_none()
+                || !matches!(line.kind, Kind::Chat | Kind::Action)
+            {
+                continue;
+            }
+            if self.logging && n != 0 {
+                self.store.log(&link.endpoint, target, &line);
+            }
+            if n == 0 {
+                self.plugins.message(&link.endpoint, target, &line);
+            }
+            if app_chat && (n == 0 || link.session.online) {
+                self.plugins
+                    .channel_chat((n, b), &link.endpoint, target, &line);
+            }
+        }
+    }
+
+    pub fn tick(&mut self) -> bool {
+        let mut dirty = false;
+        for n in 1..self.links.len() {
+            for _ in 0..128 {
+                let Ok(event) = self.links[n].rx.try_recv() else {
+                    break;
+                };
+                let active = (self.active.0 == n).then_some(self.active.1);
+                let session = &mut self.links[n].session;
+                let app_chat = match &event {
+                    NetEvent::Message(wire) => {
+                        if let Some(b) = session.departed_channel(wire) {
+                            self.plugins.revoke(n, Some(b));
+                        }
+                        session.app_chat(wire)
+                    }
+                    NetEvent::Offline => {
+                        self.plugins.revoke(n, None);
+                        false
+                    }
+                    _ => false,
+                };
+                let join = match &event {
+                    NetEvent::Message(m) if session.is_own_join(m) => m.params.first().cloned(),
+                    _ => None,
+                };
+                let added = session.receive(event, active);
+                if let Some(channel) = join {
+                    let key = (n, session.ensure(&channel));
+                    self.hidden.remove(&key);
+                    if active == Some(0) {
+                        self.select(key);
+                    }
+                }
+                for (b, _) in &added {
+                    if *b != 0 {
+                        self.hidden.remove(&(n, *b));
+                    }
+                }
+                self.record(n, added, app_chat);
+                dirty = true;
+            }
+        }
+        for result in self.store.drain() {
+            dirty = true;
+            match result {
+                Reply::Preference(key, value) => match key.as_str() {
+                    "theme" => {
+                        if let Ok(t) = theme::load(&value) {
+                            self.theme = t
+                        }
+                    }
+                    "members" => self.members = value == "true",
+                    "compact" => self.compact = value == "true",
+                    "appearance" => {
+                        self.appearance = serde_json::from_str(&value).unwrap_or_default()
+                    }
+                    "aliases" => self.aliases = serde_json::from_str(&value).unwrap_or_default(),
+                    "logging" => self.logging = value == "true",
+                    _ => {}
+                },
+                Reply::Lines {
+                    network,
+                    buffer,
+                    query,
+                    lines,
+                } => {
+                    let title = format!(
+                        "{} · {} · {}",
+                        network,
+                        buffer,
+                        query.as_deref().unwrap_or("History")
+                    );
+                    self.results = Some((title, lines.into_iter().map(|(_, line)| line).collect()));
+                }
+                Reply::Error(error) => self.alert = error,
+            }
+        }
+        dirty |= self.plugins.changed();
+        for msg in self.plugins.drain() {
+            self.alert = msg;
+            dirty = true;
+        }
+        dirty
+    }
+
+    pub fn apply_theme(&mut self, name: &str) {
+        match theme::load(name) {
+            Ok(t) => {
+                self.store.save("theme", &t.name);
+                self.theme = t;
+                self.revision += 1;
+            }
+            Err(err) => self.alert = err,
+        }
+    }
+
+    pub fn submit(&mut self, input: &str) -> Result<(), String> {
+        let target = &self.buffer(self.active).name;
+        let nick = &self.links[self.active.0].session.nick;
+        let actions = commands::parse(input, target, nick, &self.aliases)?;
+        for action in actions {
+            let (n, b) = self.active;
+            match action {
+                Action::Connect {
+                    host,
+                    port,
+                    tls,
+                    nick,
+                } => self.connect(Server {
+                    host,
+                    port,
+                    tls,
+                    nick,
+                    ..Default::default()
+                }),
+                Action::Disconnect => {
+                    self.plugins.revoke(n, None);
+                    if let Some(tx) = self.links[n].tx.take() {
+                        let _ = tx.try_send(NetCmd::Quit);
+                    }
+                    self.links[n].session.online = false;
+                }
+                Action::Send(raw) => self.send(raw)?,
+                Action::Query(name) => {
+                    let index = self.links[n].session.ensure(&name);
+                    self.select((n, index));
+                }
+                Action::Print(text) => self.print(text, Kind::Notice),
+                Action::Local(name, args) => match name.as_str() {
+                    "demo" => self.select((0, 1)),
+                    "next" | "prev" => self.cycle(name == "next"),
+                    "users" => {
+                        self.members = !self.members;
+                        self.store.save("members", &self.members.to_string());
+                    }
+                    "split" => self.split(),
+                    "clear" => self.links[n].session.buffers[b].lines.clear(),
+                    "close" if b != 0 => {
+                        self.plugins.revoke(n, Some(b));
+                        self.hidden.insert((n, b));
+                        let next = self.other.take().unwrap_or((n, 0));
+                        self.select(next);
+                    }
+                    "alias" | "unalias" => {
+                        let mut parts = args.splitn(2, char::is_whitespace);
+                        let key = parts
+                            .next()
+                            .unwrap_or_default()
+                            .trim_start_matches('/')
+                            .to_lowercase();
+                        if key.is_empty() {
+                            self.print(format!("Aliases: {:?}", self.aliases), Kind::Notice);
+                        } else if name == "unalias" {
+                            self.aliases.remove(&key);
+                        } else {
+                            let body = parts.next().ok_or("Usage: /alias name command")?;
+                            self.aliases.insert(key, body.trim().to_string());
+                        }
+                        self.store.save(
+                            "aliases",
+                            &serde_json::to_string(&self.aliases).map_err(|e| e.to_string())?,
+                        );
+                    }
+                    "theme" if args.is_empty() => {
+                        self.print(theme::names().join(" · "), Kind::Notice)
+                    }
+                    "theme" => self.apply_theme(&args),
+                    "reload" => self.apply_theme(&self.theme.name.clone()),
+                    "plugin" => {
+                        let msg = self.plugins.command(&args);
+                        self.print(msg, Kind::Notice);
+                    }
+                    "search" | "history" => self.search(&args),
+                    _ => return Err(format!("Unavailable here: /{name}")),
+                },
+            }
+        }
+        Ok(())
+    }
+
+    pub fn search(&mut self, text: &str) {
+        let link = &self.links[self.active.0];
+        let buf = self.buffer(self.active);
+        if self.active.0 == 0 || !self.logging || link.session.channel_target(&buf.name).is_none() {
+            let q = text.to_lowercase();
+            let mut found = buf
+                .lines
+                .iter()
+                .rev()
+                .filter(|line| {
+                    line.text.to_lowercase().contains(&q) || line.nick.to_lowercase().contains(&q)
+                })
+                .take(100)
+                .cloned()
+                .collect::<Vec<_>>();
+            found.reverse();
+            self.results = Some((format!("{} · {}", buf.name, text), found));
+        } else if text.is_empty() {
+            self.store.history(&link.endpoint, &buf.name, None, 100);
+        } else {
+            self.store.search(&link.endpoint, &buf.name, text);
+        }
+    }
+
+    pub fn set_appearance(&mut self, appearance: Appearance) {
+        self.appearance = appearance;
+        self.store.save(
+            "appearance",
+            &serde_json::to_string(&appearance).expect("serialize display switches"),
+        );
+    }
+
+    pub fn toggle_density(&mut self) {
+        self.compact = !self.compact;
+        self.store.save("compact", &self.compact.to_string());
+    }
+
+    pub fn toggle_logging(&mut self) {
+        self.logging = !self.logging;
+        self.store.save("logging", &self.logging.to_string());
+    }
+
+    fn send(&mut self, raw: String) -> Result<(), String> {
+        let (n, b) = self.active;
+        let wire = network::parse(&raw).ok_or("Invalid IRC message")?;
+        let link = &mut self.links[n];
+        if n == 0 {
+            match wire.command.as_str() {
+                "JOIN" => {
+                    let name = wire.params.first().ok_or("Channel required")?;
+                    let idx = link.session.ensure(name);
+                    self.select((n, idx));
+                    return Ok(());
+                }
+                "NICK" => {
+                    link.session.nick = wire.params.first().ok_or("Nickname required")?.clone();
+                    return Ok(());
+                }
+                "PRIVMSG" | "NOTICE" => {}
+                _ => return Err("Offline preview · use /server to connect".into()),
+            }
+        } else {
+            if !link.session.online {
+                return Err("Wait for registration or reconnect".into());
+            }
+            link.tx
+                .as_ref()
+                .ok_or("Disconnected")?
+                .try_send(NetCmd::Send(raw))
+                .map_err(|_| "Unable to queue command; try again")?;
+        }
+        let app_chat = link.session.app_chat(&wire);
+        let added = link.session.echo(wire, Some(b));
+        self.record(n, added, app_chat);
+        Ok(())
+    }
+}
+
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        for link in &self.links {
+            if let Some(tx) = &link.tx {
+                let _ = tx.try_send(NetCmd::Quit);
+            }
+        }
+    }
+}

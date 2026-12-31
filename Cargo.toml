@@ -1,0 +1,30 @@
+[package]
+name = "iarsee"
+version = "0.1.0-preview"
+description = "Windows-first IRC client with pixel typography and channel apps for WebAssembly and native code"
+repository = "https://github.com/mojomast/iarsee"
+edition = "2024"
+publish = false
+
+[dependencies]
+iarsee-sdk = { path = "sdk" }
+gpui-kit = "=1.2.0"
+fontdue = "0.9"
+image = { version = "0.25", default-features = false, features = ["png"] }
+notify = "9"
+tokio = { version = "1", features = ["full"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.9"
+rusqlite = { version = "0.37", features = ["bundled"] }
+chrono = "0.4"
+base64 = "0.22"
+wasmtime = { version = "40", default-features = false, features = ["std", "runtime", "cranelift", "component-model", "wat"] }
+
+[build-dependencies]
+embed-resource = "3"
+
+[profile.dev]
+debug = 0

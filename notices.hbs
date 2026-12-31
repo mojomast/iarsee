@@ -1,0 +1,11 @@
+Third-party Rust packages for Windows x86-64
+Source archives: https://crates.io/api/v1/crates/<package>/<version>/download
+{{#each licenses}}
+----------------------------------------------------------------------------
+{{name}} ({{id}})
+{{#each used_by}}
+{{crate.name}} {{crate.version}}  {{{crate.repository}}}
+{{/each}}
+
+{{{text}}}
+{{/each}}

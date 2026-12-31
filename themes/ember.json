@@ -1,0 +1,8 @@
+{
+  "version": 1, "name": "Ember", "extends": "Orbit",
+  "bg": "#171210", "surface": "#211a18", "raised": "#2d2320",
+  "border": "#473630", "text": "#f8eee6", "muted": "#c1aaa0",
+  "accent": "#f5a77e", "secondary": "#e6b8a2", "danger": "#ff8585",
+  "warning": "#efcb82",
+  "nicks": ["#f5a77e", "#e6b8a2", "#efcb82", "#c7b0e5", "#a5c8b1", "#e6a4b1"]
+}

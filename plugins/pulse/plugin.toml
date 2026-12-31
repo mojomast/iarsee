@@ -1,0 +1,6 @@
+version = 3
+id = "pulse"
+title = "Channel pulse"
+component = "pulse.wat"
+actions = ["Share", "Reset"]
+permissions = ["channel.read", "channel.draft"]

@@ -1,0 +1,8 @@
+{
+  "version": 1, "name": "Graphite", "extends": "Orbit",
+  "bg": "#141518", "surface": "#1d1f23", "raised": "#282b30",
+  "border": "#3c4048", "text": "#f1f2f4", "muted": "#b0b4bd",
+  "accent": "#a6c4e8", "secondary": "#c5b4de", "danger": "#ee939a",
+  "warning": "#e1c187",
+  "nicks": ["#a6c4e8", "#c5b4de", "#e1c187", "#a5cebc", "#e4b2a3", "#c1c9d4"]
+}

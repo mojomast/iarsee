@@ -1,0 +1,794 @@
+use crate::{
+    commands, formatting, landscape,
+    model::{Kind, Line, Server},
+    theme::{self, Theme},
+    workspace::{Appearance, Key, Workspace},
+};
+use gpui_kit::{
+    base::{Easing, Transition, transition},
+    component::{
+        Icon, Sizable,
+        input::{Input, InputEvent, InputState},
+        label::Label,
+        message_scroller::{MessageScroller, MessageScrollerState},
+    },
+    prelude::FluentBuilder,
+    *,
+};
+use std::{collections::HashMap, time::Duration};
+
+mod about;
+mod chrome;
+use chrome::{Glyph, Menu};
+mod panels;
+mod phosphor;
+mod pixel_icons;
+mod shell;
+mod timeline;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Overlay {
+    Palette,
+    Themes,
+    Connect,
+    Join,
+    Search,
+    Settings,
+    Appearance,
+    Plugins,
+    Demos,
+    Review,
+    LocalApp,
+    About,
+}
+
+#[derive(Clone)]
+enum Choice {
+    Menu(Menu),
+    Open(Overlay),
+    Switch(Key),
+    Run(String),
+    Draft(String),
+    Theme(String),
+    Close,
+    Submit,
+    Send,
+    Tls,
+    Logs,
+    Density,
+    Style(Appearance),
+    Invoke(String, String),
+    StartApp(String, Option<crate::plugins::Scope>),
+    Review(String),
+    AppAction(String, String),
+    UseDraft(String, String),
+    Grant(String),
+    Credits,
+    Replay,
+    Float,
+    Dismiss,
+}
+
+// The palette and composer share the same local-only argument boundary.
+fn app_command(input: &str) -> Option<(&str, &str)> {
+    let (command, rest) = input.split_once(char::is_whitespace)?;
+    if !command.eq_ignore_ascii_case("/app") {
+        return None;
+    }
+    let rest = rest.trim_start();
+    Some(rest.split_once(char::is_whitespace).unwrap_or((rest, "")))
+}
+
+struct Floating {
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    drag: Option<(bool, f32, f32)>,
+}
+
+pub struct Iarsee {
+    ws: Workspace,
+    credits: bool,
+    genesis: std::time::Instant,
+    app_id: String,
+    ink: phosphor::Ink,
+    scale: f32,
+    composer: Entity<InputState>,
+    prompt: Entity<InputState>,
+    nick: Entity<InputState>,
+    channels: Entity<InputState>,
+    account: Entity<InputState>,
+    password: Entity<InputState>,
+    focused_field: Option<EntityId>,
+    floating: Option<Floating>,
+    tls: bool,
+    overlay: Option<Overlay>,
+    panel_focus: FocusHandle,
+    menu: Option<Menu>,
+    choice: usize,
+    drafts: HashMap<Key, String>,
+    scrolls: HashMap<Key, Entity<MessageScrollerState>>,
+    history: Vec<String>,
+    history_pos: usize,
+    scratch: String,
+    split_ratio: f32,
+    resizing: bool,
+    swapped: bool,
+    light: Option<bool>,
+    theme_list: Vec<Theme>,
+}
+
+fn row() -> Div {
+    div().flex().flex_row().items_center()
+}
+fn col() -> Div {
+    div().flex().flex_col().min_h_0().min_w_0()
+}
+fn dim(c: u32, alpha: u8) -> Rgba {
+    rgba(c << 8 | u32::from(alpha))
+}
+fn dot(c: u32) -> Div {
+    div().size(px(5.)).flex_none().bg(rgb(c))
+}
+fn tag(text: impl Into<SharedString>, color: u32) -> Div {
+    div()
+        .text_size(px(11.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(color))
+        .child(text.into())
+}
+fn name_color(s: &str, t: &Theme) -> u32 {
+    let n = s
+        .bytes()
+        .fold(17usize, |n, b| n.wrapping_mul(31).wrapping_add(b as usize));
+    t.nicks[n % t.nicks.len()]
+}
+
+impl Iarsee {
+    fn metric(&self, compact: f32, spacious: f32) -> f32 {
+        if self.ws.compact { compact } else { spacious }
+    }
+
+    fn sidebar_width(&self) -> f32 {
+        self.metric(180., 224.)
+    }
+    fn member_width(&self) -> f32 {
+        self.metric(154., 195.)
+    }
+    pub fn new(
+        runtime: tokio::runtime::Handle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let composer =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Write a message or /command"));
+        let prompt = cx.new(|cx| InputState::new(window, cx));
+        let nick = cx.new(|cx| InputState::new(window, cx).placeholder("Nickname"));
+        let channels = cx.new(|cx| InputState::new(window, cx).placeholder("#channel, #another"));
+        let account = cx.new(|cx| InputState::new(window, cx).placeholder("Optional"));
+        let password = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder("Session only")
+        });
+        cx.subscribe_in(&composer, window, |this, _, ev, window, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                this.act(Choice::Send, window, cx);
+            }
+        })
+        .detach();
+        for field in [&prompt, &nick, &channels, &account, &password] {
+            cx.subscribe_in(field, window, |this, field, ev, window, cx| match ev {
+                InputEvent::PressEnter { .. } => this.act(Choice::Submit, window, cx),
+                InputEvent::Focus => {
+                    this.focused_field = Some(field.entity_id());
+                    cx.notify();
+                }
+                InputEvent::Blur if this.focused_field == Some(field.entity_id()) => {
+                    this.focused_field = None;
+                    cx.notify();
+                }
+                InputEvent::Change => {
+                    this.choice = 0;
+                    cx.notify();
+                }
+                _ => {}
+            })
+            .detach();
+        }
+        composer.update(cx, |s, cx| s.focus(window, cx));
+        cx.spawn_in(window, async move |weak, cx| {
+            let watcher = theme::watch();
+            let mut reload_at = None;
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(40))
+                    .await;
+                if weak
+                    .update_in(cx, |this, window, cx| {
+                        let old = this.ws.active;
+                        if watcher
+                            .as_ref()
+                            .is_some_and(|(_, rx)| rx.try_recv().is_ok())
+                        {
+                            reload_at =
+                                Some(std::time::Instant::now() + Duration::from_millis(180));
+                        }
+                        if reload_at.is_some_and(|when| std::time::Instant::now() >= when) {
+                            reload_at = None;
+                            this.ws.apply_theme(&this.ws.theme.name.clone());
+                            if this.overlay == Some(Overlay::Themes) {
+                                this.theme_list = theme::names()
+                                    .iter()
+                                    .filter_map(|n| theme::load(n).ok())
+                                    .collect();
+                            }
+                            cx.notify();
+                        }
+                        if this.ws.tick() {
+                            this.switched(old, window, cx);
+                            cx.notify();
+                        } else if this.animate_about(cx) {
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+        Self {
+            ws: Workspace::new(runtime),
+            credits: false,
+            genesis: std::time::Instant::now(),
+            app_id: String::new(),
+            ink: phosphor::Ink::default(),
+            scale: window.scale_factor(),
+            composer,
+            prompt,
+            nick,
+            channels,
+            account,
+            password,
+            focused_field: None,
+            floating: None,
+            tls: true,
+            overlay: None,
+            panel_focus: cx.focus_handle(),
+            menu: None,
+            choice: 0,
+            drafts: HashMap::new(),
+            scrolls: HashMap::new(),
+            history: Vec::new(),
+            history_pos: 0,
+            scratch: String::new(),
+            split_ratio: 0.5,
+            resizing: false,
+            swapped: false,
+            light: None,
+            theme_list: Vec::new(),
+        }
+    }
+
+    fn tap(&self, id: impl Into<ElementId>, action: Choice, cx: &Context<Self>) -> Stateful<Div> {
+        let hover = self.ws.theme.raised;
+        row()
+            .id(id)
+            .cursor_pointer()
+            .rounded(px(self.ws.theme.radius.min(self.metric(2., 6.))))
+            .hover(move |s| s.bg(rgb(hover)))
+            .active({
+                let pressed = self.ws.theme.secondary;
+                move |s| s.bg(dim(pressed, 64))
+            })
+            .on_click(cx.listener(move |this, _, window, cx| this.act(action.clone(), window, cx)))
+    }
+
+    fn button(
+        &self,
+        id: &'static str,
+        g: Glyph,
+        action: Choice,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let tip = match id {
+            "split" => "Tile conversations   Ctrl+\\",
+            "float" => "Float or dock conversation",
+            "find" => "Search messages   Ctrl+F",
+            "users" | "hide-members" => "Toggle members",
+            "join" => "Join a channel   Ctrl+T",
+            "themes" => "Themes",
+            "plugins" => "Extensions",
+            "settings" => "Settings   Ctrl+,",
+            "command" => "Command palette   Ctrl+K",
+            _ => id,
+        };
+        let t = &self.ws.theme;
+        let colors = (t.raised, t.border, t.text, t.accent);
+        let lit = match id {
+            "users" => self.ws.members,
+            "float" => self.floating.is_some(),
+            "split" => self.ws.other.is_some() && self.floating.is_none(),
+            _ => false,
+        };
+        self.tap(id, action, cx)
+            .size(px(self.metric(26., 32.)))
+            .justify_center()
+            .when(lit, |b| {
+                b.bg(dim(t.accent, 22))
+                    .border_b_1()
+                    .border_color(rgb(t.accent))
+            })
+            .child(self.icon(
+                g,
+                self.metric(15., 17.),
+                if lit { t.accent } else { t.muted },
+            ))
+            .tooltip(move |_, cx| cx.new(|_| chrome::Hint(tip, colors)).into())
+    }
+
+    fn switched(&mut self, old: Key, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ws.active == old {
+            return;
+        }
+        if self.ws.other == Some(old) {
+            self.swapped = !self.swapped
+        }
+        if self.ws.other.is_none() {
+            self.swapped = false;
+        }
+        self.drafts
+            .insert(old, self.composer.read(cx).value().to_string());
+        let draft = self.drafts.remove(&self.ws.active).unwrap_or_default();
+        self.composer.update(cx, |s, cx| {
+            s.set_value(draft, window, cx);
+            if self.overlay.is_none() {
+                s.focus(window, cx);
+            }
+        });
+        self.history_pos = self.history.len();
+    }
+
+    fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overlay == Some(Overlay::Connect) {
+            self.password
+                .update(cx, |s, cx| s.set_value("", window, cx));
+        }
+        self.ws.results = None;
+        self.overlay = None;
+        self.composer.update(cx, |s, cx| s.focus(window, cx));
+    }
+
+    fn open(&mut self, panel: Overlay, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overlay == Some(Overlay::Connect) {
+            self.password
+                .update(cx, |s, cx| s.set_value("", window, cx));
+        }
+        if panel == Overlay::Connect {
+            self.tls = true;
+        }
+        self.ws.results = None;
+        self.overlay = Some(panel);
+        if panel == Overlay::About {
+            self.credits = false;
+            self.genesis = std::time::Instant::now();
+        }
+        self.choice = 0;
+        if panel == Overlay::Themes {
+            self.theme_list = theme::names()
+                .iter()
+                .filter_map(|n| theme::load(n).ok())
+                .collect();
+        }
+        self.prompt.update(cx, |s, cx| {
+            s.set_value(
+                match panel {
+                    Overlay::Connect => "irc.libera.chat:6697",
+                    Overlay::Join => "#",
+                    _ => "",
+                },
+                window,
+                cx,
+            );
+            if matches!(
+                panel,
+                Overlay::Connect | Overlay::Palette | Overlay::Join | Overlay::Search
+            ) {
+                s.focus(window, cx);
+            } else {
+                // Keep typing in a dialog from modifying the draft behind it.
+                window.focus(&self.panel_focus, cx);
+            }
+        });
+    }
+
+    fn act(&mut self, action: Choice, window: &mut Window, cx: &mut Context<Self>) {
+        let old = self.ws.active;
+        let menu = self.menu.take();
+        self.ws.alert.clear();
+        match action {
+            Choice::Menu(m) => {
+                self.close(window, cx);
+                self.menu = (menu != Some(m)).then_some(m);
+                self.choice = 0;
+            }
+            Choice::Dismiss => {}
+            Choice::Credits => self.credits = !self.credits,
+            Choice::Replay => self.genesis = std::time::Instant::now(),
+            Choice::Review(id) => {
+                self.app_id = id;
+                self.open(Overlay::Review, window, cx);
+            }
+            Choice::Grant(command) => {
+                if let Err(error) = self.ws.plugins.queue(&command) {
+                    self.ws.alert = error.into();
+                }
+            }
+            Choice::StartApp(id, scope) => {
+                if scope.is_some() && scope != self.ws.app_scope() {
+                    self.ws.alert = "Channel changed. Check the app permission again.".into();
+                } else if let Err(error) = self.ws.plugins.start_app(&id, scope) {
+                    self.ws.alert = error;
+                } else {
+                    self.app_id = id;
+                    self.open(Overlay::LocalApp, window, cx);
+                }
+            }
+            Choice::AppAction(id, label) => {
+                if let Err(error) = self.ws.plugins.action(&id, &label) {
+                    self.ws.alert = error;
+                }
+            }
+            Choice::UseDraft(id, text) => {
+                let check = self
+                    .ws
+                    .app_scope()
+                    .ok_or_else(|| "Select the granted channel first.".to_string())
+                    .and_then(|scope| self.ws.plugins.check_draft(&id, &text, &scope));
+                if let Err(error) = check {
+                    self.ws.alert = error;
+                } else if !self.composer.read(cx).value().is_empty() {
+                    self.ws.alert = "Finish your current draft first.".into();
+                } else {
+                    self.act(Choice::Draft(text), window, cx);
+                    return;
+                }
+            }
+            Choice::Invoke(id, input) => {
+                if let Err(e) = self.ws.plugins.invoke(&id, &input) {
+                    self.ws.alert = e;
+                } else if self.overlay != Some(Overlay::LocalApp) || self.app_id != id {
+                    self.app_id = id;
+                    self.open(Overlay::LocalApp, window, cx);
+                }
+            }
+            Choice::Open(panel) => self.open(panel, window, cx),
+            Choice::Close => self.close(window, cx),
+            Choice::Switch(key) => {
+                self.close(window, cx);
+                self.ws.select(key);
+            }
+            Choice::Run(cmd) => {
+                self.close(window, cx);
+                if let Err(err) = self.ws.submit(&cmd) {
+                    self.ws.alert = err
+                }
+            }
+            Choice::Draft(cmd) => {
+                self.close(window, cx);
+                self.composer
+                    .update(cx, |s, cx| s.set_value(cmd, window, cx));
+            }
+            Choice::Logs => self.ws.toggle_logging(),
+            Choice::Density => {
+                self.ws.toggle_density();
+                self.scrolls.clear();
+            }
+            Choice::Style(prefs) => {
+                if prefs.pixel_chat != self.ws.appearance.pixel_chat {
+                    self.scrolls.clear();
+                }
+                self.ws.set_appearance(prefs);
+            }
+            Choice::Tls => {
+                self.tls = !self.tls;
+                self.password
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+                let address = self.prompt.read(cx).value().to_string();
+                let (old, new) = if self.tls {
+                    (":6667", ":6697")
+                } else {
+                    (":6697", ":6667")
+                };
+                if let Some(host) = address.strip_suffix(old) {
+                    self.prompt
+                        .update(cx, |s, cx| s.set_value(format!("{host}{new}"), window, cx));
+                }
+            }
+            Choice::Float => {
+                self.close(window, cx);
+                if self.floating.take().is_none() {
+                    if self.ws.other.is_none() {
+                        self.ws.split();
+                        self.swapped = false;
+                    }
+                    self.floating = Some(Floating {
+                        x: 80.,
+                        y: 96.,
+                        width: 448.,
+                        height: 350.,
+                        drag: None,
+                    });
+                }
+            }
+            Choice::Theme(name) => self.ws.apply_theme(&name),
+            Choice::Submit => {
+                let text = self.prompt.read(cx).value().trim().to_string();
+                match self.overlay {
+                    Some(Overlay::Connect) => {
+                        let (host, port) = text
+                            .rsplit_once(':')
+                            .map(|(host, p)| (host, p.parse::<u16>().unwrap_or(0)))
+                            .unwrap_or((&text, if self.tls { 6697 } else { 6667 }));
+                        let nick = self.nick.read(cx).value().trim().to_string();
+                        let channels = self
+                            .channels
+                            .read(cx)
+                            .value()
+                            .split([',', ' '])
+                            .filter(|s| !s.is_empty())
+                            .map(|s| {
+                                if s.starts_with(['#', '&']) {
+                                    s.to_owned()
+                                } else {
+                                    format!("#{s}")
+                                }
+                            })
+                            .collect();
+                        let password = self.password.read(cx).value().to_string();
+                        let account = self.account.read(cx).value().trim().to_string();
+                        let sasl = if self.tls && !password.is_empty() {
+                            Some((
+                                if account.is_empty() {
+                                    nick.clone()
+                                } else {
+                                    account
+                                },
+                                password,
+                            ))
+                        } else {
+                            None
+                        };
+                        self.ws.connect(Server {
+                            host: host.trim_matches(['[', ']']).into(),
+                            port,
+                            tls: self.tls,
+                            nick,
+                            channels,
+                            sasl,
+                        });
+                        if self.ws.alert.is_empty() {
+                            self.close(window, cx);
+                        }
+                    }
+                    Some(Overlay::Search) => {
+                        self.close(window, cx);
+                        self.ws.search(&text);
+                    }
+                    Some(Overlay::Join) => {
+                        let target = if text.starts_with(['#', '&']) {
+                            text
+                        } else {
+                            format!("#{text}")
+                        };
+                        if target.len() < 2 || target.contains(char::is_whitespace) {
+                            self.ws.alert = "Enter a channel name".into();
+                        } else {
+                            self.close(window, cx);
+                            if let Err(e) = self.ws.submit(&format!("/join {target}")) {
+                                self.ws.alert = e;
+                            }
+                        }
+                    }
+                    Some(Overlay::Palette) => {
+                        if let Some((_, action)) = self.choices(cx).get(self.choice).cloned() {
+                            self.act(action, window, cx);
+                            return;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Choice::Send => {
+                if self.overlay.is_some() || self.ws.results.is_some() {
+                    return;
+                }
+                let input = self.composer.read(cx).value().trim().to_string();
+                if input.is_empty() {
+                    return;
+                }
+                let lower = input.to_ascii_lowercase();
+                let panel = match lower.as_str() {
+                    "/palette" => Some(Overlay::Palette),
+                    "/connect" | "/server" => Some(Overlay::Connect),
+                    "/theme" => Some(Overlay::Themes),
+                    "/search" => Some(Overlay::Search),
+                    "/join" | "/j" => Some(Overlay::Join),
+                    "/plugin" | "/app" => Some(Overlay::Plugins),
+                    "/demos" => Some(Overlay::Demos),
+                    "/settings" => Some(Overlay::Settings),
+                    "/about" => Some(Overlay::About),
+                    "/appearance" | "/effects" => Some(Overlay::Appearance),
+                    _ => None,
+                };
+                let app = app_command(&input);
+                let result = if let Some(id) = lower.strip_prefix("/demos ") {
+                    if self.ws.plugins.entries().iter().any(|e| e.id == id.trim()) {
+                        self.act(Choice::Review(id.trim().into()), window, cx);
+                        Ok(())
+                    } else {
+                        Err("Unknown app. Use /demos to see installed examples.".into())
+                    }
+                } else if let Some((id, arg)) = app {
+                    self.ws.plugins.invoke(id, arg).map(|_| {
+                        self.app_id = id.into();
+                        self.open(Overlay::LocalApp, window, cx);
+                    })
+                } else if lower == "/float" {
+                    self.act(Choice::Float, window, cx);
+                    Ok(())
+                } else if let Some(p) = panel {
+                    self.open(p, window, cx);
+                    Ok(())
+                } else if old.1 == 0 && !input.starts_with('/') {
+                    Err("Use a command in Status, or join a channel to chat".into())
+                } else {
+                    self.ws.submit(&input)
+                };
+                match result {
+                    Ok(()) => {
+                        if !lower.contains("nickserv")
+                            && app.is_none()
+                            && !lower.starts_with("/msg ")
+                            && !lower.starts_with("/query ")
+                            && (old.1 == 0
+                                || self.ws.links[old.0]
+                                    .session
+                                    .channel_target(&self.ws.buffer(old).name)
+                                    .is_some())
+                            && !lower.starts_with("/join ")
+                            && !lower.starts_with("/j ")
+                        {
+                            if self.history.len() >= 200 {
+                                self.history.remove(0);
+                            }
+                            self.history.push(input);
+                        }
+                        self.history_pos = self.history.len();
+                        self.composer.update(cx, |s, cx| {
+                            s.set_value("", window, cx);
+                            if self.overlay.is_none() {
+                                s.focus(window, cx);
+                            }
+                        });
+                    }
+                    Err(e) => self.ws.alert = e,
+                }
+            }
+        }
+        if self.ws.other.is_none() {
+            self.floating = None;
+            self.swapped = false;
+        }
+        self.switched(old, window, cx);
+        cx.notify();
+    }
+
+    fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let k = &event.keystroke;
+        let key = k.key.as_str();
+        if let Some(m) = self.menu
+            && !k.modifiers.control
+        {
+            cx.stop_propagation();
+            window.prevent_default();
+            let items = m.items();
+            match key {
+                "up" | "down" => {
+                    self.choice =
+                        (self.choice + if key == "up" { items.len() - 1 } else { 1 }) % items.len();
+                    cx.notify();
+                }
+                "left" | "right" => self.act(Choice::Menu(m.next(key == "right")), window, cx),
+                "enter" => self.act(items[self.choice % items.len()].3.clone(), window, cx),
+                _ => self.act(Choice::Close, window, cx),
+            }
+            return;
+        }
+        let action = match (k.modifiers.control, key) {
+            (_, "f10") => Choice::Menu(Menu::Iarsee),
+            (_, "f1") => Choice::Open(Overlay::About),
+            (true, "k") => Choice::Open(Overlay::Palette),
+            (true, "f") => Choice::Open(Overlay::Search),
+            (true, "t") => Choice::Open(Overlay::Join),
+            (true, "n") => Choice::Open(Overlay::Connect),
+            (true, "\\") => Choice::Run("/split".into()),
+            (true, "tab") => Choice::Run(if k.modifiers.shift { "/prev" } else { "/next" }.into()),
+            (true, ",") => Choice::Open(Overlay::Settings),
+            (_, "escape") => Choice::Close,
+            (_, "left" | "right") if self.overlay == Some(Overlay::About) => Choice::Credits,
+            (_, "enter") if self.overlay == Some(Overlay::About) => Choice::Close,
+            (_, "space") if self.animate_about(cx) => Choice::Replay,
+            (_, "up" | "down") if self.overlay == Some(Overlay::Palette) => {
+                let len = self.choices(cx).len().max(1);
+                self.choice = (self.choice + if key == "up" { len - 1 } else { 1 }) % len;
+                Choice::Dismiss
+            }
+            _ if self.overlay.is_some() || self.ws.results.is_some() => return,
+            (false, "up" | "down") => {
+                if self.history_pos == self.history.len() {
+                    self.scratch = self.composer.read(cx).value().to_string();
+                }
+                self.history_pos = if key == "up" {
+                    self.history_pos.saturating_sub(1)
+                } else {
+                    (self.history_pos + 1).min(self.history.len())
+                };
+                Choice::Draft(
+                    self.history
+                        .get(self.history_pos)
+                        .unwrap_or(&self.scratch)
+                        .clone(),
+                )
+            }
+            (false, "tab") => {
+                let val = self.composer.read(cx).value().to_string();
+                let (prefix, last) = val
+                    .rsplit_once(' ')
+                    .map(|(p, l)| (format!("{p} "), l))
+                    .unwrap_or((String::new(), &val));
+                let complete = if let Some(start) = last.strip_prefix('/') {
+                    commands::COMMANDS
+                        .iter()
+                        .find(|s| s.starts_with(start))
+                        .map(|s| format!("/{s} "))
+                } else {
+                    self.ws
+                        .buffer(self.ws.active)
+                        .users
+                        .iter()
+                        .map(|s| s.trim_start_matches(['@', '+', '~', '&', '%']))
+                        .find(|s| s.to_lowercase().starts_with(&last.to_lowercase()))
+                        .map(|s| format!("{s}{} ", if prefix.is_empty() { ":" } else { "" }))
+                };
+                let Some(word) = complete else { return };
+                Choice::Draft(format!("{prefix}{word}"))
+            }
+            _ => return,
+        };
+        cx.stop_propagation();
+        window.prevent_default();
+        self.act(action, window, cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::app_command;
+
+    #[test]
+    fn local_app_arguments_are_preserved() {
+        assert_eq!(app_command("/app tally"), Some(("tally", "")));
+        assert_eq!(app_command("/APP  tally A"), Some(("tally", "A")));
+        assert_eq!(
+            app_command("/app notes Café  東京"),
+            Some(("notes", "Café  東京"))
+        );
+        assert_eq!(app_command("/app"), None);
+        assert_eq!(app_command("/appearance smooth"), None);
+        assert_eq!(app_command("try /app tally A"), None);
+    }
+}

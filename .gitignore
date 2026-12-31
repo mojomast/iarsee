@@ -1,0 +1,16 @@
+/target/
+/data/
+**/target/
+__pycache__/
+/iarsee-*-Genesis/
+/*.zip
+/*.zip.sha256
+/iarsee-*.png
+*.exe
+*.pdb
+*.sqlite3*
+.env
+.env.*
+*.pem
+*.key
+*.log

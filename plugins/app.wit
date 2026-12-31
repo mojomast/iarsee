@@ -1,0 +1,5 @@
+package iarsee:apps@1.0.0;
+
+world channel-app {
+    export on-event: func(kind: string, value: string, author: string, highlight: bool) -> tuple<string, option<string>>;
+}

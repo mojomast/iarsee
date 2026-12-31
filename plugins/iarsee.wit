@@ -1,0 +1,5 @@
+package iarsee:plugins@1.0.0;
+
+world channel-plugin {
+    export on-message: func(channel: string, nick: string, text: string, highlight: bool) -> option<string>;
+}
