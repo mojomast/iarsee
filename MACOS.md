@@ -1,8 +1,19 @@
 # macOS: Ritz 0.1.4
 
-These scripts assemble a native `iarsee.app`, DMG and ZIP on macOS. The port
-and its Ritz runtime must be built and tested on a Mac; this document is not
-evidence that a macOS binary has been built or verified.
+## Installation
+
+Download the universal DMG or ZIP and `SHA256SUMS.txt` from the
+[Ritz release](https://github.com/mojomast/iarsee/releases/tag/v0.1.4).
+Both packages support Apple silicon and Intel. Run `shasum -a 256` with the
+downloaded package name and compare the result with its entry in the file.
+Open the DMG or extract the ZIP, copy `iarsee.app` to Applications and
+launch it there. Start with `/start` in the offline Lab. Use **⌘K** for
+commands and **⌘N** to connect.
+
+The preview uses ad-hoc signing. It has no Developer ID signature or
+notarization. Gatekeeper may block it. If you prefer to build locally,
+follow the steps below. Finder launch and Gatekeeper behavior still need
+testing on physical Macs.
 
 ## Prerequisites and build
 

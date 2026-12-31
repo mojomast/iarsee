@@ -2,8 +2,9 @@
 
 iarsee is a desktop IRC client with a command-driven workspace.
 It starts in an offline sample workspace, iarsee Lab; it does not connect to a
-network or enable plugins on startup. This guide uses Windows shortcuts.
-See [Linux](LINUX.md) and [macOS](MACOS.md) for native builds and paths.
+network or enable plugins on startup. [Download Ritz](https://github.com/mojomast/iarsee/releases/tag/v0.1.4)
+and follow the instructions for [Windows](#build-and-run-on-windows),
+[Linux](LINUX.md#installation) or [macOS](MACOS.md#installation).
 On macOS use Command for the main shortcuts, including `⌘K`, `⌘N` and `⌘,`.
 
 Open `/start` or **iarsee → Getting started** for the in-app introduction.
@@ -29,7 +30,8 @@ Your choices stay on this computer. These are the defaults:
 | F8 | `/catalog` | Inspect signed local packages or explicitly check the online marketplace. |
 | F9 | `/desktop` | Preview a color, save overrides or show the draggable unread widget. Open `/avatars` to draw a portrait. |
 
-Use `/history` for the latest 200 matches, 25 at a time. **Older** and
+Use `/history` for the latest 200 matches. Scroll within each page of up
+to 25 messages, including wrapped lines. **Older** and
 **Newer** change pages. **Refine** restores your query. Try
 `/search from:fern is:mention coffee` or `/mentions`. `from:` matches an
 exact nickname ignoring ASCII case. `is:mention` includes configured

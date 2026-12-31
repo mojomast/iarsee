@@ -5,16 +5,14 @@
 <h1 align="center">iarsee</h1>
 
 <p align="center">
-  A desktop IRC client written in Rust.<br>
+  An IRC client for Windows, Linux and macOS, written in Rust.<br>
   Movable conversations, hand-drawn pixel type and apps that work through ordinary chat.
 </p>
 
 <p align="center">
   <strong>0.1.4 · Ritz</strong><br>
-  <a href="RELEASE.md">Ritz build notes</a> ·
-  <a href="https://github.com/mojomast/iarsee/releases/tag/v0.1.3-windows.1">Vermont preview</a> ·
-  <a href="LINUX.md">Linux build</a> ·
-  <a href="MACOS.md">macOS build</a> ·
+  <a href="https://github.com/mojomast/iarsee/releases/tag/v0.1.4">Download Ritz</a> ·
+  <a href="RELEASE.md">Release notes</a> ·
   <a href="GUIDE.md">User guide</a> ·
   <a href="plugins/README.md">Build an app</a> ·
   <a href="PLAN.md">Roadmap</a>
@@ -26,9 +24,19 @@
 
 The second idea is that a room can run a little application together. One person opens a poll in iarsee. Anyone in the channel can type `vote B` from their usual IRC client. The person running the poll sees the count change and can share the result as a plain message. Everyone can participate even if only one person has the app.
 
+## Download 0.1.4 · Ritz
+
+| Platform | Downloads | Start here |
+| --- | --- | --- |
+| Windows x64 | [Portable ZIP](https://github.com/mojomast/iarsee/releases/download/v0.1.4/iarsee-0.1.4-Ritz-Windows-x64.zip) | Extract the whole ZIP into a new writable folder and run `iarsee.exe`. Unsigned. |
+| Linux x86_64 | [Debian / Ubuntu](https://github.com/mojomast/iarsee/releases/download/v0.1.4/iarsee-0.1.4-Ritz-linux-x86_64.deb) · [Portable tarball](https://github.com/mojomast/iarsee/releases/download/v0.1.4/iarsee-0.1.4-Ritz-linux-x86_64.tar.gz) | [Install or extract](LINUX.md#installation), then run `iarsee` or `bin/iarsee`. Unsigned. |
+| macOS · Apple silicon and Intel | [Universal DMG](https://github.com/mojomast/iarsee/releases/download/v0.1.4/iarsee-0.1.4-Ritz-macos-universal.dmg) · [Universal ZIP](https://github.com/mojomast/iarsee/releases/download/v0.1.4/iarsee-0.1.4-Ritz-macos-universal.zip) | [Copy the app to Applications](MACOS.md#installation). Ad-hoc signed and unnotarized; Gatekeeper may block it. |
+
+Compare the download with the [SHA-256 checksums](https://github.com/mojomast/iarsee/releases/download/v0.1.4/SHA256SUMS.txt) before opening it. Back up your existing data before trying the preview. [Release notes and test coverage](RELEASE.md) · [Source at v0.1.4](https://github.com/mojomast/iarsee/tree/v0.1.4)
+
 ## Try it in a minute
 
-1. [Build Ritz on Windows](#build-on-windows) or use a [desktop build artifact](https://github.com/mojomast/iarsee/actions/workflows/release-builds.yml). For a Windows ZIP, compare its SHA-256 with the included checksum and extract to a new writable folder. Run `iarsee.exe` beside `themes`, `catalog` and `plugins`. The executable is unsigned.
+1. Launch iarsee. On macOS, use **Command** for the main **Ctrl** shortcuts below.
 2. Stay in **iarsee Lab**, the offline workspace. Open `/start`, or try `/split` and `/float`. Use **Ctrl+K** to jump between conversations and commands. Press **F1** for the animated changelog and credits.
 3. In **#lounge**, enter `/demos studio`. Review the permissions, choose **Allow & open**, then **Dock**. Send a line to raise the energy meter, select a scene and try **Pop out**.
 4. To use a real network, press **Ctrl+N**, enter the server and your nickname, and leave TLS on. After registration, type `/join #channel`. Use `/demo` to switch back to the Lab; `/disconnect` ends the active connection.
@@ -88,7 +96,7 @@ In the offline Lab, press **F4** to browse channels. Try `/whois fern` for a nic
 - **Chat.** Right-click nicknames, review topic, mode and ban changes in the [channel manager](CHANNELS.md), and configure [highlights, ignores, popups, aliases and timers](AUTOMATION.md). Try `/alias wave /me waves to $1`, then `/wave fern`.
 - **Connections.** TLS by default, SASL PLAIN over TLS, reconnect, channel rejoin and live IRCv3 capability negotiation. Save profiles locally and optionally store a [login in the system credential store](CREDENTIALS.md).
 - **Layout.** `/layout` remembers pane positions and the window size. [Restoration](LAYOUT.md) keeps connections manual. Rejoin a live channel to restore its pane.
-- **History.** Search the current conversation with **Ctrl+F**. Opt into local SQLite full-text search for live channel messages and actions. The logger excludes direct messages and Lab traffic. Preferences and aliases are saved independently.
+- **History.** Search with **Ctrl+F** or scroll through `/history` in pages of 25. Opt-in SQLite history includes channel chat, actions, scheduled messages and automatic app replies. Direct messages and Lab traffic stay out of the log.
 - **Appearance.** Switch between seven [theme packs](themes/README.md), edit JSON colors live, or open `/effects` to choose Phosphor, Hybrid or Smooth. Adjust type, icons, glow, scanlines, illustrated headers and motion separately. Turn off compact layout in **Ctrl+,** for more space.
 
 | Type & effects | Previous release · Vermont |
@@ -141,18 +149,22 @@ The Tailcat examples request draft access only. Keep peer invitations out of IRC
 
 See [architecture and verification](DEVELOPMENT.md) for the code map, testing method and release procedure.
 
-## Build on Windows
+## Build from source
+
+Use the [Linux build instructions](LINUX.md#building-from-source) or [macOS build instructions](MACOS.md#prerequisites-and-build) with the `v0.1.4` tag. For Windows, follow the steps below.
+
+### Build on Windows
 
 Install Git, Rust 1.100.1 or newer with the x64 MSVC toolchain, Visual Studio C++ Build Tools, the Windows SDK, CMake and NASM. Run from PowerShell:
 
 ```powershell
-git clone --branch feature/ritz https://github.com/mojomast/iarsee.git
+git clone --branch v0.1.4 https://github.com/mojomast/iarsee.git
 cd iarsee
 cargo build --locked --release
 .\target\release\iarsee.exe
 ```
 
-The source checkout includes seven Wasm examples and the optional Maple package. Native examples build separately. Only Duet needs Go. For Linux and macOS, see the [port handoff and verification checklist](PORTING.md). The screenshots here are from Windows.
+The source checkout includes seven Wasm examples and the optional Maple package. Native examples build separately. Only Duet needs Go. See the [desktop verification checklist](PORTING.md). The screenshots here are from Windows.
 
 ## Roadmap
 
@@ -161,7 +173,7 @@ The source checkout includes seven Wasm examples and the optional Maple package.
 | [Genesis](https://github.com/mojomast/iarsee/releases/tag/v0.1.0-preview) | Original Windows preview with the offline Lab, live IRC and two conversation panes. |
 | [0.1.2 · Supernintendo Chalmers](https://github.com/mojomast/iarsee/releases/tag/v0.1.2-windows.1) | Channel management, opt-in logins, layout restoration, scoped app automation and separate app windows. |
 | [0.1.3 · Vermont](https://github.com/mojomast/iarsee/releases/tag/v0.1.3-windows.1) | Local catalog, scripting, detached chats, trusted contacts, seasonal artwork and desktop ports. |
-| **0.1.4 · Ritz** | Channel browser, Script Studio, marketplace, friends, group chat, desktop customization and unread navigation. |
+| [0.1.4 · Ritz](https://github.com/mojomast/iarsee/releases/tag/v0.1.4) | Windows, Linux and macOS downloads, channel browser, Script Studio, marketplace, friends, group chat, desktop customization and unread navigation. |
 | **Next** | Broader server and bouncer testing, keyboard access, versioned SDK tooling and scripting compatibility tests. |
 | **Validation** | Multi-monitor focus and scaling, real-device peer transfers, native packaging and signing. |
 

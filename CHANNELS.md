@@ -17,7 +17,7 @@
 
 ## Channel manager
 
-In the Windows client, select a joined channel and type `/channel` or `/bans`.
+Select a joined channel and type `/channel` or `/bans`.
 Both commands open the channel manager on **Bans**. The header identifies the
 channel, network, and nickname the editor is bound to.
 

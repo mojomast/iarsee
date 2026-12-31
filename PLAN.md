@@ -54,13 +54,13 @@ for the tests and packaging process.
   and [pixel portraits](themes/README.md).
 - [Unread navigation, function keys and filtered history](GUIDE.md#ritz-shortcuts),
   plus explicit HTTPS link review and image previews.
-- [Desktop package builds](PORTING.md) with separate release approval.
+- [Desktop preview](https://github.com/mojomast/iarsee/releases/tag/v0.1.4) for Windows x64, Linux x86_64 and universal macOS. See [native verification](PORTING.md).
 
 ## Next · everyday use
 
 | Work | What would demonstrate readiness |
 | --- | --- |
-| Connection profiles and Windows credential storage | Exercise password rotation and account changes across multiple Windows environments. Keep connections manual. |
+| Connection profiles and credential storage | Exercise password rotation and account changes in Windows Credential Manager, Linux Secret Service and macOS Keychain. Keep connections manual. |
 | Network compatibility | Replay sanitized transcripts from different servers and bouncers. Exercise capability changes, nick collisions, connection loss, failed joins, read markers and backfill. Keep replay separate from fresh app input. |
 | Window layout and keyboard use | Test restoration across mixed-DPI displays, focus, text selection and scroll anchoring. Support keyboard navigation of every panel. |
 | Aliases, popups and moderation | Exercise permissions and server errors on more IRC networks. Extend the local text scripting fixtures. |

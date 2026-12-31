@@ -123,6 +123,11 @@ separately. Local relay tests leave Internet connectivity unverified.
 
 ## Make a portable preview
 
+For the published packages and verification instructions, see the
+[Ritz release](https://github.com/mojomast/iarsee/releases/tag/v0.1.4).
+Build from `v0.1.4` to match that source. The steps below cover Windows;
+see [Linux](LINUX.md) and [macOS](MACOS.md) for their packaging commands.
+
 Use a clean checkout. The full package additionally needs Python 3.11+,
 `cargo-about`, CMake, NASM and `clang` on PATH. The packaging build uses
 Clang in MSVC mode to remap C diagnostic paths in both the host and Beacon;
@@ -132,6 +137,7 @@ tracked resources with an explicit list of executables. Fetching in advance
 lets `cargo-about` inspect all locked metadata offline.
 
 ```powershell
+cargo install cargo-about --version 0.9.3 --locked --features cli --bin cargo-about
 python build_preview.py
 cargo fetch --locked
 cargo fetch --locked --manifest-path sdk/Cargo.toml

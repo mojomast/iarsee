@@ -2,18 +2,17 @@
 
 The Linux port targets X11 and Wayland using Rust, GPUI Kit with both display
 backends, Wasmtime, and bundled SQLite. Ritz includes seven themes, a
-local plugin catalog, and a separate [Tailcat Contacts panel](PEERS.md).
+local catalog, an opt-in online marketplace and a [Tailcat Contacts panel](PEERS.md).
 
 ## Installation
 
-These commands assume a locally built or verified Ritz package. Examples
-use `x86_64` release filenames. The Debian package declares
-the corresponding Debian architecture (`amd64`).
+Download the `.deb` (`amd64`) or portable `.tar.gz` and `SHA256SUMS.txt`
+from the [Ritz release](https://github.com/mojomast/iarsee/releases/tag/v0.1.4).
+Both packages are unsigned. AppImage is an optional local build target.
+Verify the downloaded package before installing it, then choose one method:
 
 ```bash
-# AppImage
-chmod +x iarsee-0.1.4-Ritz-linux-x86_64.AppImage
-./iarsee-0.1.4-Ritz-linux-x86_64.AppImage
+sha256sum --ignore-missing -c SHA256SUMS.txt
 
 # Debian / Ubuntu
 sudo apt install ./iarsee-0.1.4-Ritz-linux-x86_64.deb
@@ -23,9 +22,6 @@ iarsee
 tar -xzf iarsee-0.1.4-Ritz-linux-x86_64.tar.gz
 ./iarsee-0.1.4-Ritz-linux-x86_64/bin/iarsee
 ```
-
-Compare downloaded files with the release's `SHA256SUMS.txt` using
-`sha256sum --ignore-missing -c SHA256SUMS.txt`. The artifacts are unsigned.
 
 ## Building from source
 
@@ -94,7 +90,8 @@ per-platform package validation are separate.
   SDK sources, screenshots, and documentation.
 - **Local catalog:** Open `/catalog` and enter
   `<prefix>/share/iarsee/catalog` to browse the bundled `maple` package.
-  The browser accepts a local directory and does not fetch packages.
+  **Browse online** explicitly requests the hosted marketplace. Loading
+  screenshots, installing packages and granting access are separate steps.
   For AppImage users, extract it to a stable directory to access the
   catalog from a predictable path. See [package trust](PACKAGES.md) for
   publisher verification and installation.
@@ -124,7 +121,7 @@ experiment. This branch ships its Windows helper sources only.
 
 ## Windows reference screenshots and Linux display notes
 
-- [Workspace](docs/screenshots/workspace.png)
+- [Workspace](docs/screenshots/ritz-workspace.png)
 - [Channel manager](docs/screenshots/channel.png)
 - [Tiled split panes](docs/screenshots/split.png)
 - [Floating pane](docs/screenshots/floating.png)

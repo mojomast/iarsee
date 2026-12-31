@@ -1,11 +1,10 @@
-# Ritz desktop port handoff
+# Ritz desktop verification
 
-Use `feature/ritz` for 0.1.4 testing; `feature/vermont` remains the 0.1.3
-testing branch. Vermont combines work from the 0.1.2
+Use [v0.1.4](https://github.com/mojomast/iarsee/tree/v0.1.4) to reproduce
+the [Ritz release](https://github.com/mojomast/iarsee/releases/tag/v0.1.4).
+Report the exact commit and package checksum for each test. Vermont combined work from the 0.1.2
 [macOS PR #1](https://github.com/mojomast/iarsee/pull/1) and
-[Linux PR #2](https://github.com/mojomast/iarsee/pull/2). Keep those reviews
-separate. Base Ritz fixes on the same candidate commit and report its SHA
-with each result. Leave shared release tags to the release owner.
+[Linux PR #2](https://github.com/mojomast/iarsee/pull/2).
 
 ## Native verification
 
