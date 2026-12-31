@@ -1,0 +1,6 @@
+version = 3
+id = "studio"
+title = "Signal studio"
+component = "studio.wat"
+actions = ["Reset"]
+permissions = ["channel.activity", "app.storage"]

@@ -105,11 +105,18 @@ impl Menu {
         let mac = crate::platform::IS_MACOS;
         match self {
             Menu::Iarsee => vec![
+                (Mark, "Getting started", "/start", Open(Overlay::Welcome)),
                 (
                     Radio,
                     "Connect to network",
                     if mac { "⌘N" } else { "Ctrl N" },
                     Open(Overlay::Connect),
+                ),
+                (
+                    Radio,
+                    "Saved profiles",
+                    "/profiles",
+                    Open(Overlay::Profiles),
                 ),
                 (
                     SquareTerminal,
@@ -134,6 +141,12 @@ impl Menu {
                     "Join channel",
                     if mac { "⌘T" } else { "Ctrl T" },
                     Open(Overlay::Join),
+                ),
+                (
+                    Settings2,
+                    "Channel manager",
+                    "/channel",
+                    Open(Overlay::Channel),
                 ),
                 (
                     Search,

@@ -102,7 +102,11 @@ impl Spark {
                 _ => {}
             },
             Event::Gap { missed } => self.missed = self.missed.saturating_add(missed),
-            _ => {}
+            Event::Open
+            | Event::Restore { .. }
+            | Event::Command { .. }
+            | Event::Request { .. }
+            | Event::Activity { .. } => {}
         }
 
         let mut view = View::new().line("Channel sparkline — last 32 samples");
@@ -196,5 +200,24 @@ mod tests {
         });
         assert_eq!(app.values.len(), 5);
         assert!(chart(&VecDeque::from([i64::MIN, i64::MAX])).ends_with('█'));
+    }
+
+    #[test]
+    fn opt_in_channel_events_leave_the_view_unchanged() {
+        let mut app = Spark::default();
+        let initial = app.handle(Event::Open);
+        assert_eq!(
+            app.handle(Event::Request {
+                nick: "ada".into(),
+                input: "1 2 3".into(),
+            }),
+            initial
+        );
+        assert_eq!(
+            app.handle(Event::Activity {
+                kind: "message".into(),
+            }),
+            initial
+        );
     }
 }

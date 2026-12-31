@@ -1,0 +1,105 @@
+(component
+  (core module $traffic
+    (memory (export "memory") 1 1)
+    (global $next (mut i32) (i32.const 2048))
+    (global $gap (mut i32) (i32.const 0))
+    (data (i32.const 256) "Room traffic\0aJoins: 000\0aParts: 000\0aKicks: 000\0aTopics: 000\0aMessages: 000\0aActions: 000\0aCap: 999")
+    (data (i32.const 352) "Incomplete: events may have been missed. Reset to start fresh.")
+    (data (i32.const 416) "activityactiongapResetjoinpartkicktopicmessage")
+
+    (func (export "realloc") (param $old i32) (param $old-size i32)
+      (param $align i32) (param $size i32) (result i32)
+      (local $ptr i32)
+      (local.set $ptr
+        (i32.and (i32.add (global.get $next) (i32.sub (local.get $align) (i32.const 1)))
+          (i32.sub (i32.const 0) (local.get $align))))
+      (if (i32.gt_u (local.get $size) (i32.sub (i32.const 65536) (local.get $ptr)))
+        (then unreachable))
+      (global.set $next (i32.add (local.get $ptr) (local.get $size)))
+      (if (local.get $old)
+        (then (memory.copy (local.get $ptr) (local.get $old)
+          (select (local.get $old-size) (local.get $size)
+            (i32.lt_u (local.get $old-size) (local.get $size))))))
+      (local.get $ptr))
+
+    (func $equals (param $ptr i32) (param $len i32) (param $text i32) (param $n i32) (result i32)
+      (local $i i32)
+      (if (i32.ne (local.get $len) (local.get $n)) (then (return (i32.const 0))))
+      (block $done
+        (loop $loop
+          (br_if $done (i32.eq (local.get $i) (local.get $n)))
+          (if (i32.ne (i32.load8_u (i32.add (local.get $ptr) (local.get $i)))
+                      (i32.load8_u (i32.add (local.get $text) (local.get $i))))
+            (then (return (i32.const 0))))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br $loop)))
+      (i32.const 1))
+
+    (func $count (param $value i32) (param $len i32) (param $text i32)
+      (param $n i32) (param $counter i32)
+      (local $count i32)
+      (if (call $equals (local.get $value) (local.get $len) (local.get $text) (local.get $n))
+        (then
+          (local.set $count (i32.load (local.get $counter)))
+          (i32.store (local.get $counter)
+            (i32.add (local.get $count) (i32.lt_u (local.get $count) (i32.const 999)))))))
+
+    (func $digits (param $ptr i32) (param $n i32)
+      (i32.store8 (local.get $ptr) (i32.add (i32.const 48) (i32.div_u (local.get $n) (i32.const 100))))
+      (i32.store8 offset=1 (local.get $ptr)
+        (i32.add (i32.const 48) (i32.rem_u (i32.div_u (local.get $n) (i32.const 10)) (i32.const 10))))
+      (i32.store8 offset=2 (local.get $ptr)
+        (i32.add (i32.const 48) (i32.rem_u (local.get $n) (i32.const 10)))))
+
+    (func (export "event") (param $kind i32) (param $kind-len i32)
+      (param $value i32) (param $value-len i32)
+      (param $author i32) (param $author-len i32) (param $highlight i32) (result i32)
+      (local $panel-len i32)
+      (if (call $equals (local.get $kind) (local.get $kind-len) (i32.const 416) (i32.const 8))
+        (then
+          (call $count (local.get $value) (local.get $value-len) (i32.const 438) (i32.const 4) (i32.const 512))
+          (call $count (local.get $value) (local.get $value-len) (i32.const 442) (i32.const 4) (i32.const 516))
+          (call $count (local.get $value) (local.get $value-len) (i32.const 446) (i32.const 4) (i32.const 520))
+          (call $count (local.get $value) (local.get $value-len) (i32.const 450) (i32.const 5) (i32.const 524))
+          (call $count (local.get $value) (local.get $value-len) (i32.const 455) (i32.const 7) (i32.const 528))
+          (call $count (local.get $value) (local.get $value-len) (i32.const 424) (i32.const 6) (i32.const 532))))
+      (if (call $equals (local.get $kind) (local.get $kind-len) (i32.const 430) (i32.const 3))
+        (then (global.set $gap (i32.const 1))))
+      (if (i32.and
+            (call $equals (local.get $kind) (local.get $kind-len) (i32.const 424) (i32.const 6))
+            (call $equals (local.get $value) (local.get $value-len) (i32.const 433) (i32.const 5)))
+        (then
+          (memory.fill (i32.const 512) (i32.const 0) (i32.const 24))
+          (global.set $gap (i32.const 0))))
+
+      (memory.copy (i32.const 1024) (i32.const 256) (i32.const 93))
+      (call $digits (i32.const 1044) (i32.load (i32.const 512)))
+      (call $digits (i32.const 1055) (i32.load (i32.const 516)))
+      (call $digits (i32.const 1066) (i32.load (i32.const 520)))
+      (call $digits (i32.const 1078) (i32.load (i32.const 524)))
+      (call $digits (i32.const 1092) (i32.load (i32.const 528)))
+      (call $digits (i32.const 1105) (i32.load (i32.const 532)))
+      (local.set $panel-len (i32.const 93))
+      (if (global.get $gap)
+        (then
+          ;; Replace the cap hint so the warning fits the host's eight-line limit.
+          (memory.copy (i32.const 1109) (i32.const 352) (i32.const 62))
+          (local.set $panel-len (i32.const 147))))
+      ;; Return panel text and no draft.
+      (i32.store (i32.const 0) (i32.const 1024))
+      (i32.store (i32.const 4) (local.get $panel-len))
+      (i32.store (i32.const 8) (i32.const 0))
+      (global.set $next (i32.const 2048))
+      (i32.const 0)))
+
+  (core instance $traffic (instantiate $traffic))
+  (alias core export $traffic "memory" (core memory $memory))
+  (alias core export $traffic "realloc" (core func $realloc))
+  (alias core export $traffic "event" (core func $event))
+  (type $event-type (func
+    (param "kind" string) (param "value" string) (param "author" string)
+    (param "highlight" bool) (result (tuple string (option string)))))
+  (func $on-event (type $event-type)
+    (canon lift (core func $event) (memory $memory) (realloc $realloc)))
+  (export "on-event" (func $on-event))
+)

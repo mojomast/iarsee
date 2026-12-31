@@ -1,4 +1,5 @@
 use super::*;
+use gpui_kit::component::menu::ContextMenuExt;
 
 fn body(line: &Line, t: &Theme, color: u32, line_height: f32) -> AnyElement {
     if !line.text.chars().any(char::is_control) {
@@ -48,10 +49,11 @@ fn body(line: &Line, t: &Theme, color: u32, line_height: f32) -> AnyElement {
 fn message(
     line: &Line,
     index: usize,
-    session: &crate::model::Session,
     ui: &Iarsee,
     narrow: bool,
     pane_width: f32,
+    key: Key,
+    owner: WeakEntity<Iarsee>,
 ) -> AnyElement {
     let t = &ui.ws.theme;
     let compact = ui.ws.compact;
@@ -61,7 +63,7 @@ fn message(
         t.font_size
     };
     let line_height = (font_size * if compact { 1.38 } else { 1.5 }).round();
-    let me = line.nick == session.nick;
+    let me = line.nick == ui.ws.links[key.0].session.nick;
     let mut name = if me {
         t.accent
     } else {
@@ -118,6 +120,11 @@ fn message(
         line_height,
         nick_width - if compact { 11. } else { 0. },
     );
+    let target = if matches!(line.kind, Kind::Chat | Kind::Action | Kind::Notice) {
+        ui.nick_target(key, &line.nick)
+    } else {
+        None
+    };
     row()
         .id(("message", index))
         .w_full()
@@ -163,6 +170,7 @@ fn message(
         })
         .child(
             div()
+                .id(("message-nick", index))
                 .w(px(nick_width))
                 .when(nick.is_some(), |s| s.flex().justify_end())
                 .when(compact, |s| {
@@ -179,7 +187,10 @@ fn message(
                         .line_height(px(line_height))
                         .text_color(rgb(name))
                         .into_any_element()
-                })),
+                }))
+                .context_menu(move |menu, _, _| {
+                    nick_menu::menu(menu, owner.clone(), target.clone())
+                }),
         )
         .child(
             div()
@@ -324,7 +335,9 @@ impl Iarsee {
                 .read_with(cx, |this, _| {
                     let session = &this.ws.links[key.0].session;
                     match session.buffers[key.1].lines.get(index) {
-                        Some(line) => message(line, index, session, this, narrow, pane_width),
+                        Some(line) => {
+                            message(line, index, this, narrow, pane_width, key, owner.clone())
+                        }
                         None => div().into_any_element(),
                     }
                 })

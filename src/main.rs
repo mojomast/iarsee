@@ -1,7 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod automation;
+mod channel;
 mod city;
 mod commands;
+mod credentials;
 mod demo;
 mod formatting;
 mod landscape;
@@ -12,6 +15,7 @@ mod pixel_sky;
 mod platform;
 mod plugins;
 mod portraits;
+mod profiles;
 mod state;
 mod storage;
 mod theme;
@@ -20,19 +24,12 @@ mod workspace;
 
 use gpui_kit::{component::TitleBar, *};
 
-const VERSION: &str = concat!(
-    env!("CARGO_PKG_VERSION_MAJOR"),
-    ".",
-    env!("CARGO_PKG_VERSION_MINOR"),
-    ".",
-    env!("CARGO_PKG_VERSION_PATCH"),
-    " ",
-    env!("CARGO_PKG_VERSION_PRE")
-);
-const CODENAME: &str = "Genesis";
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+const CODENAME: &str = "Supernintendo Chalmers";
 
 fn spawn_main_window(handle: tokio::runtime::Handle, cx: &mut App) {
-    let bounds = Bounds::centered(None, size(px(1180.), px(740.)), cx);
+    let bounds = ui::layout::startup_bounds(cx)
+        .unwrap_or_else(|| Bounds::centered(None, size(px(1180.), px(740.)), cx));
     let mut options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         window_min_size: Some(size(px(820.), px(550.))),
@@ -163,6 +160,19 @@ fn install_macos_menus(cx: &mut App) {
 }
 
 fn main() {
+    if plugins::wasm_worker::maybe_run() {
+        return;
+    }
+    if let Some(result) = plugins::packages::cli() {
+        match result {
+            Ok(status) => println!("{status}"),
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(3)
         .enable_all()

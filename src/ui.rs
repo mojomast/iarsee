@@ -18,8 +18,14 @@ use gpui_kit::{
 use std::{collections::HashMap, time::Duration};
 
 mod about;
+mod app_window;
+mod channel;
 mod chrome;
+pub(crate) mod layout;
+mod widgets;
 use chrome::{Glyph, Menu};
+mod connection;
+mod nick_menu;
 mod panels;
 mod phosphor;
 mod pixel_icons;
@@ -62,9 +68,12 @@ pub mod menu_actions {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Overlay {
+    Welcome,
+    Channel,
     Palette,
     Themes,
     Connect,
+    Profiles,
     Join,
     Search,
     Settings,
@@ -88,17 +97,29 @@ enum Choice {
     Submit,
     Send,
     Tls,
+    SaveProfile,
+    Login(&'static str),
+    Layout,
+    DockApp,
+    PopApp,
+    ReloadApps,
+    Widget(String, String),
+    LoadProfile(usize),
+    ProfilePage(usize),
+    ForgetProfile(usize),
+    ConfirmForget(usize),
+    CancelForget,
     Logs,
     Density,
     Style(Appearance),
     Invoke(String, String),
-    StartApp(String, Option<crate::plugins::Scope>),
+    StartApp(Box<crate::plugins::Entry>, Option<crate::plugins::Scope>),
     Review(String),
     AppAction(String, String),
     UseDraft(String, String),
     Grant(String),
-    Credits,
-    Replay,
+    RevokeChannels,
+    Reel(&'static str),
     Float,
     Dismiss,
 }
@@ -123,8 +144,10 @@ struct Floating {
 
 pub struct Iarsee {
     ws: Workspace,
-    credits: bool,
-    genesis: std::time::Instant,
+    reel: about::Reel,
+    layout: layout::Layout,
+    docked: Option<String>,
+    form_input: Entity<InputState>,
     app_id: String,
     ink: phosphor::Ink,
     scale: f32,
@@ -137,6 +160,7 @@ pub struct Iarsee {
     focused_field: Option<EntityId>,
     floating: Option<Floating>,
     tls: bool,
+    forget: Option<usize>,
     overlay: Option<Overlay>,
     panel_focus: FocusHandle,
     menu: Option<Menu>,
@@ -199,13 +223,20 @@ impl Iarsee {
         let composer =
             cx.new(|cx| InputState::new(window, cx).placeholder("Write a message or /command"));
         let prompt = cx.new(|cx| InputState::new(window, cx));
+        let form_input = cx.new(|cx| InputState::new(window, cx));
+        cx.subscribe_in(&form_input, window, |this, _, event, window, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.form_submit(window, cx);
+            }
+        })
+        .detach();
         let nick = cx.new(|cx| InputState::new(window, cx).placeholder("Nickname"));
         let channels = cx.new(|cx| InputState::new(window, cx).placeholder("#channel, #another"));
         let account = cx.new(|cx| InputState::new(window, cx).placeholder("Optional"));
         let password = cx.new(|cx| {
             InputState::new(window, cx)
                 .masked(true)
-                .placeholder("Session only")
+                .placeholder("Optional · masked")
         });
         cx.subscribe_in(&composer, window, |this, _, ev, window, cx| {
             if matches!(ev, InputEvent::PressEnter { .. }) {
@@ -226,6 +257,16 @@ impl Iarsee {
                 }
                 InputEvent::Change => {
                     this.choice = 0;
+                    // A password entered for one endpoint must never follow an edit
+                    // to a different server or login identity.
+                    if this.overlay == Some(Overlay::Connect)
+                        && [&this.prompt, &this.nick, &this.account]
+                            .iter()
+                            .any(|input| input.entity_id() == field.entity_id())
+                        && !this.password.read(cx).value().is_empty()
+                    {
+                        this.clear_password(window, cx);
+                    }
                     cx.notify();
                 }
                 _ => {}
@@ -236,6 +277,8 @@ impl Iarsee {
         cx.spawn_in(window, async move |weak, cx| {
             let watcher = theme::watch();
             let mut reload_at = None;
+            let plugins = crate::plugins::watch_sources();
+            let mut rescan_at = None;
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(40))
@@ -243,6 +286,19 @@ impl Iarsee {
                 if weak
                     .update_in(cx, |this, window, cx| {
                         let old = this.ws.active;
+                        if plugins
+                            .as_ref()
+                            .is_some_and(|(_, rx)| rx.try_recv().is_ok())
+                        {
+                            rescan_at =
+                                Some(std::time::Instant::now() + Duration::from_millis(400));
+                        }
+                        if rescan_at.is_some_and(|at| std::time::Instant::now() >= at) {
+                            rescan_at = None;
+                            this.docked = None;
+                            this.ws.alert = this.ws.plugins.command("reload");
+                            cx.notify();
+                        }
                         if watcher
                             .as_ref()
                             .is_some_and(|(_, rx)| rx.try_recv().is_ok())
@@ -261,10 +317,40 @@ impl Iarsee {
                             }
                             cx.notify();
                         }
+                        this.ws.focused = window.is_window_active();
                         if this.ws.tick() {
                             this.switched(old, window, cx);
                             cx.notify();
                         } else if this.animate_about(cx) {
+                            cx.notify();
+                        }
+                        if std::mem::take(&mut this.ws.flash) {
+                            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+                            if let Ok(handle) = window.window_handle() {
+                                match handle.as_raw() {
+                                    RawWindowHandle::Win32(win) => {
+                                        crate::automation::flash_window(win.hwnd.get());
+                                    }
+                                    RawWindowHandle::AppKit(_) => {
+                                        crate::automation::flash_window(0);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        this.layout_tick(window, cx);
+                        for (scope, text) in this.ws.plugins.take_replies() {
+                            if this.ws.links.get(scope.key.0).is_some_and(|link| {
+                                link.endpoint == scope.network
+                                    && link
+                                        .session
+                                        .buffers
+                                        .get(scope.key.1)
+                                        .is_some_and(|b| b.name == scope.channel)
+                            }) && let Err(message) = this.ws.send_scoped(scope.key, &text)
+                            {
+                                this.ws.alert = message;
+                            }
                             cx.notify();
                         }
                     })
@@ -277,8 +363,10 @@ impl Iarsee {
         .detach();
         Self {
             ws: Workspace::new(runtime),
-            credits: false,
-            genesis: std::time::Instant::now(),
+            reel: Default::default(),
+            layout: Default::default(),
+            docked: None,
+            form_input,
             app_id: String::new(),
             ink: phosphor::Ink::default(),
             scale: window.scale_factor(),
@@ -291,6 +379,7 @@ impl Iarsee {
             focused_field: None,
             floating: None,
             tls: true,
+            forget: None,
             overlay: None,
             panel_focus: cx.focus_handle(),
             menu: None,
@@ -414,8 +503,7 @@ impl Iarsee {
 
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.overlay == Some(Overlay::Connect) {
-            self.password
-                .update(cx, |s, cx| s.set_value("", window, cx));
+            self.clear_password(window, cx);
         }
         self.ws.results = None;
         self.overlay = None;
@@ -424,17 +512,24 @@ impl Iarsee {
 
     fn open(&mut self, panel: Overlay, window: &mut Window, cx: &mut Context<Self>) {
         if self.overlay == Some(Overlay::Connect) {
-            self.password
-                .update(cx, |s, cx| s.set_value("", window, cx));
+            self.clear_password(window, cx);
         }
+        self.forget = None;
         if panel == Overlay::Connect {
             self.tls = true;
+            for field in [&self.nick, &self.channels, &self.account] {
+                field.update(cx, |s, cx| s.set_value("", window, cx));
+            }
         }
         self.ws.results = None;
         self.overlay = Some(panel);
         if panel == Overlay::About {
-            self.credits = false;
-            self.genesis = std::time::Instant::now();
+            self.reel = Default::default();
+        }
+        if matches!(panel, Overlay::LocalApp | Overlay::Review) {
+            self.docked = None;
+            self.form_input
+                .update(cx, |s, cx| *s = InputState::new(window, cx));
         }
         self.choice = 0;
         if panel == Overlay::Themes {
@@ -463,6 +558,9 @@ impl Iarsee {
                 window.focus(&self.panel_focus, cx);
             }
         });
+        if panel == Overlay::Channel {
+            self.open_channel(window, cx);
+        }
     }
 
     fn act(&mut self, action: Choice, window: &mut Window, cx: &mut Context<Self>) {
@@ -476,8 +574,33 @@ impl Iarsee {
                 self.choice = 0;
             }
             Choice::Dismiss => {}
-            Choice::Credits => self.credits = !self.credits,
-            Choice::Replay => self.genesis = std::time::Instant::now(),
+            Choice::Reel(control) => self.reel.control(control),
+            Choice::Layout => self.toggle_layout(window, cx),
+            Choice::Login("save") => self.save_login(window, cx),
+            Choice::Login("load") => self.load_login(window, cx),
+            Choice::Login(_) => self.forget_login(window, cx),
+            Choice::ReloadApps => {
+                self.docked = None;
+                self.ws.alert = self.ws.plugins.command("reload");
+            }
+            Choice::DockApp => {
+                self.docked = if self.overlay == Some(Overlay::LocalApp) {
+                    Some(self.app_id.clone())
+                } else {
+                    None
+                };
+                self.close(window, cx);
+            }
+            Choice::PopApp => {
+                self.docked = None;
+                self.close(window, cx);
+                self.pop_app(cx);
+            }
+            Choice::Widget(id, input) => {
+                if let Err(error) = self.ws.plugins.invoke(&id, &input) {
+                    self.ws.alert = error;
+                }
+            }
             Choice::Review(id) => {
                 self.app_id = id;
                 self.open(Overlay::Review, window, cx);
@@ -487,13 +610,16 @@ impl Iarsee {
                     self.ws.alert = error.into();
                 }
             }
-            Choice::StartApp(id, scope) => {
-                if scope.is_some() && scope != self.ws.app_scope() {
+            Choice::RevokeChannels => self.ws.plugins.revoke_all_channels(),
+            Choice::StartApp(reviewed, scope) => {
+                if !self.ws.plugins.entries().contains(&reviewed) {
+                    self.ws.alert = "Package changed. Review its permissions again.".into();
+                } else if scope.is_some() && scope != self.ws.app_scope() {
                     self.ws.alert = "Channel changed. Check the app permission again.".into();
-                } else if let Err(error) = self.ws.plugins.start_app(&id, scope) {
+                } else if let Err(error) = self.ws.plugins.start_app(&reviewed.id, scope) {
                     self.ws.alert = error;
                 } else {
-                    self.app_id = id;
+                    self.app_id = reviewed.id;
                     self.open(Overlay::LocalApp, window, cx);
                 }
             }
@@ -553,17 +679,50 @@ impl Iarsee {
                 }
                 self.ws.set_appearance(prefs);
             }
+            Choice::SaveProfile => {
+                self.ws.alert = match self
+                    .connection_profile(cx)
+                    .and_then(|p| self.ws.save_profile(p))
+                {
+                    Ok(()) => {
+                        "Profile saved. Use Save login to store a TLS password separately.".into()
+                    }
+                    Err(error) => error,
+                };
+            }
+            Choice::LoadProfile(i) => self.load_profile(i, window, cx),
+            Choice::ProfilePage(i) => {
+                self.choice = i;
+                self.forget = None;
+            }
+            Choice::ForgetProfile(i) => self.forget = Some(i),
+            Choice::ConfirmForget(i) => {
+                if self.forget == Some(i) {
+                    self.forget = None;
+                    let cleared = self
+                        .ws
+                        .profiles
+                        .get(i)
+                        .map_or(Ok(()), crate::credentials::forget);
+                    if let Err(error) = cleared.and_then(|_| self.ws.remove_profile(i)) {
+                        self.ws.alert = error;
+                    }
+                    self.choice = self.choice.min(self.ws.profiles.len().saturating_sub(1));
+                }
+            }
+            Choice::CancelForget => self.forget = None,
             Choice::Tls => {
                 self.tls = !self.tls;
-                self.password
-                    .update(cx, |s, cx| s.set_value("", window, cx));
+                self.clear_password(window, cx);
                 let address = self.prompt.read(cx).value().to_string();
                 let (old, new) = if self.tls {
                     (":6667", ":6697")
                 } else {
                     (":6697", ":6667")
                 };
-                if let Some(host) = address.strip_suffix(old) {
+                if let Some(host) = address.strip_suffix(old)
+                    && (!host.contains(':') || host.ends_with(']'))
+                {
                     self.prompt
                         .update(cx, |s, cx| s.set_value(format!("{host}{new}"), window, cx));
                 }
@@ -588,48 +747,12 @@ impl Iarsee {
             Choice::Submit => {
                 let text = self.prompt.read(cx).value().trim().to_string();
                 match self.overlay {
+                    Some(Overlay::Channel) => self.channel_submit(window, cx),
                     Some(Overlay::Connect) => {
-                        let (host, port) = text
-                            .rsplit_once(':')
-                            .map(|(host, p)| (host, p.parse::<u16>().unwrap_or(0)))
-                            .unwrap_or((&text, if self.tls { 6697 } else { 6667 }));
-                        let nick = self.nick.read(cx).value().trim().to_string();
-                        let channels = self
-                            .channels
-                            .read(cx)
-                            .value()
-                            .split([',', ' '])
-                            .filter(|s| !s.is_empty())
-                            .map(|s| {
-                                if s.starts_with(['#', '&']) {
-                                    s.to_owned()
-                                } else {
-                                    format!("#{s}")
-                                }
-                            })
-                            .collect();
-                        let password = self.password.read(cx).value().to_string();
-                        let account = self.account.read(cx).value().trim().to_string();
-                        let sasl = if self.tls && !password.is_empty() {
-                            Some((
-                                if account.is_empty() {
-                                    nick.clone()
-                                } else {
-                                    account
-                                },
-                                password,
-                            ))
-                        } else {
-                            None
-                        };
-                        self.ws.connect(Server {
-                            host: host.trim_matches(['[', ']']).into(),
-                            port,
-                            tls: self.tls,
-                            nick,
-                            channels,
-                            sasl,
-                        });
+                        match self.connection_server(cx) {
+                            Ok(server) => self.ws.connect(server),
+                            Err(error) => self.ws.alert = error,
+                        }
                         if self.ws.alert.is_empty() {
                             self.close(window, cx);
                         }
@@ -672,8 +795,11 @@ impl Iarsee {
                 }
                 let lower = input.to_ascii_lowercase();
                 let panel = match lower.as_str() {
+                    "/start" => Some(Overlay::Welcome),
+                    "/channel" | "/bans" => Some(Overlay::Channel),
                     "/palette" => Some(Overlay::Palette),
                     "/connect" | "/server" => Some(Overlay::Connect),
+                    "/profiles" => Some(Overlay::Profiles),
                     "/theme" => Some(Overlay::Themes),
                     "/search" => Some(Overlay::Search),
                     "/join" | "/j" => Some(Overlay::Join),
@@ -697,6 +823,9 @@ impl Iarsee {
                         self.app_id = id.into();
                         self.open(Overlay::LocalApp, window, cx);
                     })
+                } else if lower == "/layout" {
+                    self.toggle_layout(window, cx);
+                    Ok(())
                 } else if lower == "/float" {
                     self.act(Choice::Float, window, cx);
                     Ok(())
@@ -710,17 +839,12 @@ impl Iarsee {
                 };
                 match result {
                     Ok(()) => {
-                        if !lower.contains("nickserv")
-                            && app.is_none()
-                            && !lower.starts_with("/msg ")
-                            && !lower.starts_with("/query ")
-                            && (old.1 == 0
-                                || self.ws.links[old.0]
-                                    .session
-                                    .channel_target(&self.ws.buffer(old).name)
-                                    .is_some())
-                            && !lower.starts_with("/join ")
-                            && !lower.starts_with("/j ")
+                        if !lower.starts_with('/')
+                            && !lower.contains("nickserv")
+                            && self.ws.links[old.0]
+                                .session
+                                .channel_target(&self.ws.buffer(old).name)
+                                .is_some()
                         {
                             if self.history.len() >= 200 {
                                 self.history.remove(0);
@@ -815,6 +939,7 @@ impl Iarsee {
             }
             (true, "t") => Choice::Open(Overlay::Join),
             (true, "n") => Choice::Open(Overlay::Connect),
+            (true, "s") if self.overlay == Some(Overlay::Connect) => Choice::SaveProfile,
             (true, "\\") => Choice::Run("/split".into()),
             (true, "[") if crate::platform::IS_MACOS && k.modifiers.shift => {
                 Choice::Run("/prev".into())
@@ -826,10 +951,30 @@ impl Iarsee {
                 Choice::Run(if k.modifiers.shift { "/prev" } else { "/next" }.into())
             }
             (true, ",") => Choice::Open(Overlay::Settings),
+            (_, "escape") if self.overlay == Some(Overlay::Profiles) && self.forget.is_some() => {
+                Choice::CancelForget
+            }
             (_, "escape") => Choice::Close,
-            (_, "left" | "right") if self.overlay == Some(Overlay::About) => Choice::Credits,
+            (_, "up" | "down") if self.overlay == Some(Overlay::Profiles) => {
+                let len = self.ws.profiles.len().max(1);
+                self.choice = (self.choice + if key == "up" { len - 1 } else { 1 }) % len;
+                Choice::CancelForget
+            }
+            (_, "enter") if self.overlay == Some(Overlay::Profiles) && self.forget.is_none() => {
+                if self.ws.profiles.is_empty() {
+                    Choice::Open(Overlay::Connect)
+                } else {
+                    Choice::LoadProfile(self.choice)
+                }
+            }
+            (_, "left") if self.overlay == Some(Overlay::About) => Choice::Reel("changelog"),
+            (_, "right") if self.overlay == Some(Overlay::About) => Choice::Reel("credits"),
+            (_, "up") if self.overlay == Some(Overlay::About) => Choice::Reel("up"),
+            (_, "down") if self.overlay == Some(Overlay::About) => Choice::Reel("down"),
             (_, "enter") if self.overlay == Some(Overlay::About) => Choice::Close,
-            (_, "space") if self.animate_about(cx) => Choice::Replay,
+            (_, "space") if self.overlay == Some(Overlay::About) && self.reel_motion(cx) => {
+                Choice::Reel("pause")
+            }
             (_, "up" | "down") if self.overlay == Some(Overlay::Palette) => {
                 let len = self.choices(cx).len().max(1);
                 self.choice = (self.choice + if key == "up" { len - 1 } else { 1 }) % len;

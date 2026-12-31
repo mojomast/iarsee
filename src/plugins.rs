@@ -1,8 +1,13 @@
 //! Opt-in extensions. Guest code and file I/O stay off the UI thread.
 
 mod apps;
+mod launcher;
+mod native;
+pub(crate) mod packages;
+mod snapshot;
+pub(crate) mod wasm_worker;
 pub use apps::Scope;
-use apps::{App, Spec};
+use apps::{App, AppStatus, Spec};
 
 use crate::model::{Kind, Line};
 use serde::Deserialize;
@@ -26,7 +31,8 @@ use wasmtime::{
 
 const DEMO_NETWORK: &str = "iarsee Lab";
 const QUEUE_SIZE: usize = 32;
-const MAX_PACKAGES: usize = 8;
+const MAX_PACKAGES: usize = 16;
+const MAX_RUNNING_APPS: usize = 8;
 const MAX_DIRECTORY_ENTRIES: usize = 64;
 const MAX_MANIFEST_BYTES: usize = 4 * 1024;
 const MAX_COMPONENT_BYTES: usize = 256 * 1024;
@@ -34,9 +40,41 @@ const FUEL: u64 = 50_000;
 const MAX_TEXT_BYTES: usize = 2048;
 const MAX_NOTICE_CHARS: usize = 256;
 
+/// Development only. Never restart changed code under an old grant.
+pub fn watch_sources() -> Option<(notify::RecommendedWatcher, Receiver<()>)> {
+    use notify::Watcher;
+    if !std::env::args_os().any(|arg| arg == "--watch-plugins") {
+        return None;
+    }
+    let (tx, rx) = mpsc::sync_channel(1);
+    let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+        if let Ok(event) = event
+            && !event.kind.is_access()
+            && event.paths.iter().any(|path| {
+                path.extension().is_some_and(|ext| {
+                    ["toml", "wat", "wasm", "exe", "key"]
+                        .iter()
+                        .any(|suffix| ext.eq_ignore_ascii_case(suffix))
+                })
+            })
+        {
+            let _ = tx.try_send(());
+        }
+    })
+    .ok()?;
+    watcher
+        .watch(
+            &crate::platform::plugins_dir(),
+            notify::RecursiveMode::Recursive,
+        )
+        .ok()?;
+    Some((watcher, rx))
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Entry {
     pub id: String,
+    pub publisher: Option<String>,
     pub title: String,
     pub actions: Vec<String>,
     pub enabled: bool,
@@ -45,10 +83,16 @@ pub struct Entry {
     pub app: Option<Spec>,
     pub scope: Option<Scope>,
     pub draft: Option<String>,
+    /// Eligible v3 observations dropped before dispatch, across starts in this host session.
+    pub missed: u64,
+    /// Last v3 failure or grant revocation, cleared after a successful start.
+    pub error: Option<String>,
 }
 
 pub struct Host {
     apps: BTreeMap<String, App>,
+    app_status: BTreeMap<String, AppStatus>,
+    apps_changed: bool,
     catalog: watch::Receiver<Vec<Entry>>,
     dropped_chat: AtomicUsize,
     work: Option<SyncSender<Work>>,
@@ -78,6 +122,8 @@ impl Host {
         });
         Self {
             apps: BTreeMap::new(),
+            app_status: BTreeMap::new(),
+            apps_changed: false,
             work: startup_error.is_none().then_some(work),
             catalog,
             dropped_chat: AtomicUsize::new(0),
@@ -93,15 +139,18 @@ impl Host {
         for entry in &mut entries {
             if let Some(app) = self.apps.get(&entry.id) {
                 app.render(entry);
+            } else if let Some(status) = self.app_status.get(&entry.id) {
+                status.render(entry);
             }
         }
         entries
     }
 
     pub fn changed(&mut self) -> bool {
-        let mut dirty = self.catalog.has_changed().unwrap_or(false);
-        if dirty {
+        let mut dirty = std::mem::take(&mut self.apps_changed);
+        if self.catalog.has_changed().unwrap_or(false) {
             self.catalog.borrow_and_update();
+            dirty = true;
         }
         for app in self.apps.values_mut() {
             dirty |= app.changed();
@@ -133,6 +182,10 @@ impl Host {
 
     /// Accepts either the full `/plugin …` command or its argument string.
     pub fn command(&mut self, input: &str) -> String {
+        if matches!(input.trim(), "reload" | "/plugin reload") {
+            *self = Self::new();
+            return "Rescanning packages. All previous grants have expired.".into();
+        }
         if matches!(input.trim(), "list" | "/plugin list") {
             return self
                 .entries()
@@ -154,7 +207,7 @@ impl Host {
         }
         let work = match (words.next(), words.next(), words.next()) {
             (None | Some("help"), None, None) => return Err(plugin_help()),
-            (Some("disable"), Some(id), None) if self.apps.remove(id).is_some() => return Ok(()),
+            (Some("disable"), Some(id), None) if self.stop_app(id, None) => return Ok(()),
             (Some("enable"), Some(id), None)
                 if self
                     .catalog
@@ -204,13 +257,7 @@ impl Host {
 
     pub fn drain(&mut self) -> Vec<String> {
         let mut notices = Vec::new();
-        self.apps.retain(|id, app| {
-            if let Some(error) = app.failure() {
-                notices.push(format!("App {id} stopped: {}", plain_notice(&error)));
-                return false;
-            }
-            true
-        });
+        self.drain_app_failures(&mut notices);
         notices.extend(self.startup_error.take());
         notices.extend(self.notices.try_iter().take(QUEUE_SIZE));
         let missed = self.dropped_chat.swap(0, Ordering::Relaxed);
@@ -228,7 +275,7 @@ impl Host {
 }
 
 fn plugin_help() -> &'static str {
-    "Usage: /plugin list | enable <id> | disable <id> | help. Inspect permissions in /plugin. Open an enabled app with /app <id>."
+    "Usage: /plugin list | enable <id> | disable <id> | reload | help. Reload revokes all grants. Open an enabled app with /app <id>."
 }
 
 fn demo_channel_chat(network: &str, channel: &str, line: &Line) -> bool {
@@ -273,14 +320,22 @@ enum Permission {
     DemoChannelChat,
     #[serde(rename = "channel.read")]
     Read,
+    #[serde(rename = "channel.activity")]
+    Activity,
+    #[serde(rename = "channel.commands")]
+    Commands,
     #[serde(rename = "channel.draft")]
     Draft,
+    #[serde(rename = "channel.reply")]
+    Reply,
+    #[serde(rename = "app.storage")]
+    Storage,
 }
 
 impl Manifest {
     fn parse(text: &str, directory_name: &str) -> Result<Self, String> {
-        let manifest: Self = toml::from_str(text)
-            .map_err(|error| format!("invalid manifest: {}", error.message()))?;
+        let manifest: Self =
+            toml::from_str(text).map_err(|_| "invalid manifest syntax or fields")?;
         let label = |s: &str, max: usize| {
             !s.is_empty()
                 && s.trim() == s
@@ -304,9 +359,13 @@ impl Manifest {
             }
             2 => app && permissions.is_empty(),
             3 => {
-                app && permissions.iter().enumerate().all(|(i, p)| {
-                    *p != Permission::DemoChannelChat && !permissions[..i].contains(p)
-                })
+                app && !(permissions.contains(&Permission::Read)
+                    && permissions.contains(&Permission::Commands))
+                    && (!permissions.contains(&Permission::Reply)
+                        || permissions.contains(&Permission::Commands))
+                    && permissions.iter().enumerate().all(|(i, p)| {
+                        *p != Permission::DemoChannelChat && !permissions[..i].contains(p)
+                    })
             }
             _ => false,
         };
@@ -345,12 +404,17 @@ fn valid_id(name: &str) -> bool {
 
 struct Package {
     component: PathBuf,
+    digest: Option<String>,
     permission: Option<Permission>,
     entry: Entry,
 }
 
 fn discover(root: &Path, notify: &impl Fn(String)) -> BTreeMap<String, Package> {
     let mut packages = BTreeMap::new();
+    if fs::symlink_metadata(root).is_ok_and(|metadata| is_link(&metadata)) {
+        notify("Ignored linked plugin directory.".into());
+        return packages;
+    }
     let listed = fs::read_dir(root);
     let entries = match listed {
         Ok(entries) => entries,
@@ -382,6 +446,9 @@ fn discover(root: &Path, notify: &impl Fn(String)) -> BTreeMap<String, Package> 
             continue;
         }
         let name = entry.file_name();
+        if name == packages::STATE_DIR {
+            continue;
+        }
         let Some(name) = name.to_str().filter(|name| valid_id(name)) else {
             notify("Ignored plugin directory with an invalid name.".into());
             continue;
@@ -392,17 +459,43 @@ fn discover(root: &Path, notify: &impl Fn(String)) -> BTreeMap<String, Package> 
             ));
             break;
         }
-        let manifest = read_bounded(&entry.path().join("plugin.toml"), MAX_MANIFEST_BYTES)
-            .and_then(|bytes| String::from_utf8(bytes).map_err(|_| "manifest is not UTF-8".into()))
-            .and_then(|text| Manifest::parse(&text, name));
+        let manifest = packages::inspect(&entry.path()).and_then(|verified| {
+            if let Some(v) = verified {
+                Ok((v.manifest, Some(v.publisher), Some(v.component_sha256)))
+            } else {
+                let bytes = read_bounded(&entry.path().join("plugin.toml"), MAX_MANIFEST_BYTES)?;
+                let text = std::str::from_utf8(&bytes).map_err(|_| "manifest is not UTF-8")?;
+                Ok((Manifest::parse(text, name)?, None, None))
+            }
+        });
         match manifest {
-            Ok(manifest) => {
+            Ok((manifest, publisher, digest)) => {
                 let component = entry.path().join(&manifest.component);
-                let app =
+                let mut app =
                     (manifest.version == 3).then(|| Spec::new(&component, &manifest.permissions));
+                if let Some(spec) = &mut app {
+                    spec.digest.clone_from(&digest);
+                    if !spec.native && spec.digest.is_none() {
+                        use sha2::{Digest, Sha256};
+                        match read_bounded(&component, 4 * 1024 * 1024) {
+                            Ok(bytes) => {
+                                spec.digest = Some(format!("{:x}", Sha256::digest(&bytes)))
+                            }
+                            Err(_) => {
+                                notify(format!("Cannot inspect plugin {name}."));
+                                continue;
+                            }
+                        }
+                    }
+                    if spec.native && digest.is_some() && spec.fingerprint != digest {
+                        spec.approved = false;
+                        spec.fingerprint = None;
+                    }
+                }
                 let permission = manifest.permissions.first().copied();
                 let entry = Entry {
                     id: manifest.id.clone(),
+                    publisher,
                     title: if manifest.version == 1 {
                         manifest.id.clone()
                     } else {
@@ -417,6 +510,7 @@ fn discover(root: &Path, notify: &impl Fn(String)) -> BTreeMap<String, Package> 
                     manifest.id,
                     Package {
                         component,
+                        digest,
                         permission,
                         entry,
                     },
@@ -511,7 +605,8 @@ impl Plugin {
             .memory_size(memory)
             .table_elements(1024)
             .instances(8)
-            .memories(2)
+            // Wasmtime's byte limit applies to each linear memory individually.
+            .memories(1)
             .tables(2)
             .trap_on_grow_failure(true)
             .build();
@@ -529,7 +624,6 @@ impl Plugin {
         };
         self.store.set_fuel(FUEL)?;
         let (result,) = handler.call(&mut self.store, (input,))?;
-        handler.post_return(&mut self.store)?;
         self.panel = result.lines().take(6).map(plain_notice).collect();
         Ok(())
     }
@@ -549,7 +643,6 @@ impl Plugin {
             &mut self.store,
             (channel.into(), nick.into(), text.into(), highlight),
         )?;
-        on_message.post_return(&mut self.store)?;
         Ok(notice)
     }
 }
@@ -566,16 +659,16 @@ fn run_worker(
             dropped.fetch_add(1, Ordering::Relaxed);
         }
     };
-    let engine = match engine() {
-        Ok(engine) => engine,
-        Err(error) => {
-            notify(format!("Could not initialize Wasmtime: {error}"));
-            return;
-        }
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        notify("Cannot start plugin supervisor".into());
+        return;
     };
     let packages = discover(&crate::platform::plugins_dir(), &notify);
-    let mut enabled = BTreeMap::<String, Plugin>::new();
-    let publish = |enabled: &BTreeMap<String, Plugin>| {
+    let mut enabled = BTreeMap::<String, wasm_worker::Worker>::new();
+    let publish = |enabled: &BTreeMap<String, wasm_worker::Worker>| {
         let entries = packages
             .iter()
             .map(|(id, p)| {
@@ -598,14 +691,17 @@ fn run_worker(
     };
     publish(&enabled);
     while let Ok(work) = jobs.recv() {
+        if updates.is_closed() {
+            break;
+        }
         let changed = !matches!(work, Work::Chat { .. });
         let previous = enabled.len();
         match work {
             Work::Invoke(id, input) => {
                 if let Some(plugin) = enabled.get_mut(&id) {
-                    if let Err(error) = plugin.invoke(input) {
+                    if runtime.block_on(plugin.invoke(input)).is_err() {
                         enabled.remove(&id);
-                        notify(format!("Plugin {id} disabled after an error: {error:#}"));
+                        notify(format!("Plugin {id} stopped after a failed command."));
                     }
                 } else {
                     notify(format!("Plugin {id} is disabled."));
@@ -623,11 +719,17 @@ fn run_worker(
                     notify("Enable channel apps through /plugin.".into());
                     continue;
                 }
-                let result =
-                    read_bounded(&package.component, MAX_COMPONENT_BYTES).and_then(|bytes| {
-                        Plugin::load(&engine, &bytes, package.permission)
-                            .map_err(|error| format!("{error:#}"))
-                    });
+                let result = packages::read_component(
+                    &package.component,
+                    MAX_COMPONENT_BYTES,
+                    package.digest.as_deref(),
+                )
+                .and_then(|bytes| {
+                    runtime.block_on(wasm_worker::Worker::start(
+                        &bytes,
+                        if package.permission.is_some() { 1 } else { 2 },
+                    ))
+                });
                 match result {
                     Ok(plugin) => {
                         enabled.insert(id.clone(), plugin);
@@ -656,7 +758,7 @@ fn run_worker(
                 text,
                 highlight,
             } => enabled.retain(|id, plugin| {
-                match plugin.message(&channel, &nick, &text, highlight) {
+                match runtime.block_on(plugin.message(&channel, &nick, &text, highlight)) {
                     Ok(notice) => {
                         if let Some(notice) = notice {
                             let notice = plain_notice(&notice);
@@ -666,20 +768,15 @@ fn run_worker(
                         }
                         true
                     }
-                    Err(error) => {
-                        notify(format!("Plugin {id} disabled after an error: {error:#}"));
+                    Err(_) => {
+                        notify(format!("Plugin {id} stopped after a failed chat event."));
                         false
                     }
                 }
             }),
         }
         if changed || previous != enabled.len() {
-            active.store(
-                enabled
-                    .values()
-                    .any(|p| matches!(p.handler, Handler::Chat(_))),
-                Ordering::Relaxed,
-            );
+            active.store(enabled.values().any(|p| p.version == 1), Ordering::Relaxed);
             publish(&enabled);
         }
     }
@@ -687,19 +784,19 @@ fn run_worker(
 
 fn plain_notice(text: &str) -> String {
     text.chars()
-        .map(|ch| {
-            if ch.is_control()
-                || matches!(ch, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-            {
-                ' '
-            } else {
-                ch
-            }
-        })
+        .map(|ch| if unsafe_display_char(ch) { ' ' } else { ch })
         .take(MAX_NOTICE_CHARS)
         .collect::<String>()
         .trim()
         .into()
+}
+
+pub(crate) fn unsafe_display_char(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+        )
 }
 
 #[cfg(test)]
@@ -708,6 +805,23 @@ mod tests {
 
     const SAMPLE_MANIFEST: &str = include_str!("../plugins/message-counter/plugin.toml");
     const SAMPLE_COMPONENT: &[u8] = include_bytes!("../plugins/message-counter/counter.wat");
+
+    #[test]
+    fn empty_linker_memory_and_execution_limits_are_enforced() {
+        let engine = engine().unwrap();
+        let instantiate = |wat: &str| Plugin::instantiate(&engine, wat.as_bytes(), 65536, FUEL);
+        let empty = "(component (core module $m (memory 1)) (core instance (instantiate $m)))";
+        assert!(instantiate(empty).is_ok());
+        for denied in [
+            r#"(component (import "host-access" (func)))"#,
+            "(component (core module $m (memory 2)) (core instance (instantiate $m)))",
+            "(component (core module $m (memory 1)) (core instance (instantiate $m)) (core instance (instantiate $m)))",
+            "(component (core module $m (func $start (loop br 0)) (start $start)) (core instance (instantiate $m)))",
+        ] {
+            Component::new(&engine, denied).expect("fixture must be a valid component");
+            assert!(instantiate(denied).is_err());
+        }
+    }
 
     #[test]
     fn local_app_keeps_state_and_cannot_subscribe_to_chat() {

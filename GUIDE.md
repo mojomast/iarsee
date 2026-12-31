@@ -1,12 +1,15 @@
-# Using iarsee · Genesis
+# Using iarsee 0.1.2 on Windows
 
 iarsee is a Windows-first IRC client with a command-driven workspace.
 It starts in an offline sample workspace, iarsee Lab; it does not connect to a
 network or enable plugins on startup.
 
-**Press F1** or choose **iarsee → About iarsee** to see the Genesis sky.
-`/about` opens it too. Use Left or Right to toggle credits, **Replay sky**
-to see the meteor shower again, and Escape to return to chat.
+Open `/start` or **iarsee → Getting started** for the in-app introduction.
+Press **F1**, enter `/about`, or choose **iarsee → About iarsee** for the
+demoscene-style changelog and credits. Left/Right select Changelog/Credits;
+Space pauses or resumes, and **Replay** restarts the reel. With motion disabled
+or reduced motion requested, use Up/Down or **Page up/Page down** to read.
+Escape or **Close** returns to chat.
 
 ## Build and run on Windows
 
@@ -30,7 +33,7 @@ and optional history; the folder must be writable.
   interface offline. `/demo` returns to the sample workspace.
 - To connect, use **Ctrl+N** or enter `/server irc.example.net +6697 nickname`.
   `/server` and `/connect` use TLS, defaulting to port 6697; the connection
-  dialog also offers a TLS toggle and optional session-only SASL PLAIN
+  dialog also offers a TLS toggle and optional SASL PLAIN
   authentication over TLS. Disabling TLS sends traffic unencrypted.
 - Once registered, use `/join #channel`, type messages in the channel, and
   use `/query nick` or `/msg nick text` for private conversation. `/disconnect`
@@ -46,12 +49,39 @@ Drag the blank area in the middle of the title bar to move the window.
 Use **Ctrl+K** for the action palette, **Ctrl+F** for search, **Ctrl+T** to
 join, **Ctrl+\\** to toggle the split view, and **Ctrl+Tab** /
 **Ctrl+Shift+Tab** to cycle buffers. **Ctrl+,** opens settings. In the
-composer, Up/Down recall input and Tab completes a command or nickname.
+composer, Up/Down recall ordinary channel messages and Tab completes a command or nickname.
 Compact layout is on by default. Turn it off in **Ctrl+, → Compact layout**
 for larger type, rows and panels. iarsee saves this preference across restarts.
 Escape closes a panel. Use `/float` to float or dock the second conversation,
 drag its top bar to move it, and drag its bottom-right corner to resize it.
 Select a pane's channel header to direct the composer to that pane.
+`/layout` toggles optional workspace restoration; see [layout](LAYOUT.md).
+
+## Profiles and nickname actions
+
+- **Saved profiles:** Press **Ctrl+N**, enter a server and nickname, then
+  choose **Save** or **Ctrl+S**. Use `host:port` or `[IPv6]:port`. Separate
+  auto-join channels with commas and omit keys. Saving never connects.
+  `/profiles` opens the list; use Up/Down and Enter or select a row. Review
+  the settings, enter the password if using SASL, and choose **Connect**.
+  The palette also searches saved servers and nicknames.
+- The database stores up to 32 profiles with server, port, TLS, nickname,
+  optional account name and up to 16 channels each. Saving the same host,
+  port and nick updates the entry. **Forget… → Remove** removes it from the
+  list and deletes its matching Windows login. Existing connections and chat
+  logs are unaffected. Protect the
+  database: profiles are readable locally. Passwords are session-only unless
+  you explicitly save a login in Windows Credential Manager. See
+  [saved SASL logins](CREDENTIALS.md).
+- **Nickname actions:** Right-click a member or a chat nickname in the active
+  pane to start a query, append a mention, copy a name or request WHOIS.
+  In a channel, **Prepare kick**, **Prepare voice** and **Prepare op** fill
+  an empty composer for review. Enter sends the command. Remove aliases
+  named `kick`, `voice` or `op` before using those commands.
+- Choose nickname menu entries with `/popup`; see [automation](AUTOMATION.md).
+- Use `/channel` or `/bans` in a joined channel to review bans, topic and
+  modes. Changes require review before sending; [channel manager](CHANNELS.md)
+  also explains its offline Lab mode.
 
 ## History and boundaries
 
@@ -70,23 +100,41 @@ Turning off logging stops new writes; it does not erase existing history.
 
 ## Aliases and apps
 
-In the Lab try `/alias wave /me waves to $1`, then `/wave fern`.
-Use `$1-` for the rest of the words, `$chan` for the active conversation,
-and `$me` for your nick. `/alias` lists definitions; `/unalias wave` removes one.
+In the Lab try `/alias wave /me waves to $1`, then `/wave fern`. Aliases,
+highlights, ignore rules, manual timers and local text operations are covered
+in [automation](AUTOMATION.md).
 
-`/demos` lists installed examples, `/plugin` shows all packages and `/app id`
-opens an enabled panel. Try `/demos pulse` in **#lounge**, approve the grant,
-close the panel, send a line and check `/app pulse`. Use `/plugin disable pulse`
-to stop it. See the [plugin guide](plugins/README.md) for native app setup,
-permissions and limits. Native apps run with your Windows account's privileges.
-No peer session starts when iarsee launches. [Peer experiments](PEERS.md)
-are optional and distinct from ordinary IRC.
+`/demos` browses examples, `/plugin` manages packages and grants, and
+`/app id` opens an enabled app. Try `/demos studio` in **#lounge**, review its
+permissions and choose **Allow & open**. Signal Studio demonstrates a pixel
+canvas, table and local form; it requests anonymous channel activity and local
+app storage. Its selected scene and note count persist, not note text or
+activity. Use **Dock** to keep its panel beside chat or **Pop out** to open it
+in a separate window. Closing a panel does not itself revoke a grant.
+
+`/demos faq` offers an automatic channel FAQ. After explicitly approving its
+`channel.commands` and `channel.reply` permissions for the selected channel,
+users can ask `!faq help`, `!faq join`, `!faq me`, or `!faq rules`. Replies are
+public, scoped to that channel and rate-limited; use **Pause** or disable the
+app to stop them. Never put secrets in public chat. Other apps may request
+different access: read the review screen before enabling.
+
+Use `/plugin reload` or **Rescan packages** after changing local packages.
+Developers can launch with `--watch-plugins` to rescan on edits. A rescan
+stops all apps and expires previous grants. Review each app before enabling
+it again. `/reload` refreshes the current theme.
+
+`/plugin disable <id>` stops one app. Native apps require explicit executable
+approval. `--isolated-app` launches a compatible app in Windows AppContainer;
+`--native-app` grants your full Windows user privileges. See the
+[plugin walkthrough](plugins/README.md), [signed packages](PACKAGES.md)
+and [widgets](WIDGETS.md).
 
 ## Artwork and type
 
 Open `/effects` to switch between Phosphor, Hybrid and Smooth. Customize pixel
 labels, chat, controls, lighting, scanlines, header artwork and motion independently.
-The Genesis animation respects the motion switch and Windows reduced motion.
+The About reel respects the motion switch and Windows reduced motion.
 Use `/theme` to choose a palette, `/theme Ember` to switch directly and
 `/reload` after editing a pack. See [theme inheritance and validation](themes/README.md).
 
@@ -96,10 +144,23 @@ device-pixel glyph atlas by default. Wrapped, styled or multilingual text uses
 native shaping. Geist is bundled under the [SIL Open Font License](assets/OFL.txt).
 The portable version requires no system font installation.
 
-## Prototype scope
+## Screenshots
 
-iarsee supports real IRC connections and a two-pane workspace.
-[PLAN.md](PLAN.md) tracks the longer-term goals.
-Planned work includes broader IRCv3 compatibility, network profiles and
-credential integration, mIRC script compatibility, richer workspace
-management, accessibility, packaging and updates, and performance validation.
+[Getting started](docs/screenshots/welcome.png) · [Credits](docs/screenshots/credits.png) · [Plugin manager](docs/screenshots/plugins.png)
+
+![Chalmers About reel](docs/screenshots/chalmers.png)
+
+![Signal Studio](docs/screenshots/studio.png)
+
+[Studio in a separate window](docs/screenshots/popout.png) · [Channel FAQ](docs/screenshots/faq.png)
+
+![Channel manager](docs/screenshots/channel.png)
+
+[Genesis](docs/screenshots/genesis.png) shows the original 0.1.0 preview.
+
+## More guides
+
+- [Layout and restoration](LAYOUT.md) · [Saved SASL logins](CREDENTIALS.md)
+- [Automation](AUTOMATION.md) · [Channel manager](CHANNELS.md)
+- [Signed local packages](PACKAGES.md) · [App widgets](WIDGETS.md)
+- [Plugins](plugins/README.md) · [Optional peer experiments](PEERS.md)

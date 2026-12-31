@@ -10,11 +10,12 @@ import subprocess
 import sys
 import tempfile
 
-VERSION = "0.1.0-preview"
-BUILD_VERSION = "0.1.0"
-CODENAME = "Genesis"
+VERSION = "0.1.2"
+BUILD_VERSION = "0.1.2"
+CODENAME = "Supernintendo Chalmers"
+CODENAME_SLUG = "Supernintendo-Chalmers"
 BUNDLE_ID = "com.mojomast.iarsee"
-BASE_NAME = f"iarsee-{VERSION}-{CODENAME}-macos"
+BASE_NAME = f"iarsee-{VERSION}-{CODENAME_SLUG}-macos"
 
 
 def generate_icns(source_png: Path, output_icns: Path) -> None:

@@ -55,11 +55,22 @@ def main():
 
 def run(exe, args, cwd=None):
     launch = [exe]
-    while cwd and args and args[0] in {"--spark", "--poll", "--beacon"}:
-        app = args[0][2:]
-        launch += ["--native-app", cwd / "plugins" / app / f"{app}.exe"]
+    behind = "--behind" in args
+    if behind:
+        args.remove("--behind")
+    if "--watch-plugins" in args:
+        launch.append("--watch-plugins")
+        args.remove("--watch-plugins")
+    while cwd and args and args[0] in {"--spark", "--poll", "--beacon", "--isolated-poll", "--isolated-spark"}:
+        app = args[0].split("-")[-1]
+        flag = "--isolated-app" if "isolated" in args[0] else "--native-app"
+        launch += [flag, cwd / "plugins" / app / f"{app}.exe"]
         args = args[1:]
-    process = subprocess.Popen(launch, cwd=cwd)
+    startup = subprocess.STARTUPINFO()
+    if behind:
+        startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        startup.wShowWindow = wc.SW_SHOWNOACTIVATE
+    process = subprocess.Popen(launch, cwd=cwd, startupinfo=startup)
     hwnd = None
     try:
         try:
@@ -74,6 +85,9 @@ def run(exe, args, cwd=None):
             return True
         gui.EnumWindows(collect, None)
         hwnd = next(h for h in windows if "iarsee" in gui.GetWindowText(h))
+        if behind:
+            gui.SetWindowPos(hwnd, wc.HWND_BOTTOM, 0, 0, 0, 0,
+                             wc.SWP_NOMOVE | wc.SWP_NOSIZE | wc.SWP_NOACTIVATE)
         # Ask Windows which parts of this specific app window are native caption targets.
         scale = ctypes.windll.user32.GetDpiForWindow(hwnd) / 96
         width = gui.GetClientRect(hwnd)[2]
@@ -91,18 +105,37 @@ def run(exe, args, cwd=None):
         time.sleep(.15)
         capture(hwnd, "target/preview.png")
         keys = {"F1": wc.VK_F1, "F10": wc.VK_F10, "ESC": wc.VK_ESCAPE, "RIGHT": wc.VK_RIGHT,
-                "DOWN": wc.VK_DOWN, "ENTER": wc.VK_RETURN, "UP": wc.VK_UP}
+                "DOWN": wc.VK_DOWN, "ENTER": wc.VK_RETURN, "UP": wc.VK_UP,
+                "SPACE": wc.VK_SPACE, "LEFT": wc.VK_LEFT}
         for i, command in enumerate(args):
-            if command.startswith("CLICK:") or command.startswith("DRAG:"):
+            if command == "POPOUT":
+                windows.clear()
+                gui.EnumWindows(collect, None)
+                popout = next(h for h in windows if h != hwnd and "iarsee" in gui.GetWindowText(h))
+                capture(popout, f"target/preview-{i}.png")
+                continue
+            if command == "EDIT-STUDIO" and cwd:
+                # Only ever edit a disposable extracted fixture.
+                with (cwd / "plugins/studio/studio.wat").open("a", encoding="ascii") as wat:
+                    wat.write("\n;; developer reload test\n")
+                time.sleep(.6)
+            elif command.startswith("WAIT:"):
+                time.sleep(float(command.split(":")[1]))
+            elif command.startswith(("CLICK:", "DRAG:", "RIGHTCLICK:")):
                 # Coordinates in logical client pixels, independent of Windows scaling.
                 points = [round(float(n)*scale) for n in command.split(":")[1:]]
                 pos = points[0] | (points[1] << 16)
                 gui.SendMessage(hwnd, wc.WM_MOUSEMOVE, 0, pos)
-                gui.SendMessage(hwnd, wc.WM_LBUTTONDOWN, wc.MK_LBUTTON, pos)
+                right = command.startswith("RIGHTCLICK:")
+                gui.SendMessage(hwnd, wc.WM_RBUTTONDOWN if right else wc.WM_LBUTTONDOWN,
+                                wc.MK_RBUTTON if right else wc.MK_LBUTTON, pos)
                 if len(points) == 4:
                     pos = points[2] | (points[3] << 16)
                     gui.SendMessage(hwnd, wc.WM_MOUSEMOVE, wc.MK_LBUTTON, pos)
-                gui.SendMessage(hwnd, wc.WM_LBUTTONUP, 0, pos)
+                gui.SendMessage(hwnd, wc.WM_RBUTTONUP if right else wc.WM_LBUTTONUP, 0, pos)
+            elif command.startswith("TYPE:"):
+                for char in command.removeprefix("TYPE:"):
+                    gui.PostMessage(hwnd, wc.WM_CHAR, ord(char), 1)
             else:
                 if command not in keys:
                     for char in command:

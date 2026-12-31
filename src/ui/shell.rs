@@ -1,4 +1,5 @@
 use super::*;
+use gpui_kit::component::menu::ContextMenuExt;
 use gpui_kit::component::{Theme as KitTheme, ThemeMode};
 
 use crate::portraits::avatar;
@@ -244,6 +245,9 @@ impl Iarsee {
                                 t.secondary
                             };
                             let weak = owner.clone();
+                            let menu_owner = owner.clone();
+                            let target = this.nick_target(this.ws.active, nick);
+                            let message = target.clone();
                             let bg = t.raised;
                             Some(
                                 row()
@@ -271,13 +275,14 @@ impl Iarsee {
                                             .flex_none(),
                                     )
                                     .on_click(move |_, window, cx| {
-                                        let _ = weak.update(cx, |this, cx| {
-                                            this.act(
-                                                Choice::Run(format!("/query {name}")),
-                                                window,
-                                                cx,
-                                            )
-                                        });
+                                        if let Some(target) = &message {
+                                            let _ = weak.update(cx, |this, cx| {
+                                                this.message_nick(target, window, cx)
+                                            });
+                                        }
+                                    })
+                                    .context_menu(move |menu, _, _| {
+                                        nick_menu::menu(menu, menu_owner.clone(), target.clone())
                                     }),
                             )
                         })
@@ -461,7 +466,13 @@ impl Render for Iarsee {
             Duration::ZERO
         };
         let width = f32::from(window.viewport_size().width);
+        let dock = if self.docked.is_some() {
+            (width * 0.30).clamp(270., 380.)
+        } else {
+            0.
+        };
         let show = self.ws.members
+            && dock == 0.
             && !self.ws.buffer(self.ws.active).users.is_empty()
             && (self.ws.other.is_none() || width > 1170.);
         let members = transition(
@@ -472,7 +483,7 @@ impl Render for Iarsee {
             cx,
         );
         let sidebar_width = self.sidebar_width();
-        let main_width = width - sidebar_width - members;
+        let main_width = width - sidebar_width - members - dock;
         let mut chats = row().relative().flex_1().min_h_0().overflow_hidden();
         let active = self.ws.active;
         if let Some(other) = self.ws.other {
@@ -737,6 +748,7 @@ impl Render for Iarsee {
                     .border_color(rgb(t.border))
                     .child(self.sidebar(cx))
                     .child(center)
+                    .when(dock > 0., |r| r.child(self.app_dock(dock, cx)))
                     .when(members > 0.5, |r| {
                         r.child(
                             div()

@@ -1,6 +1,6 @@
 [package]
 name = "iarsee"
-version = "0.1.0-preview"
+version = "0.1.2"
 description = "Windows-first IRC client with pixel typography and channel apps for WebAssembly and native code"
 repository = "https://github.com/mojomast/iarsee"
 edition = "2024"
@@ -21,7 +21,19 @@ toml = "0.9"
 rusqlite = { version = "0.37", features = ["bundled"] }
 chrono = "0.4"
 base64 = "0.22"
-wasmtime = { version = "40", default-features = false, features = ["std", "runtime", "cranelift", "component-model", "wat"] }
+sha2 = "0.10.9"
+ring = "0.17"
+raw-window-handle = "0.6.2"
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation", "Win32_Security", "Win32_Security_Authorization",
+    "Win32_Security_Isolation", "Win32_Security_Credentials",
+    "Win32_System_Threading", "Win32_System_Memory", "Win32_System_JobObjects",
+    "Win32_System_Pipes", "Win32_System_IO", "Win32_System_Environment",
+    "Win32_System_LibraryLoader", "Win32_Storage_FileSystem", "Win32_System_Com",
+    "Win32_System_WindowsProgramming", "Win32_System_SystemServices", "Win32_System_SystemInformation",
+    "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_NetworkManagement_WindowsFirewall"
+] }
+wasmtime = { version = "48.0.12", default-features = false, features = ["std", "runtime", "cranelift", "component-model", "wat"] }
 
 [build-dependencies]
 embed-resource = "3"

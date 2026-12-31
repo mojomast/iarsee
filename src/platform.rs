@@ -22,6 +22,16 @@ pub fn about_tagline() -> &'static str {
     }
 }
 
+pub fn edition_label() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "MACOS EDITION"
+    } else if cfg!(windows) {
+        "WINDOWS EDITION"
+    } else {
+        "DESKTOP EDITION"
+    }
+}
+
 pub fn native_denied_message() -> &'static str {
     if cfg!(windows) {
         "Native app locked. Pass --native-app and the absolute path of the trusted .exe."
