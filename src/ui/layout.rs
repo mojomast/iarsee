@@ -14,7 +14,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-const DATA: &str = "data";
 const FILE: &str = "workspace-layout.json";
 const VERSION: u8 = 1;
 const MAX_BYTES: usize = 8192;
@@ -488,14 +487,14 @@ fn layout_path(create: bool) -> io::Result<PathBuf> {
     if cfg!(test) {
         return Err(io::ErrorKind::NotFound.into());
     }
-    let data = Path::new(DATA);
+    let data = crate::platform::data_dir();
     if create
-        && let Err(error) = fs::create_dir(data)
+        && let Err(error) = fs::create_dir_all(&data)
         && error.kind() != io::ErrorKind::AlreadyExists
     {
         return Err(error);
     }
-    let metadata = fs::symlink_metadata(data)?;
+    let metadata = fs::symlink_metadata(&data)?;
     if !metadata.is_dir() || redirected(&metadata) {
         return Err(io::Error::other("data must be a local directory"));
     }
