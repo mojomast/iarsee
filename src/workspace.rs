@@ -1,7 +1,8 @@
 use crate::{
-    commands, demo,
+    automation, commands, demo,
     model::{Action, Buffer, Kind, Line, NetCmd, NetEvent, Server, Session},
     network, plugins,
+    profiles::{self, Profile},
     storage::{Reply, Store},
     theme::{self, Theme},
 };
@@ -19,6 +20,7 @@ pub struct Link {
     rx: mpsc::Receiver<NetEvent>,
     pub endpoint: String,
     pub tls: bool,
+    connection_id: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -52,18 +54,33 @@ pub struct Workspace {
     pub active: Key,
     pub other: Option<Key>,
     pub hidden: HashSet<Key>,
+    joined: HashSet<Key>,
     pub members: bool,
     pub compact: bool,
     pub appearance: Appearance,
     pub theme: Theme,
     pub aliases: HashMap<String, String>,
+    pub profiles: Vec<Profile>,
     pub alert: String,
     pub results: Option<(String, Vec<Line>)>,
     pub logging: bool,
     pub plugins: plugins::Host,
+    pub automation: automation::Automation,
+    pub channel: crate::channel::Manager,
+    pub flash: bool,
+    pub focused: bool,
     store: Store,
+    profile_storage: ProfileStorage,
+    automation_storage: ProfileStorage,
+    next_connection_id: u64,
     runtime: Handle,
     pub revision: u64,
+}
+
+enum ProfileStorage {
+    Loading,
+    Ready,
+    Unavailable,
 }
 
 impl Link {
@@ -75,6 +92,12 @@ impl Link {
 impl Workspace {
     pub fn new(runtime: Handle) -> Self {
         let store = Store::open("data/iarsee.sqlite3".into());
+        Self::with_store(runtime, store)
+    }
+
+    fn with_store(runtime: Handle, store: Store) -> Self {
+        store.load_or(profiles::PREFERENCE, "[]");
+        store.load_or(automation::PREFERENCE, "{}");
         for key in [
             "theme",
             "members",
@@ -92,20 +115,30 @@ impl Workspace {
                 rx: mpsc::channel(1).1,
                 endpoint: "iarsee Lab".to_string(),
                 tls: false,
+                connection_id: 0,
             }],
             active: (0, 1),
             other: None,
             hidden: HashSet::new(),
+            joined: HashSet::new(),
             members: true,
             compact: true,
             appearance: Appearance::default(),
             theme: Theme::default(),
             aliases: HashMap::new(),
+            profiles: Vec::new(),
             alert: String::new(),
             results: None,
             logging: false,
             plugins: plugins::Host::new(),
+            automation: automation::Automation::default(),
+            channel: crate::channel::Manager::default(),
+            flash: false,
+            focused: true,
             store,
+            profile_storage: ProfileStorage::Loading,
+            automation_storage: ProfileStorage::Loading,
+            next_connection_id: 1,
             runtime,
             revision: 0,
         }
@@ -113,6 +146,16 @@ impl Workspace {
 
     pub fn buffer(&self, (n, b): Key) -> &Buffer {
         &self.links[n].session.buffers[b]
+    }
+
+    pub fn channel_joined(&self, key: Key) -> bool {
+        self.links.get(key.0).is_some_and(|link| {
+            link.session.buffers.get(key.1).is_some_and(|buffer| {
+                key.1 != 0
+                    && link.session.channel_target(&buffer.name) == Some(buffer.name.as_str())
+                    && (key.0 == 0 || (link.session.online && self.joined.contains(&key)))
+            })
+        })
     }
 
     pub fn select(&mut self, key: Key) {
@@ -153,7 +196,7 @@ impl Workspace {
         }
     }
 
-    pub fn connect(&mut self, server: Server) {
+    pub fn connect(&mut self, mut server: Server) {
         if server.host.is_empty()
             || server.host.chars().any(char::is_whitespace)
             || server.port == 0
@@ -163,7 +206,10 @@ impl Workspace {
             self.alert = "Check server, port and nickname".into();
             return;
         }
-        let endpoint = format!("{}:{}", server.host.to_ascii_lowercase(), server.port);
+        if let Some(ip) = profiles::ipv6_host(&server.host) {
+            server.host = ip.to_string();
+        }
+        let endpoint = profiles::endpoint(&server.host.to_ascii_lowercase(), server.port);
         let previous = self.links.iter().position(|l| l.endpoint == endpoint);
         if let Some(n) = previous
             && self.links[n].running()
@@ -172,6 +218,12 @@ impl Workspace {
             self.alert = "That connection is already open".into();
             return;
         }
+        let Some(next_id) = self.next_connection_id.checked_add(1) else {
+            self.alert = "Connection identity limit reached".into();
+            return;
+        };
+        let connection_id = self.next_connection_id;
+        self.next_connection_id = next_id;
         let (tx, commands) = mpsc::channel(128);
         let (events, rx) = mpsc::channel(2048);
         let mut link = Link {
@@ -180,10 +232,15 @@ impl Workspace {
             rx,
             endpoint,
             tls: server.tls,
+            connection_id,
         };
         let n = previous.unwrap_or(self.links.len());
         if previous.is_some() {
+            self.automation
+                .cancel_connection(self.links[n].connection_id);
+            self.channel.disconnect(n);
             self.plugins.revoke(n, None);
+            self.joined.retain(|key| key.0 != n);
             link.session.buffers = std::mem::take(&mut self.links[n].session.buffers);
             self.links[n] = link;
         } else {
@@ -211,12 +268,13 @@ impl Workspace {
         let link = &self.links[n];
         let channel = &self.buffer(self.active).name;
         if b == 0
-            || (n != 0 && !link.session.online)
+            || (n != 0 && (!link.session.online || !self.joined.contains(&self.active)))
+            || link.endpoint.chars().any(plugins::unsafe_display_char)
             || !channel.starts_with(['#', '&'])
             || channel.len() < 2
             || channel
                 .chars()
-                .any(|c| c.is_control() || c.is_whitespace() || c == ',')
+                .any(|c| plugins::unsafe_display_char(c) || c.is_whitespace() || c == ',')
             || link.session.channel_target(channel) != Some(channel.as_str())
         {
             return None;
@@ -257,30 +315,71 @@ impl Workspace {
                 let Ok(event) = self.links[n].rx.try_recv() else {
                     break;
                 };
-                let active = (self.active.0 == n).then_some(self.active.1);
-                let session = &mut self.links[n].session;
+                if let NetEvent::Message(wire) = &event
+                    && self.automation.ignored(wire)
+                {
+                    continue;
+                }
+                let active = (self.focused && self.active.0 == n).then_some(self.active.1);
+                let link = &mut self.links[n];
+                let session = &mut link.session;
+                let live_chat =
+                    matches!(&event, NetEvent::Message(wire) if session.live_chat(wire));
                 let app_chat = match &event {
                     NetEvent::Message(wire) => {
+                        if self.channel.receive(n, session, wire) {
+                            dirty = true;
+                            continue;
+                        }
                         if let Some(b) = session.departed_channel(wire) {
+                            self.automation
+                                .cancel_channel(link.connection_id, &session.buffers[b].name);
+                            self.joined.remove(&(n, b));
                             self.plugins.revoke(n, Some(b));
+                        } else if let Some((b, kind)) = session.app_activity(wire) {
+                            self.plugins.channel_activity(
+                                (n, b),
+                                &link.endpoint,
+                                &session.buffers[b].name,
+                                kind,
+                            );
                         }
                         session.app_chat(wire)
                     }
                     NetEvent::Offline => {
+                        self.automation.cancel_connection(link.connection_id);
+                        self.channel.disconnect(n);
                         self.plugins.revoke(n, None);
+                        self.joined.retain(|key| key.0 != n);
                         false
                     }
                     _ => false,
                 };
                 let join = match &event {
-                    NetEvent::Message(m) if session.is_own_join(m) => m.params.first().cloned(),
+                    NetEvent::Message(m)
+                        if session.online
+                            && !m.tags.contains_key("batch")
+                            && session.is_own_join(m) =>
+                    {
+                        m.params.first().cloned()
+                    }
                     _ => None,
                 };
-                let added = session.receive(event, active);
+                let added =
+                    session.receive_highlights(event, active, &self.automation.config.highlights);
+                if live_chat
+                    && self.automation.config.flash
+                    && added
+                        .iter()
+                        .any(|(b, line)| line.highlight && active != Some(*b))
+                {
+                    self.flash = true;
+                }
                 if let Some(channel) = join {
                     let key = (n, session.ensure(&channel));
+                    self.joined.insert(key);
                     self.hidden.remove(&key);
-                    if active == Some(0) {
+                    if self.active == (n, 0) {
                         self.select(key);
                     }
                 }
@@ -292,6 +391,17 @@ impl Workspace {
                 self.record(n, added, app_chat);
                 dirty = true;
             }
+        }
+        if let Some(due) = self.automation.tick(std::time::Instant::now()) {
+            if let Some(n) = self
+                .links
+                .iter()
+                .position(|link| link.connection_id == due.connection)
+                && let Some(b) = self.links[n].session.find(&due.channel)
+            {
+                let _ = self.send_scoped((n, b), &due.text);
+            }
+            dirty = true;
         }
         for result in self.store.drain() {
             dirty = true;
@@ -309,6 +419,26 @@ impl Workspace {
                     }
                     "aliases" => self.aliases = serde_json::from_str(&value).unwrap_or_default(),
                     "logging" => self.logging = value == "true",
+                    automation::PREFERENCE
+                        if matches!(self.automation_storage, ProfileStorage::Loading) =>
+                    {
+                        match self.automation.load(&value) {
+                            Ok(()) => self.automation_storage = ProfileStorage::Ready,
+                            Err(error) => {
+                                self.automation_storage = ProfileStorage::Unavailable;
+                                self.alert = error;
+                            }
+                        }
+                    }
+                    profiles::PREFERENCE
+                        if matches!(self.profile_storage, ProfileStorage::Loading) =>
+                    {
+                        self.profile_storage = ProfileStorage::Ready;
+                        match profiles::decode(&value) {
+                            Ok(saved) => self.profiles = saved,
+                            Err(error) => self.alert = error,
+                        }
+                    }
                     _ => {}
                 },
                 Reply::Lines {
@@ -325,7 +455,15 @@ impl Workspace {
                     );
                     self.results = Some((title, lines.into_iter().map(|(_, line)| line).collect()));
                 }
-                Reply::Error(error) => self.alert = error,
+                Reply::Error(error) => {
+                    if matches!(self.profile_storage, ProfileStorage::Loading) {
+                        self.profile_storage = ProfileStorage::Unavailable;
+                    }
+                    if matches!(self.automation_storage, ProfileStorage::Loading) {
+                        self.automation_storage = ProfileStorage::Unavailable;
+                    }
+                    self.alert = error;
+                }
             }
         }
         dirty |= self.plugins.changed();
@@ -334,6 +472,47 @@ impl Workspace {
             dirty = true;
         }
         dirty
+    }
+
+    pub fn save_profile(&mut self, profile: Profile) -> Result<(), String> {
+        let profile = profile.normalized()?;
+        let mut saved = self.profiles.clone();
+        if let Some(previous) = saved.iter_mut().find(|entry| entry.same_identity(&profile)) {
+            *previous = profile;
+        } else if saved.len() < profiles::MAX_PROFILES {
+            saved.push(profile);
+        } else {
+            return Err(format!(
+                "Save at most {} server profiles",
+                profiles::MAX_PROFILES
+            ));
+        }
+        self.persist_profiles(saved)
+    }
+
+    pub fn remove_profile(&mut self, index: usize) -> Result<(), String> {
+        if index >= self.profiles.len() {
+            return Err("That saved server profile does not exist".into());
+        }
+        let mut saved = self.profiles.clone();
+        saved.remove(index);
+        self.persist_profiles(saved)
+    }
+
+    fn persist_profiles(&mut self, saved: Vec<Profile>) -> Result<(), String> {
+        match self.profile_storage {
+            ProfileStorage::Loading => return Err("Saved server profiles are still loading".into()),
+            ProfileStorage::Unavailable => {
+                return Err("Saved server profiles are unavailable".into());
+            }
+            ProfileStorage::Ready => {}
+        }
+        let value = serde_json::to_string(&saved)
+            .map_err(|_| "Could not encode saved server profiles".to_string())?;
+        self.store.save(profiles::PREFERENCE, &value);
+        self.profiles = saved;
+        self.revision += 1;
+        Ok(())
     }
 
     pub fn apply_theme(&mut self, name: &str) {
@@ -367,7 +546,11 @@ impl Workspace {
                     ..Default::default()
                 }),
                 Action::Disconnect => {
+                    self.automation
+                        .cancel_connection(self.links[n].connection_id);
+                    self.channel.disconnect(n);
                     self.plugins.revoke(n, None);
+                    self.joined.retain(|key| key.0 != n);
                     if let Some(tx) = self.links[n].tx.take() {
                         let _ = tx.try_send(NetCmd::Quit);
                     }
@@ -380,6 +563,33 @@ impl Workspace {
                 }
                 Action::Print(text) => self.print(text, Kind::Notice),
                 Action::Local(name, args) => match name.as_str() {
+                    "highlight" | "ignore" | "notify" | "popup" | "timer" | "script" => {
+                        if matches!(name.as_str(), "highlight" | "ignore" | "notify" | "popup")
+                            && !matches!(self.automation_storage, ProfileStorage::Ready)
+                        {
+                            return Err("Automation preferences are loading or unavailable".into());
+                        }
+                        if name == "timer"
+                            && args.split_whitespace().next() == Some("add")
+                            && (n == 0
+                                || !self.links[n].session.online
+                                || !self.joined.contains(&(n, b)))
+                        {
+                            return Err(
+                                "Timers require a joined channel on an online connection".into()
+                            );
+                        }
+                        let channel = self.buffer((n, b)).name.clone();
+                        let id = self.links[n].connection_id;
+                        let (message, save) =
+                            self.automation.command(&name, &args, id, &channel)?;
+                        if save {
+                            self.store
+                                .save(automation::PREFERENCE, &self.automation.save()?);
+                        }
+                        self.print(message, Kind::Notice);
+                        self.revision += 1;
+                    }
                     "demo" => self.select((0, 1)),
                     "next" | "prev" => self.cycle(name == "next"),
                     "users" => {
@@ -389,6 +599,10 @@ impl Workspace {
                     "split" => self.split(),
                     "clear" => self.links[n].session.buffers[b].lines.clear(),
                     "close" if b != 0 => {
+                        self.automation.cancel_channel(
+                            self.links[n].connection_id,
+                            &self.links[n].session.buffers[b].name,
+                        );
                         self.plugins.revoke(n, Some(b));
                         self.hidden.insert((n, b));
                         let next = self.other.take().unwrap_or((n, 0));
@@ -473,7 +687,15 @@ impl Workspace {
         self.store.save("logging", &self.logging.to_string());
     }
 
-    fn send(&mut self, raw: String) -> Result<(), String> {
+    pub fn whois(&mut self, nick: &str) -> Result<(), String> {
+        let actions = commands::parse(&format!("/whois {nick}"), "", "", &HashMap::new())?;
+        match actions.as_slice() {
+            [Action::Send(line)] => self.send(line.clone()),
+            _ => Err("Invalid WHOIS target".into()),
+        }
+    }
+
+    pub(crate) fn send(&mut self, raw: String) -> Result<(), String> {
         let (n, b) = self.active;
         let wire = network::parse(&raw).ok_or("Invalid IRC message")?;
         let link = &mut self.links[n];
@@ -503,8 +725,70 @@ impl Workspace {
                 .map_err(|_| "Unable to queue command; try again")?;
         }
         let app_chat = link.session.app_chat(&wire);
+        if wire.command == "PART" {
+            for channel in wire
+                .params
+                .first()
+                .into_iter()
+                .flat_map(|names| names.split(','))
+                .filter_map(|name| link.session.find(name))
+            {
+                self.automation
+                    .cancel_channel(link.connection_id, &link.session.buffers[channel].name);
+                self.plugins.revoke(n, Some(channel));
+                self.joined.remove(&(n, channel));
+            }
+        } else if wire.command == "QUIT" {
+            self.automation.cancel_connection(link.connection_id);
+            self.plugins.revoke(n, None);
+            self.joined.retain(|key| key.0 != n);
+            self.channel.disconnect(n);
+        }
         let added = link.session.echo(wire, Some(b));
         self.record(n, added, app_chat);
+        Ok(())
+    }
+
+    /// Send a single plain channel message without changing selection or invoking apps.
+    pub(crate) fn send_scoped(&mut self, key: Key, text: &str) -> Result<(), String> {
+        let (n, b) = key;
+        let link = self.links.get(n).ok_or("Connection no longer exists")?;
+        let buffer = link
+            .session
+            .buffers
+            .get(b)
+            .ok_or("Channel no longer exists")?;
+        let target = &buffer.name;
+        if b == 0
+            || target.len() < 2
+            || link.session.channel_target(target) != Some(target.as_str())
+            || target
+                .chars()
+                .any(|c| c.is_whitespace() || plugins::unsafe_display_char(c) || c == ',')
+        {
+            return Err("A valid channel is required".into());
+        }
+        if n != 0 && (!link.session.online || !self.joined.contains(&key)) {
+            return Err("Channel is no longer joined".into());
+        }
+        if text.is_empty() || text.chars().any(char::is_control) {
+            return Err("Message contains invalid characters".into());
+        }
+        let raw = format!("PRIVMSG {target} :{text}");
+        if raw.len() > 510 {
+            return Err("IRC message exceeds 510 bytes".into());
+        }
+        let wire = network::parse(&raw).ok_or("Invalid IRC message")?;
+        let link = &mut self.links[n];
+        if n != 0 {
+            link.tx
+                .as_ref()
+                .ok_or("Disconnected")?
+                .try_send(NetCmd::Send(raw))
+                .map_err(|_| "Unable to queue message; try again")?;
+        }
+        link.session.echo(wire, Some(b));
+        self.revision += 1;
         Ok(())
     }
 }

@@ -26,7 +26,7 @@ enum Request {
     Search(String, String, String),
     History(String, String, Option<i64>, usize),
     Save(String, String),
-    Load(String),
+    Load(String, Option<String>),
 }
 
 pub struct Store {
@@ -85,7 +85,13 @@ impl Store {
     }
 
     pub fn load(&self, key: &str) {
-        self.enqueue(Request::Load(key.into()));
+        self.enqueue(Request::Load(key.into(), None));
+    }
+
+    /// Return a value even on first launch, so a pending load can be
+    /// distinguished from a missing setting without a second database query.
+    pub fn load_or(&self, key: &str, default: &str) {
+        self.enqueue(Request::Load(key.into(), Some(default.into())));
     }
 
     pub fn drain(&self) -> Vec<Reply> {
@@ -227,12 +233,12 @@ fn handle(connection: &Connection, request: Request) -> rusqlite::Result<Option<
                 .execute(params![key, value])?;
             Ok(None)
         }
-        Request::Load(key) => {
+        Request::Load(key, default) => {
             let value = connection
                 .prepare_cached("SELECT value FROM preferences WHERE key = ?1")?
                 .query_row([&key], |row| row.get(0))
                 .optional()?;
-            Ok(value.map(|value| Reply::Preference(key, value)))
+            Ok(value.or(default).map(|value| Reply::Preference(key, value)))
         }
     }
 }
@@ -477,7 +483,7 @@ mod tests {
         };
         store.load("accepted");
         store.load("dropped");
-        assert!(matches!(incoming.try_recv(), Ok(Request::Load(key)) if key == "accepted"));
+        assert!(matches!(incoming.try_recv(), Ok(Request::Load(key, None)) if key == "accepted"));
         assert!(
             matches!(store.drain().as_slice(), [Reply::Error(message)] if message.contains("dropped 1 request"))
         );

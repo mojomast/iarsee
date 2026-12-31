@@ -5,30 +5,7 @@ fn offline_workspace() -> (Workspace, tokio::runtime::Runtime) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap();
-    let ws = Workspace {
-        links: vec![Link {
-            session: demo::session(),
-            tx: None,
-            rx: mpsc::channel(1).1,
-            endpoint: "iarsee Lab".into(),
-            tls: false,
-        }],
-        active: (0, 1),
-        other: None,
-        hidden: HashSet::new(),
-        members: true,
-        compact: true,
-        appearance: Appearance::default(),
-        theme: Theme::default(),
-        aliases: HashMap::new(),
-        alert: String::new(),
-        results: None,
-        logging: false,
-        plugins: plugins::Host::new(),
-        store: Store::open(":memory:".into()),
-        runtime: runtime.handle().clone(),
-        revision: 0,
-    };
+    let ws = Workspace::with_store(runtime.handle().clone(), Store::open(":memory:".into()));
     (ws, runtime)
 }
 
@@ -36,12 +13,15 @@ fn attach_local_link(ws: &mut Workspace) -> (mpsc::Sender<NetEvent>, mpsc::Recei
     let (events, rx) = mpsc::channel(16);
     let (tx, commands) = mpsc::channel(16);
     let n = ws.links.len();
+    let connection_id = ws.next_connection_id;
+    ws.next_connection_id += 1;
     ws.links.push(Link {
         session: Session::new("Local test", "Guest"),
         tx: Some(tx),
         rx,
         endpoint: "local.test:6697".into(),
         tls: true,
+        connection_id,
     });
     ws.select((n, 0));
     (events, commands)
@@ -53,6 +33,15 @@ fn inject(events: &mpsc::Sender<NetEvent>, raw: &str) {
             .try_send(NetEvent::Message(network::parse(raw).unwrap()))
             .is_ok()
     );
+}
+
+fn wait_for_automation(ws: &mut Workspace) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while matches!(ws.automation_storage, ProfileStorage::Loading) && Instant::now() < deadline {
+        ws.tick();
+        std::thread::yield_now();
+    }
+    assert!(matches!(ws.automation_storage, ProfileStorage::Ready));
 }
 
 #[test]
@@ -179,6 +168,142 @@ fn injected_events_route_join_state_mentions_and_disconnect() {
 }
 
 #[test]
+fn automation_filters_and_highlights_only_live_nonself_chat() {
+    let (mut ws, _runtime) = offline_workspace();
+    wait_for_automation(&mut ws);
+    let (events, _commands) = attach_local_link(&mut ws);
+    assert!(events.try_send(NetEvent::Online("Rook".into())).is_ok());
+    inject(&events, ":rook!u@host JOIN #dock");
+    ws.tick();
+    let dock = ws.active;
+    ws.automation.config.highlights.push("urgent".into());
+    ws.automation.config.ignores.push("bot*".into());
+    ws.select((1, 0));
+    let before = ws.buffer(dock).lines.len();
+    inject(&events, ":bot42!u@host PRIVMSG #dock :urgent");
+    inject(&events, ":bot42!u@host JOIN #dock");
+    inject(&events, ":Avery!u@host PRIVMSG #dock :URGENT news");
+    ws.tick();
+    let buffer = ws.buffer(dock);
+    assert_eq!(buffer.lines.len(), before + 2);
+    assert!(buffer.lines.last().unwrap().highlight);
+    assert_eq!(buffer.mentions, 1);
+    assert!(ws.flash);
+    ws.flash = false;
+    inject(&events, ":Rook!u@host PRIVMSG #dock :urgent");
+    ws.tick();
+    assert!(!ws.flash);
+    ws.select(dock);
+    inject(&events, ":Avery!u@host PRIVMSG #dock :urgent");
+    ws.tick();
+    assert!(!ws.flash);
+    ws.focused = false;
+    inject(&events, ":Avery!u@host PRIVMSG #dock :urgent");
+    ws.tick();
+    assert!(ws.flash);
+}
+
+#[test]
+fn scoped_sends_preserve_selection_and_require_joined_channel() {
+    let (mut ws, _runtime) = offline_workspace();
+    let lab = ws.active;
+    ws.select((0, 0));
+    let count = ws.buffer(lab).lines.len();
+    ws.send_scoped(lab, "/this is plain text").unwrap();
+    assert_eq!(ws.active, (0, 0));
+    assert_eq!(ws.buffer(lab).lines.len(), count + 1);
+    assert_eq!(
+        ws.buffer(lab).lines.last().unwrap().text,
+        "/this is plain text"
+    );
+    assert!(ws.send_scoped(lab, "bad\r\nQUIT").is_err());
+    assert!(ws.send_scoped(lab, &"x".repeat(511)).is_err());
+
+    let (events, mut commands) = attach_local_link(&mut ws);
+    assert!(events.try_send(NetEvent::Online("Rook".into())).is_ok());
+    inject(&events, ":rook!u@host JOIN #dock");
+    ws.tick();
+    let dock = ws.active;
+    ws.select((1, 0));
+    ws.send_scoped(dock, "hello").unwrap();
+    assert_eq!(ws.active, (1, 0));
+    assert!(matches!(commands.try_recv(), Ok(NetCmd::Send(raw)) if raw == "PRIVMSG #dock :hello"));
+    inject(&events, ":rook!u@host PART #dock");
+    ws.tick();
+    assert!(ws.send_scoped(dock, "late").is_err());
+    assert!(commands.try_recv().is_err());
+}
+
+#[test]
+fn timer_is_cancelled_on_part_and_disconnect() {
+    let (mut ws, _runtime) = offline_workspace();
+    let (events, _commands) = attach_local_link(&mut ws);
+    assert!(events.try_send(NetEvent::Online("Rook".into())).is_ok());
+    inject(&events, ":rook!u@host JOIN #dock");
+    ws.tick();
+    ws.submit("/timer add 1 hello").unwrap();
+    inject(&events, ":rook!u@host PART #dock");
+    inject(&events, ":rook!u@host JOIN #dock");
+    ws.tick();
+    assert!(
+        ws.automation
+            .tick(Instant::now() + Duration::from_secs(2))
+            .is_none()
+    );
+    ws.submit("/timer add 1 hello").unwrap();
+    ws.submit("/disconnect").unwrap();
+    assert!(
+        ws.automation
+            .tick(Instant::now() + Duration::from_secs(2))
+            .is_none()
+    );
+}
+
+#[test]
+fn timer_sends_to_original_joined_channel_without_selecting_it() {
+    let (mut ws, _runtime) = offline_workspace();
+    let (events, mut commands) = attach_local_link(&mut ws);
+    assert!(events.try_send(NetEvent::Online("Rook".into())).is_ok());
+    inject(&events, ":rook!u@host JOIN #dock");
+    ws.tick();
+    let dock = ws.active;
+    ws.submit("/timer add 1 hello").unwrap();
+    ws.select((1, 0));
+    ws.automation.make_timers_due();
+    ws.tick();
+    assert_eq!(ws.active, (1, 0));
+    assert!(matches!(commands.try_recv(), Ok(NetCmd::Send(raw)) if raw == "PRIVMSG #dock :hello"));
+    assert_eq!(ws.buffer(dock).lines.last().unwrap().text, "hello");
+}
+
+#[test]
+fn automation_preferences_load_before_mutation() {
+    let (mut ws, _runtime) = offline_workspace();
+    assert!(ws.submit("/highlight add urgent").is_err());
+    wait_for_automation(&mut ws);
+    ws.submit("/highlight add urgent").unwrap();
+    assert!(ws.automation.highlighted("URGENT"));
+    ws.store.load(automation::PREFERENCE);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut saved = false;
+    while Instant::now() < deadline {
+        for reply in ws.store.drain() {
+            if let Reply::Preference(key, value) = reply
+                && key == automation::PREFERENCE
+                && value.contains("urgent")
+            {
+                saved = true;
+            }
+        }
+        if saved {
+            break;
+        }
+        std::thread::yield_now();
+    }
+    assert!(saved);
+}
+
+#[test]
 fn appearance_restores_switches_and_preserves_new_defaults() {
     let (mut ws, _runtime) = offline_workspace();
     let preset: Appearance = serde_json::from_str(r#"{"pixel_chat":false,"glow":false}"#).unwrap();
@@ -194,12 +319,141 @@ fn appearance_restores_switches_and_preserves_new_defaults() {
     assert_eq!(ws.appearance, preset);
 }
 
+fn wait_for_profiles(ws: &mut Workspace) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while matches!(ws.profile_storage, ProfileStorage::Loading) && Instant::now() < deadline {
+        ws.tick();
+        std::thread::yield_now();
+    }
+    assert!(
+        matches!(ws.profile_storage, ProfileStorage::Ready),
+        "{}",
+        ws.alert
+    );
+}
+
+fn server_profile() -> Profile {
+    Profile {
+        host: "[2001:DB8:0::1]".into(),
+        port: 6697,
+        tls: true,
+        nick: "Avery".into(),
+        channels: vec!["#Dock".into(), "&local".into()],
+        account: "avery".into(),
+    }
+}
+
+#[test]
+fn explicitly_saved_profiles_survive_restart_without_connecting() {
+    struct TestDatabase(std::path::PathBuf);
+    impl Drop for TestDatabase {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let db = TestDatabase(std::path::Path::new("target").join(format!(
+        "irc-profiles-test-{}-{nanos}.sqlite3",
+        std::process::id()
+    )));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let open = || Workspace::with_store(runtime.handle().clone(), Store::open(db.0.clone()));
+
+    let mut ws = open();
+    assert!(ws.save_profile(server_profile()).is_err());
+    wait_for_profiles(&mut ws);
+    assert!(ws.profiles.is_empty());
+    ws.save_profile(server_profile()).unwrap();
+    ws.save_profile(Profile {
+        nick: "OtherNick".into(),
+        ..server_profile()
+    })
+    .unwrap();
+    ws.save_profile(Profile {
+        host: "2001:db8::1".into(),
+        nick: "AVERY".into(),
+        channels: vec!["#Updated".into(), "#updated".into()],
+        account: String::new(),
+        ..server_profile()
+    })
+    .unwrap();
+    assert_eq!(ws.profiles.len(), 2);
+    assert_eq!(ws.links.len(), 1);
+    drop(ws);
+
+    let mut ws = open();
+    wait_for_profiles(&mut ws);
+    assert!(ws.results.is_none());
+    let [updated, other] = ws.profiles.as_slice() else {
+        panic!("expected two saved profiles");
+    };
+    assert_eq!(updated.address(), "[2001:db8::1]:6697");
+    assert_eq!(updated.nick, "AVERY");
+    assert_eq!(updated.channels, ["#Updated"]);
+    assert!(updated.tls && updated.account.is_empty());
+    assert_eq!(other.account, "avery");
+    assert_eq!(ws.links.len(), 1);
+    assert!(ws.remove_profile(usize::MAX).is_err());
+    ws.remove_profile(0).unwrap();
+    drop(ws);
+
+    let mut ws = open();
+    wait_for_profiles(&mut ws);
+    assert_eq!(ws.profiles.len(), 1);
+    assert_eq!(ws.profiles[0].nick, "OtherNick");
+    assert_eq!(ws.links.len(), 1);
+}
+
+#[test]
+fn invalid_saved_profiles_are_ignored_and_explicit_saves_are_still_available() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let store = Store::open(":memory:".into());
+    store.save(
+        profiles::PREFERENCE,
+        r#"[{"password":"unexpected local data"}]"#,
+    );
+    let mut ws = Workspace::with_store(runtime.handle().clone(), store);
+    wait_for_profiles(&mut ws);
+    assert_eq!(ws.alert, "Saved server profiles are invalid");
+    assert!(ws.profiles.is_empty());
+    assert_eq!(ws.links.len(), 1);
+    assert!(ws.results.is_none());
+
+    for i in 0..profiles::MAX_PROFILES {
+        ws.save_profile(Profile {
+            nick: format!("Nick{i}"),
+            ..server_profile()
+        })
+        .unwrap();
+    }
+    assert!(ws.save_profile(server_profile()).is_err());
+    ws.save_profile(Profile {
+        nick: "NICK0".into(),
+        ..server_profile()
+    })
+    .unwrap();
+    assert_eq!(ws.profiles.len(), profiles::MAX_PROFILES);
+    assert_eq!(ws.profiles[0].nick, "NICK0");
+}
+
 #[test]
 fn pulse_is_scoped_to_fresh_channel_chat_and_cannot_send() {
     let (mut ws, _runtime) = offline_workspace();
     let (events, mut sent) = attach_local_link(&mut ws);
     assert!(ws.app_scope().is_none());
     assert!(events.try_send(NetEvent::Online("Rook".into())).is_ok());
+    inject(&events, "@batch=old :Rook!u@host JOIN #dock");
+    ws.tick();
+    let dock = ws.links[1].session.ensure("#dock");
+    ws.select((1, dock));
+    assert!(ws.app_scope().is_none());
     inject(&events, ":Rook!u@host JOIN #dock");
     inject(&events, ":Avery!u@host PRIVMSG #dock :before the grant");
     ws.tick();
@@ -256,6 +510,96 @@ fn pulse_is_scoped_to_fresh_channel_chat_and_cannot_send() {
     ws.tick();
     assert!(ws.plugins.check_draft("pulse", &draft, &scope).is_err());
     assert!(ws.plugins.invoke("pulse", "").is_err());
+}
+
+#[test]
+fn quiz_and_traffic_use_distinct_grants_and_stop_at_kick() {
+    let (mut ws, _runtime) = offline_workspace();
+    let (events, mut sent) = attach_local_link(&mut ws);
+    assert!(events.try_send(NetEvent::Online("Rook".into())).is_ok());
+    inject(&events, ":Rook!u@host JOIN #dock");
+    inject(&events, ":srv 005 Rook STATUSMSG=@+ :supported");
+    ws.tick();
+    let grant = ws.app_scope().unwrap();
+    let wait = |ws: &mut Workspace, id: &str, ready: fn(&plugins::Entry) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            ws.tick();
+            if let Some(entry) = ws
+                .plugins
+                .entries()
+                .into_iter()
+                .find(|e| e.id == id && ready(e))
+            {
+                return entry;
+            }
+            assert!(Instant::now() < deadline, "No {id} view: {}", ws.alert);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    for id in ["quiz", "traffic"] {
+        wait(&mut ws, id, |_| true);
+        assert!(ws.plugins.start_app(id, None).is_err());
+        ws.plugins.start_app(id, Some(grant.clone())).unwrap();
+    }
+    ws.plugins.action("quiz", "Ask").unwrap();
+    let draft = wait(&mut ws, "quiz", |e| e.draft.is_some()).draft.unwrap();
+    assert!(draft.contains("Mercury"));
+    for raw in [
+        ":fern!u@host PRIVMSG Rook :!quiz B",
+        ":fern!u@host PRIVMSG #elsewhere :!quiz B",
+        ":fern!u@host PRIVMSG @#dock :!quiz B",
+        ":fern!u@host PRIVMSG #dock,#elsewhere :!quiz B",
+        "@batch=old :fern!u@host PRIVMSG #dock :!quiz B",
+        "@batch=old :fern!u@host JOIN #dock",
+        ":fern!u@host NOTICE #dock :!quiz B",
+        ":fern!u@host PRIVMSG #dock :\x01VERSION\x01",
+        ":fern!u@host JOIN #dock",
+        ":fern!u@host TOPIC #dock :!quiz B",
+        ":fern!u@host PART #dock :!quiz B",
+        ":op!u@host KICK #dock friend :!quiz B",
+        ":fern!u@host PRIVMSG #dock :ordinary chat",
+        ":fern!u@host PRIVMSG #dock :!quiz B",
+        ":fern!u@host PRIVMSG #dock :\x01ACTION !quiz B\x01",
+    ] {
+        inject(&events, raw);
+    }
+    ws.tick();
+    let traffic = wait(&mut ws, "traffic", |e| {
+        e.panel.iter().any(|s| s == "Actions: 001")
+    });
+    assert_eq!(
+        traffic.panel,
+        [
+            "Room traffic",
+            "Joins: 001",
+            "Parts: 001",
+            "Kicks: 001",
+            "Topics: 001",
+            "Messages: 002",
+            "Actions: 001",
+            "Cap: 999",
+        ]
+    );
+    assert!(traffic.draft.is_none());
+    assert!(ws.plugins.check_draft("quiz", &draft, &grant).is_ok());
+    ws.plugins.action("quiz", "Reveal").unwrap();
+    let result = wait(&mut ws, "quiz", |e| {
+        e.panel.iter().any(|s| s.starts_with("Answer:"))
+    });
+    assert!(
+        result
+            .panel
+            .iter()
+            .any(|s| s.contains("Correct: 001 of 001"))
+    );
+    assert!(result.draft.is_none());
+    inject(&events, ":op!u@host KICK #dock Rook :bye");
+    ws.tick();
+    assert!(ws.app_scope().is_none());
+    assert!(ws.plugins.invoke("traffic", "").is_err());
+    assert!(ws.plugins.invoke("quiz", "").is_err());
+    assert!(sent.try_recv().is_err());
 }
 
 #[test]

@@ -336,6 +336,131 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn capability_updates_after_welcome_and_after_reconnect() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let server = Server {
+            host: "127.0.0.1".into(),
+            port: listener.local_addr().unwrap().port(),
+            nick: "iarsee".into(),
+            ..Server::default()
+        };
+        let (cmd, commands) = mpsc::channel(8);
+        let (events, mut incoming) = mpsc::channel(16);
+        let client = tokio::spawn(run(server, commands, events));
+        for attempt in 0..2 {
+            let (mut read, mut write) = accept_legacy(&listener).await;
+            assert!(matches!(event(&mut incoming).await, NetEvent::Status(_)));
+            assert!(matches!(event(&mut incoming).await, NetEvent::Online(_)));
+            write
+                .write_all(b":srv CAP iarsee NEW :message-tags=one unknown\r\n")
+                .await
+                .unwrap();
+            assert_line(&mut read, "CAP REQ :message-tags").await;
+            write.write_all(b":srv CAP iarsee NEW :message-tags=two\r\n:srv CAP iarsee ACK :message-tags\r\n:srv CAP iarsee NEW :message-tags=three\r\nPING :barrier\r\n").await.unwrap();
+            assert_line(&mut read, "PONG :barrier").await;
+            write
+                .write_all(
+                    b":srv CAP iarsee DEL :message-tags\r\n:srv CAP iarsee NEW :message-tags\r\n",
+                )
+                .await
+                .unwrap();
+            assert_line(&mut read, "CAP REQ :message-tags").await;
+            write
+                .write_all(
+                    b":srv CAP iarsee NAK :message-tags\r\n:srv CAP iarsee NEW :message-tags\r\n",
+                )
+                .await
+                .unwrap();
+            assert_line(&mut read, "CAP REQ :message-tags").await;
+            if attempt == 0 {
+                drop(write);
+                assert!(matches!(event(&mut incoming).await, NetEvent::Offline));
+                assert!(matches!(event(&mut incoming).await, NetEvent::Status(_)));
+            } else {
+                cmd.send(NetCmd::Quit).await.unwrap();
+                assert_line(&mut read, "QUIT :Client disconnect").await;
+            }
+        }
+        client.await.unwrap();
+    }
+
+    #[test]
+    fn reconnect_resets_server_case_mapping() {
+        let mut rejoin = Rejoin {
+            mapping: CaseMapping::Ascii,
+            ..Rejoin::default()
+        };
+        rejoin.start_connection();
+        assert!(rejoin.mapping.same("nick[", "nick{"));
+    }
+
+    #[tokio::test]
+    async fn sasl_reappearing_reauthenticates_without_a_second_cap_end() {
+        let sasl = Sasl::new("user", "secret").unwrap();
+        let server = Server::default();
+        let mut registration = Registration {
+            cap: Cap::Done,
+            ..Registration::default()
+        };
+        let (mut client, server_io) = tokio::io::duplex(1024);
+        let mut read = BufReader::new(server_io);
+        for line in [
+            ":srv CAP nick NEW :sasl=EXTERNAL",
+            ":srv CAP nick NEW :sasl=PLAIN",
+        ] {
+            registration
+                .handle(
+                    &parse(line).unwrap(),
+                    &server,
+                    Some(&sasl),
+                    &mut client,
+                    true,
+                )
+                .await
+                .unwrap();
+        }
+        assert_line(&mut read, "CAP REQ :sasl").await;
+        registration
+            .handle(
+                &parse(":srv CAP nick ACK :sasl").unwrap(),
+                &server,
+                Some(&sasl),
+                &mut client,
+                true,
+            )
+            .await
+            .unwrap();
+        assert_line(&mut read, "AUTHENTICATE PLAIN").await;
+        registration
+            .handle(
+                &parse("AUTHENTICATE +").unwrap(),
+                &server,
+                Some(&sasl),
+                &mut client,
+                true,
+            )
+            .await
+            .unwrap();
+        assert_line(&mut read, &format!("AUTHENTICATE {}", sasl.chunks[0])).await;
+        registration
+            .handle(
+                &parse(":srv 903 nick :Success").unwrap(),
+                &server,
+                Some(&sasl),
+                &mut client,
+                true,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(registration.cap, Cap::Done));
+        assert!(
+            time::timeout(Duration::from_millis(50), read.fill_buf())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
     async fn rejoins_confirmed_channels_without_keys_and_skips_departures() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let server = Server {
@@ -558,6 +683,8 @@ enum Cap {
 struct Registration {
     cap: Cap,
     offered: Vec<&'static str>,
+    enabled: Vec<&'static str>,
+    pending: Vec<&'static str>,
     plain: bool,
     fallback: u8,
 }
@@ -575,6 +702,7 @@ impl Registration {
         server: &Server,
         sasl: Option<&Sasl>,
         writer: &mut (impl AsyncWrite + Unpin),
+        online: bool,
     ) -> Result<(), Failure> {
         let params = &wire.params;
         match wire.command.as_str() {
@@ -609,9 +737,57 @@ impl Registration {
                             return self.end_cap(writer).await;
                         }
                         send(writer, &format!("CAP REQ :{}", self.offered.join(" "))).await?;
+                        self.pending.clone_from(&self.offered);
                         self.cap = Cap::Requesting;
                     }
+                    ("NEW", _) => {
+                        let mut request = Vec::new();
+                        for token in caps.split_ascii_whitespace() {
+                            let (name, value) = token.split_once('=').unwrap_or((token, ""));
+                            if name == "sasl" {
+                                self.plain = !token.contains('=')
+                                    || value.split(',').any(|m| m.eq_ignore_ascii_case("PLAIN"));
+                            }
+                            for supported in ["message-tags", "server-time", "multi-prefix", "sasl"]
+                            {
+                                if name == supported
+                                    && (supported != "sasl" || sasl.is_some() && self.plain)
+                                    && !self.enabled.contains(&supported)
+                                    && !self.pending.contains(&supported)
+                                    && !request.contains(&supported)
+                                {
+                                    request.push(supported);
+                                }
+                            }
+                        }
+                        if !request.is_empty() && matches!(self.cap, Cap::Done) {
+                            send(writer, &format!("CAP REQ :{}", request.join(" "))).await?;
+                            self.pending.extend(request);
+                        }
+                    }
+                    ("DEL", _) => {
+                        for token in caps.split_ascii_whitespace() {
+                            self.enabled.retain(|cap| *cap != token);
+                            self.offered.retain(|cap| *cap != token);
+                            self.pending.retain(|cap| *cap != token);
+                            if token == "sasl" {
+                                self.plain = false;
+                                if matches!(self.cap, Cap::Authenticating | Cap::AwaitingSasl) {
+                                    return Err("SASL became unavailable");
+                                }
+                                if !online && sasl.is_some() {
+                                    return Err("Server does not offer SASL PLAIN");
+                                }
+                            }
+                        }
+                    }
                     ("ACK", Cap::Requesting) if sasl.is_some() => {
+                        for token in caps.split_ascii_whitespace() {
+                            if let Some(cap) = self.pending.iter().find(|cap| **cap == token) {
+                                self.enabled.push(*cap);
+                            }
+                        }
+                        self.pending.clear();
                         if !caps.split_ascii_whitespace().any(|cap| cap == "sasl") {
                             return Err("Server did not enable SASL");
                         }
@@ -621,7 +797,43 @@ impl Registration {
                     ("NAK", Cap::Requesting) if sasl.is_some() => {
                         return Err("Server rejected requested SASL capabilities");
                     }
-                    ("ACK" | "NAK", Cap::Requesting) => self.end_cap(writer).await?,
+                    ("ACK", Cap::Requesting) => {
+                        for token in caps.split_ascii_whitespace() {
+                            if let Some(cap) = self.pending.iter().find(|cap| **cap == token) {
+                                self.enabled.push(*cap);
+                            }
+                        }
+                        self.pending.clear();
+                        self.end_cap(writer).await?;
+                    }
+                    ("NAK", Cap::Requesting) => {
+                        self.pending.clear();
+                        self.end_cap(writer).await?;
+                    }
+                    ("ACK", Cap::Done) => {
+                        let mut authenticate = false;
+                        for token in caps.split_ascii_whitespace() {
+                            if let Some(name) = token.strip_prefix('-') {
+                                self.enabled.retain(|cap| *cap != name);
+                            } else if let Some(cap) = self.pending.iter().find(|cap| **cap == token)
+                            {
+                                if !self.enabled.contains(cap) {
+                                    self.enabled.push(*cap);
+                                }
+                                authenticate |= *cap == "sasl" && sasl.is_some();
+                            }
+                            self.pending.retain(|cap| *cap != token);
+                        }
+                        if authenticate {
+                            send(writer, "AUTHENTICATE PLAIN").await?;
+                            self.cap = Cap::Authenticating;
+                        }
+                    }
+                    ("NAK", Cap::Done) => {
+                        for token in caps.split_ascii_whitespace() {
+                            self.pending.retain(|cap| *cap != token);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -635,7 +847,11 @@ impl Registration {
                 }
             }
             "903" | "907" if matches!(self.cap, Cap::Authenticating | Cap::AwaitingSasl) => {
-                self.end_cap(writer).await?;
+                if online {
+                    self.cap = Cap::Done;
+                } else {
+                    self.end_cap(writer).await?;
+                }
             }
             "902" | "904" | "905" | "906" if sasl.is_some() => {
                 return Err("SASL authentication failed");
@@ -659,9 +875,15 @@ impl Registration {
                     .nick
                     .chars()
                     .take(8)
-                    .filter(|ch| ch.is_ascii_alphabetic())
+                    .filter(|ch| ch.is_ascii_alphanumeric() || "-[]\\`_^{|}".contains(*ch))
                     .collect();
-                let stem = if stem.is_empty() { "iarsee" } else { &stem };
+                let stem = if stem.starts_with(|ch: char| ch.is_ascii_digit() || ch == '-')
+                    || stem.is_empty()
+                {
+                    "iarsee"
+                } else {
+                    &stem
+                };
                 send(writer, &format!("NICK {stem}{}", self.fallback)).await?;
             }
             "451" | "462" | "463" | "464" | "465" => return Err("Server refused registration"),
@@ -745,6 +967,7 @@ struct Rejoin {
 
 impl Rejoin {
     fn start_connection(&mut self) {
+        self.mapping = CaseMapping::default();
         self.autojoin.clone_from(&self.wanted);
         self.manual.clear();
     }
@@ -956,13 +1179,17 @@ impl SessionIo<'_> {
                                 return Err("Invalid IRC welcome nickname");
                             }
                             nick.clone_from(welcome_nick);
+                            registration.cap = Cap::Done;
                             self.online_since = Some(Instant::now());
                             self.queue(NetEvent::Online(nick.clone()))?;
                         }
                         _ if self.online_since.is_none() => {
-                            registration.handle(&wire, self.server, self.sasl, &mut writer).await?;
+                            registration.handle(&wire, self.server, self.sasl, &mut writer, false).await?;
                         }
                         _ => {
+                            if matches!(wire.command.as_str(), "CAP" | "AUTHENTICATE" | "902" | "903" | "904" | "905" | "906" | "907") {
+                                registration.handle(&wire, self.server, self.sasl, &mut writer, true).await?;
+                            }
                             self.rejoin.received(&wire, &mut nick);
                             if user_message(&wire, self.sasl) {
                                 self.queue(NetEvent::Message(wire))?;

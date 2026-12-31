@@ -1,0 +1,6 @@
+version = 3
+id = "quiz"
+title = "Channel trivia"
+component = "quiz.wat"
+actions = ["Ask", "Next", "Reveal", "Reset"]
+permissions = ["channel.commands", "channel.draft"]

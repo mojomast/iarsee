@@ -1,5 +1,27 @@
 package iarsee:apps@1.0.0;
 
 world channel-app {
+    /// Events: `restore` (matching saved state, if any, before initial `open`),
+    /// `open` (empty value), `command` (local arguments or widget input),
+    /// `action` (manifest label), `chat` (message text), `request` (arguments
+    /// after `!<id>`), `activity` (anonymous event type), and `gap` (decimal
+    /// count). `author` is the sender's nick on `chat` and `request`, empty
+    /// otherwise; only `chat` carries a highlight flag.
+    ///
+    /// Return panel text and an optional draft, together at most 16 KiB.
+    /// Panels allow eight visible lines, each up to 256 characters. Drafts
+    /// require `channel.draft`, are limited to 350 UTF-8 bytes, and may only
+    /// be returned on `command` or `action`. The user reviews and sends them.
+    ///
+    /// `@save STATE` is a non-display line: one on `command` or `action`
+    /// with `app.storage`. State is limited to 1,024 UTF-8 bytes and is bound
+    /// to the app, component digest and scope. No controls or directional
+    /// formatting characters are allowed.
+    ///
+    /// `@reply TEXT` is a non-display line: one on `request` with
+    /// `channel.reply`, which requires `channel.commands`. The host may send
+    /// it without user review in the granted channel, at most once per ten
+    /// seconds per instance. Use 1–300 UTF-8 bytes of trimmed plain text,
+    /// without controls, directional formatting, or an initial `/`, `!`, `.`.
     export on-event: func(kind: string, value: string, author: string, highlight: bool) -> tuple<string, option<string>>;
 }

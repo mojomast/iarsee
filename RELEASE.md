@@ -1,22 +1,25 @@
-## iarsee 0.1.0 preview · Genesis
+## iarsee 0.1.2 · Supernintendo Chalmers
 
-The first Windows x64 preview pairs a two-pane IRC workspace with pixel typography and a small app platform. It opens in **iarsee Lab** with fictional conversations. No account, server or installed fonts are needed to try it.
+Press **F1** for a pixel-art space flight through the changelog and credits. **Space** pauses the reel, **Left/Right** jump between sections, and **Replay** starts over. Turn off motion in `/effects` for a scrollable reader.
+
+![About reel](https://raw.githubusercontent.com/mojomast/iarsee/v0.1.2-windows.1/docs/screenshots/chalmers.png)
 
 ### Start here
 
-1. Download `iarsee-0.1.0-preview-Genesis.zip` from **Assets**. The GitHub source archives do not include executables.
-2. Extract the whole folder to a writable location and open `iarsee.exe`. This preview is unsigned. Compare `Get-FileHash .\iarsee-0.1.0-preview-Genesis.zip` with the attached SHA-256 file.
-3. Try `/split`, `/float`, `/effects`, **Ctrl+K** and **F1**. Open `/demos pulse` in **#lounge** for a Wasm app that counts new messages. Use **Ctrl+N** when you’re ready to connect.
+1. Download `iarsee-0.1.2-Supernintendo-Chalmers.zip` from **Assets**. The Windows x64 executable is unsigned. Compare `Get-FileHash .\iarsee-0.1.2-Supernintendo-Chalmers.zip` with the attached SHA-256 file.
+2. Extract the complete ZIP to a new writable folder and run `iarsee.exe`. Keep your earlier folder and data as a backup. Startup is offline in **iarsee Lab**.
+3. Try `/start`, then `/demos studio` in **#lounge**. Review the permissions, dock the app and send a line to move the meter. Open `/channel` to practice ban, mode and topic changes. Use **Ctrl+N** when you’re ready to connect.
 
-### Included
+### New since Genesis
 
-- TLS, optional SASL PLAIN over TLS, reconnect, aliases, channel and private chat, and optional local channel history.
-- Five theme packs, two original fonts, selectable pixel effects and the animated Genesis skyline.
-- Three Wasm examples: Pulse, Quick tally and Message counter.
-- Three locked native Rust examples: Poll, Spark and Beacon. Native programs run with your Windows account’s privileges. Read the [setup and trust guide](https://github.com/mojomast/iarsee/blob/v0.1.0-preview/plugins/README.md) before granting access.
+- Saved server profiles, optional Windows Credential Manager logins, workspace restoration and live IRCv3 capability changes.
+- Configurable nickname menus, highlights, ignores, taskbar alerts, aliases, timers and local text scripting.
+- Ten bundled demos, including Studio, Quiz, Traffic and FAQ. Apps can use tables, forms, progress meters and pixel art, save a small snapshot, and pop out into a separate window.
+- Wasm compilation in limited worker processes, Windows jobs, optional AppContainer isolation, signed local package updates and developer reload. Review grants in `/plugin`.
+- Automatic public replies require a separate grant. FAQ answers only addressed `!faq` requests in the selected channel, at most once every ten seconds. Stop channel apps together from `/plugin`.
 
 ### Preview limits
 
-The second pane floats inside the main window. Full `.mrc` support and built-in peer pairing are planned. Beacon is a local Tailcat round trip. Duet is a separate, source-only experiment for trusted contacts. Public relay and cross-network behavior remain unverified. Never send pairing information over IRC.
+Native apps start locked. `--isolated-app` requires a compatible executable and Windows file permissions. `--native-app` grants full Windows user access. Read the [trust guide](https://github.com/mojomast/iarsee/blob/v0.1.2-windows.1/plugins/README.md) first. Scripts support bounded local text operations; full `.mrc` execution is future work. Beacon uses a loopback Tailcat relay. Duet is source-only. Public relay and cross-network behavior remain unverified. Never send pairing information over IRC.
 
-[User guide](https://github.com/mojomast/iarsee/blob/v0.1.0-preview/GUIDE.md) · [Roadmap](https://github.com/mojomast/iarsee/blob/v0.1.0-preview/PLAN.md) · [Report a bug](https://github.com/mojomast/iarsee/issues)
+[User guide](https://github.com/mojomast/iarsee/blob/v0.1.2-windows.1/GUIDE.md) · [Roadmap](https://github.com/mojomast/iarsee/blob/v0.1.2-windows.1/PLAN.md) · [Genesis](https://github.com/mojomast/iarsee/releases/tag/v0.1.0-preview) · [Report a bug](https://github.com/mojomast/iarsee/issues)

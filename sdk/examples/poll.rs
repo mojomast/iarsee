@@ -19,7 +19,7 @@ impl Poll {
     fn handle(&mut self, event: Event) -> View {
         let mut draft = None;
         match event {
-            Event::Open => {}
+            Event::Open | Event::Restore { .. } => {}
             Event::Command { input } if !input.trim().is_empty() => {
                 self.question = input
                     .split_whitespace()
@@ -55,7 +55,7 @@ impl Poll {
                 }
             }
             Event::Gap { missed } => self.missed = self.missed.saturating_add(missed),
-            Event::Command { .. } => {}
+            Event::Command { .. } | Event::Request { .. } | Event::Activity { .. } => {}
         }
 
         let (a, b) = self.tally();

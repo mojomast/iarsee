@@ -1,6 +1,6 @@
 # iarsee roadmap
 
-Genesis is a Windows x64 preview. The order below reflects priorities, with
+This roadmap covers the Windows x64 previews. The order reflects priorities, with
 acceptance criteria for deciding when a feature is ready. There are no
 committed dates for later milestones.
 
@@ -18,20 +18,34 @@ committed dates for later milestones.
 See the [guide](GUIDE.md) for usage and [development notes](DEVELOPMENT.md)
 for the tests and packaging process.
 
+## 0.1.2 · Supernintendo Chalmers
+
+- **Desktop:** `/start`, the animated changelog and credits reel, opt-in layout
+  restoration, saved profiles and explicit Windows Credential Manager controls.
+- **Chat:** live capability changes, nickname popups, channel administration,
+  highlights, ignores, timers, expanded aliases and local text scripts.
+- **Apps:** Studio, FAQ, Quiz and Traffic bring the portable total to ten.
+  Tables, forms, progress bars and pixel art work in panels, docks and separate
+  app windows. New grants cover requests, anonymous activity, rate-limited
+  replies and bounded local snapshots.
+- **Windows isolation:** Wasm workers, native jobs, opt-in AppContainer,
+  executable approval, signed local installs and updates, reload with revocation
+  and missed-event diagnostics. See [security decisions](PLUGIN-RESEARCH.md).
+
 ## Next · everyday use
 
 | Work | What would demonstrate readiness |
 | --- | --- |
-| Connection profiles and Windows credential storage | Restore networks by opt-in, rotate a password and forget an account without exposing secrets in configuration, history, logs or app events. |
+| Connection profiles and Windows credential storage | Exercise password rotation and account changes across multiple Windows environments. Keep connections manual. |
 | Network compatibility | Replay sanitized transcripts from different servers and bouncers. Exercise capability changes, nick collisions, connection loss, failed joins, read markers and backfill. Keep replay separate from fresh app input. |
-| Window layout and keyboard use | Restore pane geometry and drafts after a restart. Check focus, cursor position, text selection and scroll anchoring across scale changes. Support keyboard navigation of every panel. |
-| Aliases, popups and moderation | Give common nick and channel actions the same validation as typed commands. Test expansion, quoting, cancellation and errors before adding script execution. |
+| Window layout and keyboard use | Test restoration across mixed-DPI displays, focus, text selection and scroll anchoring. Support keyboard navigation of every panel. |
+| Aliases, popups and moderation | Exercise permissions and server errors on more IRC networks. Extend the local text scripting fixtures. |
 | Data control and distribution | Add retention settings, migration tests, a clear local deletion workflow, signing and a documented rollback path. |
 
 ## Then · extensibility and compatibility
 
-1. **App development.** Publish a starter and versioned bindings. Add tables
-   and forms, diagnostics for dropped events, and local development reload.
+1. **App development.** Publish a starter and versioned bindings. Extend
+   widget accessibility and app diagnostics.
    Reject incompatible manifests before startup and re-request changed grants.
 2. **Reliable state.** Test slow apps at sustained message rates. Evaluate
    event IDs, cursors, snapshots and an explicit reset when replay is unavailable.
@@ -39,8 +53,8 @@ for the tests and packaging process.
 3. **Classic workflows.** Track `.mrc` commands, identifiers, events and timers
    against fixtures individually. Require explicit consent for executing a
    script. Existing aliases cover a small subset of these use cases.
-4. **More windows.** Explore independent OS windows and additional tiles after
-   the two-pane layout restores reliably across mixed-DPI displays.
+4. **More windows.** Explore detached conversations and additional chat tiles
+   alongside the existing app windows.
 
 The [extension research](PLUGIN-RESEARCH.md) explains the API tradeoffs.
 A public package catalog depends on provenance, updates and rollback.

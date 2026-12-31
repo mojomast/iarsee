@@ -1,11 +1,12 @@
 """Assemble the Windows preview from explicit build outputs and tracked resources."""
+import argparse
 from hashlib import sha256
 from pathlib import Path
 import subprocess
 from zipfile import ZipFile, ZIP_DEFLATED
 
 
-NAME = "iarsee-0.1.0-preview-Genesis"
+NAME = "iarsee-0.1.2-Supernintendo-Chalmers"
 
 
 def files():
@@ -25,13 +26,23 @@ def files():
         "git", "ls-files", "-z", "--", "*.md", "assets/OFL.txt", "assets/iarsee.png", "plugins",
         "themes", "sdk", "demos/duet", "docs/screenshots",
     ]).decode().strip("\0").split("\0")
+    # Required even when assembling a development ZIP before the first commit.
+    for app in ("quiz", "traffic", "studio", "faq"):
+        for leaf in ("plugin.toml", f"{app}.wat"):
+            name = f"plugins/{app}/{leaf}"
+            if name not in resources:
+                resources.append(name)
     for name in resources:
         if name:
             yield name, Path(name)
 
 
 def main():
-    dest = Path(NAME + ".zip")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--development", action="store_true", help="Build a separate test archive")
+    development = parser.parse_args().development
+    folder = "iarsee-windows-dev" if development else NAME
+    dest = (Path("target") if development else Path()) / (folder + ".zip")
     sources = list(files())
     names = set()
     for name, src in sources:
@@ -45,9 +56,9 @@ def main():
         names.add(name.lower())
     with ZipFile(dest, "w", compression=ZIP_DEFLATED, compresslevel=9) as archive:
         for name, src in sources:
-            archive.write(src, f"{NAME}/{name}")
+            archive.write(src, f"{folder}/{name}")
     checksum = sha256(dest.read_bytes()).hexdigest()
-    Path(NAME + ".zip.sha256").write_text(f"{checksum}  {dest.name}\n", encoding="ascii")
+    dest.with_suffix(".zip.sha256").write_text(f"{checksum}  {dest.name}\n", encoding="ascii")
     print(f"{dest}: {len(names)} files, SHA-256 {checksum}")
 
 

@@ -102,11 +102,18 @@ impl Menu {
         use Glyph::*;
         match self {
             Menu::Iarsee => vec![
+                (Mark, "Getting started", "/start", Open(Overlay::Welcome)),
                 (
                     Radio,
                     "Connect to network",
                     "Ctrl N",
                     Open(Overlay::Connect),
+                ),
+                (
+                    Radio,
+                    "Saved profiles",
+                    "/profiles",
+                    Open(Overlay::Profiles),
                 ),
                 (
                     SquareTerminal,
@@ -122,6 +129,12 @@ impl Menu {
             ],
             Menu::Chat => vec![
                 (Hash, "Join channel", "Ctrl T", Open(Overlay::Join)),
+                (
+                    Settings2,
+                    "Channel manager",
+                    "/channel",
+                    Open(Overlay::Channel),
+                ),
                 (Search, "Search messages", "Ctrl F", Open(Overlay::Search)),
                 (
                     MessagesSquare,
