@@ -99,21 +99,104 @@ mod platform {
         stopped: bool,
     }
 
-    pub(super) fn spawn(exe: &Path, isolated: bool) -> Result<Child, String> {
-        if isolated {
-            return Err("Native AppContainer isolation requires Windows".into());
+    #[cfg(target_os = "linux")]
+    fn apply_linux_child_hardening() -> io::Result<()> {
+        #[repr(C)]
+        struct RLimit {
+            rlim_cur: u64,
+            rlim_max: u64,
         }
+        const PR_SET_PDEATHSIG: i32 = 1;
+        const PR_SET_NO_NEW_PRIVS: i32 = 38;
+        const SIGKILL: u64 = 9;
+        const RLIMIT_CORE: i32 = 4;
+
+        unsafe extern "C" {
+            fn prctl(option: i32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> i32;
+            fn setrlimit(resource: i32, rlim: *const RLimit) -> i32;
+        }
+
+        let core = RLimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        unsafe {
+            if prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let _ = setrlimit(RLIMIT_CORE, &core);
+        }
+        Ok(())
+    }
+
+    pub(super) fn spawn(exe: &Path, isolated: bool) -> Result<Child, String> {
         if !exe.is_absolute() {
             return Err("Invalid native app path (expected an absolute path)".into());
         }
-        let mut process = super::super::native::command(exe)
-            .current_dir(exe.parent().ok_or("Invalid native app path")?)
+        let dir = exe.parent().ok_or("Invalid native app path")?;
+        let mut cmd = if isolated {
+            #[cfg(target_os = "linux")]
+            {
+                let mut bwrap = tokio::process::Command::new("bwrap");
+                bwrap.env_clear();
+                bwrap
+                    .arg("--unshare-all")
+                    .arg("--die-with-parent")
+                    .arg("--new-session")
+                    .arg("--ro-bind")
+                    .arg("/usr")
+                    .arg("/usr")
+                    .arg("--ro-bind-try")
+                    .arg("/lib")
+                    .arg("/lib")
+                    .arg("--ro-bind-try")
+                    .arg("/lib64")
+                    .arg("/lib64")
+                    .arg("--tmpfs")
+                    .arg("/tmp")
+                    .arg("--proc")
+                    .arg("/proc")
+                    .arg("--dev")
+                    .arg("/dev")
+                    .arg("--ro-bind")
+                    .arg(dir)
+                    .arg(dir)
+                    .arg("--chdir")
+                    .arg(dir)
+                    .arg("--")
+                    .arg(exe);
+                bwrap
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                return Err("Native AppContainer isolation requires Windows".into());
+            }
+        } else {
+            let mut c = super::super::native::command(exe);
+            c.current_dir(dir);
+            c
+        };
+        #[cfg(target_os = "linux")]
+        // SAFETY: apply_linux_child_hardening only calls async-signal-safe prctl/setrlimit syscalls.
+        unsafe {
+            cmd.pre_exec(apply_linux_child_hardening);
+        }
+        let mut process = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true)
             .spawn()
-            .map_err(|_| "Could not launch native app")?;
+            .map_err(|_| {
+                if isolated {
+                    "Isolated native apps on Linux require bubblewrap (bwrap) with user namespaces"
+                } else {
+                    "Could not launch native app"
+                }
+            })?;
         let input = process.stdin.take().ok_or("Missing app input")?;
         let output = BufReader::new(process.stdout.take().ok_or("Missing app output")?);
         Ok(Child {

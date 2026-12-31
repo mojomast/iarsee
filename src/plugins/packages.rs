@@ -64,12 +64,13 @@ fn read_content(dir: &Path, expected_id: Option<&str>) -> Result<Content, String
     if device_name(id) || device_name(manifest.component.split('.').next().unwrap_or_default()) {
         return Err("Package id or component uses a reserved device name.".into());
     }
+    let component_path = crate::platform::resolve_component_path(dir, &manifest.component);
     let limit = match manifest.version {
-        3 if manifest.component.ends_with(".exe") => MAX_V3_EXE_BYTES,
+        3 if crate::platform::is_native_component(&component_path) => MAX_V3_EXE_BYTES,
         3 => MAX_V3_WASM_BYTES,
         _ => MAX_COMPONENT_BYTES,
     };
-    let component_bytes = read_bounded(&dir.join(&manifest.component), limit)?;
+    let component_bytes = read_bounded(&component_path, limit)?;
     if component_bytes.is_empty() {
         return Err("Package component is empty.".into());
     }
@@ -359,11 +360,15 @@ fn install_at(root: &Path, source: &Path, trusted_key: &str) -> Result<String, S
     }
     make_dir(&stage)?;
     write_new(&stage.join(MANIFEST), &content.manifest_bytes, false)?;
-    write_new(
-        &stage.join(&content.manifest.component),
-        &content.component_bytes,
-        false,
-    )?;
+    let staged_component =
+        crate::platform::resolve_component_path(&stage, &content.manifest.component);
+    write_new(&staged_component, &content.component_bytes, false)?;
+    #[cfg(unix)]
+    if content.manifest.version == 3 && crate::platform::is_native_component(&staged_component) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&staged_component, fs::Permissions::from_mode(0o755))
+            .map_err(|error| error.to_string())?;
+    }
     write_new(&stage.join(SIGNATURE), &signature, false)?;
     if pin.is_none() {
         let pending = package_state.join("publisher.pending");

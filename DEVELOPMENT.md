@@ -156,6 +156,13 @@ panes keep their own scroll positions, and Escape returns focus to the
 composer. Test a reviewed draft with an empty composer and an existing draft.
 Keep fixtures fictional; never publish live chat screenshots or `data/`.
 
+## Linux builds and packaging
+
+Linux release builds and packages (`.tar.gz`, `.deb`, and x86_64 AppImage with
+`SHA256SUMS.txt`) are automated by `scripts/linux/build.sh` and
+`scripts/linux/package.sh`. See [LINUX.md](LINUX.md) for XDG layout, native ELF
+plugin verification, tested environment details, and known limitations.
+
 ## Rebuild artwork
 
 Generated artwork and fonts are checked in. With Pillow, NumPy and SciPy,

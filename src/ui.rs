@@ -290,11 +290,23 @@ impl Iarsee {
                             cx.notify();
                         }
                         if std::mem::take(&mut this.ws.flash) {
-                            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-                            if let Ok(handle) = window.window_handle()
-                                && let RawWindowHandle::Win32(win) = handle.as_raw()
+                            #[cfg(windows)]
                             {
-                                crate::automation::flash_window(win.hwnd.get());
+                                use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+                                if let Ok(handle) = window.window_handle()
+                                    && let RawWindowHandle::Win32(win) = handle.as_raw()
+                                {
+                                    crate::automation::flash_window(win.hwnd.get());
+                                }
+                            }
+                            #[cfg(target_os = "linux")]
+                            {
+                                let body = if this.ws.alert.is_empty() {
+                                    "New activity in iarsee"
+                                } else {
+                                    &this.ws.alert
+                                };
+                                crate::automation::notify_desktop("iarsee", body);
                             }
                         }
                         this.layout_tick(window, cx);

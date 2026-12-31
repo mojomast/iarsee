@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.mojomast.iarsee</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <name>iarsee</name>
+  <summary>Native IRC client with pixel typography, a two-pane workspace, and channel apps</summary>
+  <description>
+    <p>
+      iarsee is a native Rust IRC client featuring custom pixel typography,
+      Phosphor/Hybrid/Smooth appearance modes, resizable tiled and floating
+      conversation panes, live-reloading theme packs, and opt-in WebAssembly
+      and native ELF channel apps.
+    </p>
+  </description>
+  <launchable type="desktop-id">iarsee.desktop</launchable>
+  <url type="homepage">https://github.com/mojomast/iarsee</url>
+  <releases>
+    <release version="0.1.2" date="2026-12-31">
+      <description>
+        <p>iarsee 0.1.2 Supernintendo Chalmers native Linux release.</p>
+      </description>
+    </release>
+    <release version="0.1.0-preview-linux.1" date="2026-12-31">
+      <description>
+        <p>Genesis 0.1.0 preview native Linux port.</p>
+      </description>
+    </release>
+  </releases>
+</component>

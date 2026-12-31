@@ -243,18 +243,29 @@ impl Iarsee {
                     .child(self.button("find", Glyph::Search, Choice::Open(Overlay::Search), cx))
                     .child(self.button("users", Glyph::Users, Choice::Run("/users".into()), cx)),
             )
-            .child(div().mx_2().h(px(16.)).w(px(1.)).bg(rgb(t.border)))
-            .child(control("min", Glyph::Min, WindowControlArea::Min))
-            .child(control(
-                "max",
-                if window.is_maximized() {
-                    Glyph::Restore
-                } else {
-                    Glyph::Max
+            .when(
+                !cfg!(target_os = "linux")
+                    || matches!(window.window_decorations(), Decorations::Client { .. }),
+                |bar| {
+                    bar.child(div().mx_2().h(px(16.)).w(px(1.)).bg(rgb(t.border)))
+                        .child(control("min", Glyph::Min, WindowControlArea::Min))
+                        .child(control(
+                            "max",
+                            if window.is_maximized() {
+                                Glyph::Restore
+                            } else {
+                                Glyph::Max
+                            },
+                            WindowControlArea::Max,
+                        ))
+                        .child(control("exit", Glyph::X, WindowControlArea::Close))
                 },
-                WindowControlArea::Max,
-            ))
-            .child(control("exit", Glyph::X, WindowControlArea::Close))
+            )
+            .when(
+                cfg!(target_os = "linux")
+                    && matches!(window.window_decorations(), Decorations::Server),
+                |bar| bar.pr_2(),
+            )
     }
 
     pub(super) fn dropdown(&self, m: Menu, cx: &Context<Self>) -> impl IntoElement {

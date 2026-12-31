@@ -1,6 +1,6 @@
 version = 3
 id = "duet"
 title = "Duet signal lights"
-component = "duet.exe"
+component = "duet"
 actions = ["Refresh", "Ready", "Wait", "Draft", "End"]
 permissions = ["channel.draft"]

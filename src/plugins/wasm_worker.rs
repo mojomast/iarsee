@@ -2,9 +2,10 @@
 //! paths, compiled artifacts or runtime handles. One job per enabled guest.
 use super::{Permission, Plugin, apps, engine, native, plain_notice};
 use iarsee_sdk::View;
+#[cfg(windows)]
+use std::os::windows::io::{FromRawHandle, OwnedHandle};
 use std::{
     io::{self, Read, Write},
-    os::windows::io::{FromRawHandle, OwnedHandle},
     process::Stdio,
     time::Duration,
 };
@@ -13,6 +14,7 @@ use tokio::{
     process::{Child, ChildStdin, ChildStdout},
     time::timeout,
 };
+#[cfg(windows)]
 use windows_sys::Win32::System::JobObjects::*;
 
 const ARG: &str = "--iarsee-wasm-worker";
@@ -94,7 +96,13 @@ fn serve(mut input: impl Read, mut output: impl Write) -> io::Result<()> {
     }
 }
 
-fn contain(child: &Child) -> io::Result<OwnedHandle> {
+#[cfg(windows)]
+type JobGuard = OwnedHandle;
+#[cfg(not(windows))]
+type JobGuard = ();
+
+#[cfg(windows)]
+fn contain(child: &Child) -> io::Result<JobGuard> {
     // The trusted helper waits for a frame. No component data can reach it
     // until both limits and job membership have been successfully installed.
     unsafe {
@@ -126,8 +134,56 @@ fn contain(child: &Child) -> io::Result<OwnedHandle> {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn apply_linux_limits(memory_limit: u64) -> io::Result<()> {
+    #[repr(C)]
+    struct RLimit {
+        rlim_cur: u64,
+        rlim_max: u64,
+    }
+    const PR_SET_PDEATHSIG: i32 = 1;
+    const PR_SET_NO_NEW_PRIVS: i32 = 38;
+    const SIGKILL: u64 = 9;
+    const RLIMIT_FSIZE: i32 = 1;
+    const RLIMIT_DATA: i32 = 2;
+    const RLIMIT_CORE: i32 = 4;
+
+    unsafe extern "C" {
+        fn prctl(option: i32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> i32;
+        fn setrlimit(resource: i32, rlim: *const RLimit) -> i32;
+    }
+
+    let zero = RLimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    let data = RLimit {
+        rlim_cur: memory_limit,
+        rlim_max: memory_limit,
+    };
+    unsafe {
+        if prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let _ = setrlimit(RLIMIT_CORE, &zero);
+        let _ = setrlimit(RLIMIT_FSIZE, &zero);
+        if setrlimit(RLIMIT_DATA, &data) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn contain(_child: &Child) -> io::Result<JobGuard> {
+    Ok(())
+}
+
 pub(super) struct Worker {
-    _job: OwnedHandle,
+    _job: JobGuard,
     _child: Child,
     input: ChildStdin,
     output: ChildStdout,
@@ -142,15 +198,22 @@ impl Worker {
             return Err("Invalid component size".into());
         }
         let mut cmd = native::command(&std::env::current_exe().map_err(|_| err)?);
+        cmd.arg(ARG);
+        #[cfg(windows)]
+        cmd.creation_flags(0x08000000);
+        #[cfg(target_os = "linux")]
+        // SAFETY: apply_linux_limits only calls async-signal-safe prctl/setrlimit syscalls.
+        unsafe {
+            cmd.pre_exec(|| apply_linux_limits(512 * 1024 * 1024));
+        }
         let mut child = cmd
-            .arg(ARG)
-            .creation_flags(0x08000000)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true)
             .spawn()
             .map_err(|_| err)?;
+        #[allow(clippy::let_unit_value)]
         let job = contain(&child).map_err(|_| err)?;
         let mut worker = Self {
             _job: job,

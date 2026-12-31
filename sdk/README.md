@@ -122,6 +122,11 @@ cargo build --release --manifest-path sdk/Cargo.toml --example poll --target-dir
    question and clear votes. Channel messages `vote A` and `vote B` count
    once per nick; a new vote replaces the previous one.
 
+On Linux, build with `cargo build --release --manifest-path sdk/Cargo.toml --example poll`,
+copy `sdk/target/release/examples/poll` to `~/.local/share/iarsee/plugins/poll/poll`
+alongside `sdk/poll.toml` as `plugin.toml`, and launch
+`iarsee --native-app /abs/path/to/poll`.
+
 The **A** and **B** actions preview vote text, **Results** drafts
 a plain-text summary, and **Reset** clears the tally. The panel reports missed
 chat events when the host sends a gap notification. The example keeps its

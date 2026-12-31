@@ -337,6 +337,63 @@ pub fn flash_window(hwnd: isize) {
     }
 }
 
+/// Send a native desktop notification on Linux via `notify-send` or `gdbus`
+/// (`org.freedesktop.Notifications`). Safe against shell interpolation; never blocks.
+#[cfg(target_os = "linux")]
+pub fn notify_desktop(title: &str, body: &str) {
+    use std::process::{Command, Stdio};
+
+    let clean = |s: &str| -> String {
+        s.chars()
+            .filter(|c| !c.is_control() || *c == ' ')
+            .take(200)
+            .collect()
+    };
+    let title = clean(title);
+    let body = clean(body);
+    if title.is_empty() && body.is_empty() {
+        return;
+    }
+
+    let _ = std::thread::Builder::new()
+        .name("iarsee-notify".into())
+        .spawn(move || {
+            let sent = Command::new("notify-send")
+                .args(["--app-name=iarsee", "--icon=iarsee", "--", &title, &body])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            if sent {
+                return;
+            }
+            let _ = Command::new("gdbus")
+                .args([
+                    "call",
+                    "--session",
+                    "--dest",
+                    "org.freedesktop.Notifications",
+                    "--object-path",
+                    "/org/freedesktop/Notifications",
+                    "--method",
+                    "org.freedesktop.Notifications.Notify",
+                    "iarsee",
+                    "0",
+                    "iarsee",
+                    &title,
+                    &body,
+                    "[]",
+                    "{}",
+                    "5000",
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

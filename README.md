@@ -107,6 +107,15 @@ cargo build --locked --release
 
 The base build includes seven Wasm examples. The [native SDK](sdk/README.md) and peer experiments build separately. Only the Duet experiment needs Go.
 
+## Build on Linux
+
+Native Linux support (X11/Wayland via `gpui_platform_linux` + WGPU, XDG directories, native ELF plugins, and `.tar.gz`/`.deb`/AppImage packaging) is documented in [LINUX.md](LINUX.md):
+
+```bash
+./scripts/linux/build.sh
+./target/release/iarsee
+```
+
 ## Roadmap
 
 | Stage | Focus |

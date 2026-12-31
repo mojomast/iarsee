@@ -1,6 +1,6 @@
 version = 3
 id = "spark"
 title = "Channel sparkline"
-component = "spark.exe"
+component = "spark"
 actions = ["Demo", "Undo", "Share", "Clear"]
 permissions = ["channel.read", "channel.draft"]

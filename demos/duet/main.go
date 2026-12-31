@@ -118,7 +118,7 @@ func main() {
 			os.Exit(1)
 		}
 	default:
-		fmt.Fprintln(os.Stderr, "Usage: duet.exe [pair host | pair join]")
+		fmt.Fprintln(os.Stderr, "Usage: duet [pair host | pair join]")
 		os.Exit(2)
 	}
 }

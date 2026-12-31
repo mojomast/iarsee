@@ -114,7 +114,115 @@ mod platform {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+mod platform {
+    use super::*;
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+    };
+
+    const LINUX_ERROR: &str = "Linux Secret Service keyring unavailable. Install libsecret-tools and unlock a Secret Service keyring (GNOME Keyring / KWallet).";
+
+    fn secret_tool() -> Command {
+        let mut cmd = Command::new("secret-tool");
+        cmd.env_clear();
+        for key in [
+            "PATH",
+            "HOME",
+            "USER",
+            "XDG_RUNTIME_DIR",
+            "DBUS_SESSION_BUS_ADDRESS",
+            "DISPLAY",
+            "WAYLAND_DISPLAY",
+        ] {
+            if let Some(value) = std::env::var_os(key) {
+                cmd.env(key, value);
+            }
+        }
+        cmd
+    }
+
+    pub fn save(profile: &Profile, password: &str) -> Result<(), String> {
+        let name = target(profile)?;
+        if password.is_empty() || password.contains('\0') || password.len() > 2560 {
+            return Err("Enter a valid SASL password of at most 2560 bytes.".into());
+        }
+        let mut child = secret_tool()
+            .args([
+                "store",
+                "--label=iarsee SASL login",
+                "service",
+                "iarsee",
+                "target",
+                &name,
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| LINUX_ERROR.to_string())?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(password.as_bytes())
+                .map_err(|_| LINUX_ERROR.to_string())?;
+        }
+        let status = child.wait().map_err(|_| LINUX_ERROR.to_string())?;
+        if !status.success() {
+            return Err(LINUX_ERROR.into());
+        }
+        Ok(())
+    }
+
+    pub fn load(profile: &Profile) -> Result<String, String> {
+        let name = target(profile)?;
+        let output = secret_tool()
+            .args(["lookup", "service", "iarsee", "target", &name])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .map_err(|_| LINUX_ERROR.to_string())?;
+        if !output.status.success() {
+            return Err(LINUX_ERROR.into());
+        }
+        let value = String::from_utf8(output.stdout).map_err(|_| ERROR.to_string())?;
+        let trimmed = value.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() || trimmed.len() > 2560 || trimmed.contains('\0') {
+            return Err(ERROR.into());
+        }
+        Ok(trimmed.to_owned())
+    }
+
+    pub(super) fn classify_clear_output(code: Option<i32>, stderr: &[u8]) -> Result<(), String> {
+        match code {
+            Some(0) => Ok(()),
+            // libsecret's `secret-tool clear` exits 1 with empty stderr when no item matched,
+            // and prints a diagnostic to stderr on Secret Service / D-Bus errors.
+            Some(1) if stderr.is_empty() => Ok(()),
+            _ => Err(LINUX_ERROR.into()),
+        }
+    }
+
+    pub fn forget(profile: &Profile) -> Result<(), String> {
+        if !profile.tls {
+            return Ok(());
+        }
+        let name = target(profile)?;
+        match secret_tool()
+            .args(["clear", "service", "iarsee", "target", &name])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .output()
+        {
+            Ok(out) => classify_clear_output(out.status.code(), &out.stderr),
+            // If secret-tool is not installed, no Secret Service login could have been saved.
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(_) => Err(LINUX_ERROR.into()),
+        }
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 mod platform {
     use super::*;
     pub fn save(_: &Profile, _: &str) -> Result<(), String> {
@@ -183,5 +291,18 @@ mod tests {
         let key = target(&p).unwrap();
         p.account = p.nick.clone();
         assert_eq!(key, target(&p).unwrap());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_clear_distinguishes_missing_entry_from_keyring_error() {
+        assert!(platform::classify_clear_output(Some(0), b"").is_ok());
+        assert!(platform::classify_clear_output(Some(1), b"").is_ok());
+        assert!(
+            platform::classify_clear_output(Some(1), b"secret-tool: Cannot autolaunch D-Bus\n")
+                .is_err()
+        );
+        assert!(platform::classify_clear_output(Some(2), b"").is_err());
+        assert!(platform::classify_clear_output(None, b"").is_err());
     }
 }

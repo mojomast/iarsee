@@ -523,7 +523,15 @@ impl Iarsee {
                     .child(div().w(px(1.)).h(px(12.)).bg(rgb(BORDER)))
                     .child(tag("IARSEE / RELEASE REEL", PAPER))
                     .child(div().flex_1())
-                    .child(tag("WINDOWS EDITION", LILAC))
+                    .child(tag(
+                        #[cfg(target_os = "linux")]
+                        "LINUX EDITION",
+                        #[cfg(target_os = "macos")]
+                        "MACOS EDITION",
+                        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                        "WINDOWS EDITION",
+                        LILAC,
+                    ))
                     .child(self.display(format!("V{}", crate::VERSION), GOLD, 13.)),
             )
             .child(artwork(time, running))
@@ -540,6 +548,11 @@ impl Iarsee {
                             .gap(px(2.))
                             .child(self.display(crate::CODENAME, PAPER, 23.))
                             .child(tag(
+                                #[cfg(target_os = "linux")]
+                                "An IRC client for Linux. Made for the people behind the nicks.",
+                                #[cfg(target_os = "macos")]
+                                "An IRC client for macOS. Made for the people behind the nicks.",
+                                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
                                 "An IRC client for Windows. Made for the people behind the nicks.",
                                 LILAC,
                             )),

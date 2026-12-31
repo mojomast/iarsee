@@ -54,7 +54,7 @@ pub struct Spec {
 
 impl Spec {
     pub(super) fn new(path: &Path, permissions: &[Permission]) -> Self {
-        let native = path.extension().is_some_and(|ext| ext == "exe");
+        let native = crate::platform::is_native_component(path);
         let authorized = native.then(|| native_path(path).ok()).flatten();
         let fingerprint = authorized.as_deref().and_then(native::fingerprint);
         let isolated = authorized.as_ref().is_some_and(|exe| {
@@ -91,7 +91,7 @@ impl Spec {
 
 // Never infer native authorization from a manifest, a chat message or a stored preference.
 fn native_path(path: &Path) -> Result<PathBuf> {
-    let denied = "Native app locked. Pass --native-app and the absolute path of the trusted .exe.";
+    let denied = crate::platform::native_auth_hint();
     let absolute = std::path::absolute(path).map_err(|_| denied)?;
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
     if !args.windows(2).any(|pair| {
@@ -105,10 +105,10 @@ fn native_path(path: &Path) -> Result<PathBuf> {
             return Err(denied.into());
         }
     }
-    if !absolute.is_file()
-        || absolute
-            .to_str()
-            .is_none_or(|s| s.chars().any(unsafe_display_char))
+    crate::platform::validate_native_executable(&absolute)?;
+    if absolute
+        .to_str()
+        .is_none_or(|s| s.chars().any(unsafe_display_char))
     {
         return Err(denied.into());
     }
@@ -787,9 +787,11 @@ fn valid_reply(text: &str) -> bool {
         && !text.chars().any(unsafe_display_char)
 }
 
+#[allow(clippy::large_enum_variant)]
 enum Guest {
     Process(launcher::Process),
     #[cfg(test)]
+    #[allow(dead_code)]
     Native(Box<Native>),
     #[cfg(test)]
     Wasm(Wasm),
@@ -903,6 +905,7 @@ fn start_native(spec: &Spec, state: &Mutex<AppState>) -> Result<launcher::Proces
 }
 
 #[cfg(test)]
+#[allow(dead_code)]
 impl Native {
     fn spawn(mut cmd: Command) -> Result<Self> {
         #[cfg(windows)]
@@ -1459,7 +1462,18 @@ mod tests {
             ("duet", include_str!("../../demos/duet/plugin.toml")),
         ] {
             let manifest = Manifest::parse(text, id).unwrap();
-            assert_eq!(manifest.component, format!("{id}.exe"));
+            assert_eq!(manifest.component, id);
+            let resolved =
+                crate::platform::resolve_component_path(Path::new("plugins"), &manifest.component);
+            let expected = if cfg!(windows) {
+                format!("{id}.exe")
+            } else {
+                id.to_string()
+            };
+            assert_eq!(
+                resolved.file_name().and_then(|s| s.to_str()),
+                Some(expected.as_str())
+            );
             assert_eq!(
                 manifest.permissions.contains(&Permission::Read),
                 matches!(id, "poll" | "spark")
