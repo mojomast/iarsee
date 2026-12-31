@@ -671,7 +671,7 @@ fn run_worker(
     let primary = crate::platform::plugins_dir();
     let mut packages = discover(&primary, &notify);
     if let Some(user_dir) = crate::platform::user_plugins_dir()
-        && user_dir != primary
+        && std::path::absolute(&user_dir).ok() != std::path::absolute(&primary).ok()
         && user_dir.is_dir()
     {
         for (id, pkg) in discover(&user_dir, &notify) {

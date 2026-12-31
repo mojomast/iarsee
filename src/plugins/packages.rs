@@ -315,7 +315,11 @@ fn install_lock(state: &Path) -> Result<File, String> {
 pub(crate) fn install(source: &Path, trusted_key: &str) -> Result<String, String> {
     let dest = crate::platform::writable_plugins_dir();
     let primary = crate::platform::plugins_dir();
-    if dest != primary {
+    let same_dir = std::path::absolute(&dest)
+        .ok()
+        .zip(std::path::absolute(&primary).ok())
+        .is_some_and(|(a, b)| a == b);
+    if !same_dir {
         let src = local_dir(source)?;
         let content = read_content(&src, None)?;
         if primary.join(&content.manifest.id).exists() {
