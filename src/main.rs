@@ -9,6 +9,7 @@ mod model;
 mod network;
 mod orbital;
 mod pixel_sky;
+mod platform;
 mod plugins;
 mod portraits;
 mod state;
@@ -53,6 +54,7 @@ fn main() {
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(820.), px(550.))),
+                app_id: Some("iarsee".into()),
                 ..TitleBar::window_options()
             };
             open_window(options, cx, move |window, cx| {

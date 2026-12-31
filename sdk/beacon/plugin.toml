@@ -1,6 +1,6 @@
 version = 3
 id = "beacon"
 title = "Tailcat beacon"
-component = "beacon.exe"
+component = "beacon"
 permissions = ["channel.draft"]
 actions = ["Ping", "Share", "Clear"]

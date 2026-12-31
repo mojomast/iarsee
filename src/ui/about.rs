@@ -154,11 +154,20 @@ impl Iarsee {
                                 .child(crate::VERSION)
                         }),
                 )
-                .child(
-                    div()
-                        .text_color(rgb(LILAC))
-                        .child("An IRC client for Windows. Made for the people behind the nicks."),
-                )
+                .child(div().text_color(rgb(LILAC)).child({
+                    #[cfg(target_os = "linux")]
+                    {
+                        "An IRC client for Linux. Made for the people behind the nicks."
+                    }
+                    #[cfg(target_os = "macos")]
+                    {
+                        "An IRC client for macOS. Made for the people behind the nicks."
+                    }
+                    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                    {
+                        "An IRC client for Windows. Made for the people behind the nicks."
+                    }
+                }))
         };
         col()
             .w(px(WIDTH + 2.))

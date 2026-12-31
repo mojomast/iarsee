@@ -1,6 +1,6 @@
 version = 3
 id = "poll"
 title = "Channel poll"
-component = "poll.exe"
+component = "poll"
 actions = ["A", "B", "Results", "Reset"]
 permissions = ["channel.read", "channel.draft"]

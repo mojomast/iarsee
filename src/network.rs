@@ -99,6 +99,7 @@ fn parse_bytes(mut line: &[u8]) -> Option<Wire> {
 }
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod tests {
     use super::*;
     use tokio::net::{
@@ -391,6 +392,27 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn tls_connector_initializes_and_rejects_plaintext_peer() {
+        let connector =
+            tls_connector().expect("TLS connector should initialize with ring + webpki-roots");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let peer = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = stream.write_all(b"NOT_TLS\r\n").await;
+        });
+        let server = Server {
+            host: "127.0.0.1".into(),
+            port,
+            tls: true,
+            ..Server::default()
+        };
+        let result = connect(&server, Some(&connector)).await;
+        assert!(matches!(result, Err("TLS handshake failed")));
+        let _ = peer.await;
     }
 }
 

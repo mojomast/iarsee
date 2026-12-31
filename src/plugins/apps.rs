@@ -37,7 +37,7 @@ pub struct Spec {
 
 impl Spec {
     pub(super) fn new(path: &Path, permissions: &[Permission]) -> Self {
-        let native = path.extension().is_some_and(|ext| ext == "exe");
+        let native = crate::platform::is_native_component(path);
         let approved = !native || native_path(path).is_ok();
         Self {
             path: path.into(),
@@ -55,7 +55,7 @@ impl Spec {
 
 // Never infer native authorization from a manifest, a chat message or a stored preference.
 fn native_path(path: &Path) -> Result<PathBuf> {
-    let denied = "Native app locked. Pass --native-app and the absolute path of the trusted .exe.";
+    let denied = crate::platform::native_auth_hint();
     let absolute = std::path::absolute(path).map_err(|_| denied)?;
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
     if !args
@@ -69,9 +69,7 @@ fn native_path(path: &Path) -> Result<PathBuf> {
             return Err(denied.into());
         }
     }
-    if !absolute.is_file() {
-        return Err(denied.into());
-    }
+    crate::platform::validate_native_executable(&absolute)?;
     Ok(absolute)
 }
 
@@ -470,7 +468,18 @@ mod tests {
             ("duet", include_str!("../../demos/duet/plugin.toml")),
         ] {
             let manifest = Manifest::parse(text, id).unwrap();
-            assert_eq!(manifest.component, format!("{id}.exe"));
+            assert_eq!(manifest.component, id);
+            let resolved =
+                crate::platform::resolve_component_path(Path::new("plugins"), &manifest.component);
+            let expected = if cfg!(windows) {
+                format!("{id}.exe")
+            } else {
+                id.to_string()
+            };
+            assert_eq!(
+                resolved.file_name().and_then(|s| s.to_str()),
+                Some(expected.as_str())
+            );
             assert_eq!(
                 manifest.permissions.contains(&Permission::Read),
                 matches!(id, "poll" | "spark")

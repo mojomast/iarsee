@@ -74,7 +74,7 @@ impl Link {
 
 impl Workspace {
     pub fn new(runtime: Handle) -> Self {
-        let store = Store::open("data/iarsee.sqlite3".into());
+        let store = Store::open(crate::platform::database_path());
         for key in [
             "theme",
             "members",
