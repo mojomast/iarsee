@@ -1,7 +1,6 @@
 //! Platform-specific directories, permissions, resource discovery and native
 //! plugin executable helpers.
 
-use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::io;
@@ -101,27 +100,31 @@ pub fn harden_private_file(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn push_unique(dirs: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>, candidate: PathBuf) {
+fn push_higher_precedence(dirs: &mut Vec<PathBuf>, seen: &mut Vec<PathBuf>, candidate: PathBuf) {
     let key = fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
-    if seen.insert(key) {
-        dirs.push(candidate);
+    if let Some(pos) = seen.iter().position(|existing| existing == &key) {
+        dirs.remove(pos);
+        seen.remove(pos);
     }
+    seen.push(key);
+    dirs.push(candidate);
 }
 
 /// Resource search directories ordered from lowest to highest precedence
-/// (system/bundled first, then working directory, then user directories).
+/// (system/bundled first, then executable-relative, then working directory, then user directories).
 pub fn resource_dirs(kind: &str) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    let mut seen = HashSet::new();
+    let mut seen = Vec::new();
 
     #[cfg(unix)]
     {
         let raw = env::var_os("XDG_DATA_DIRS")
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| "/usr/local/share:/usr/share".into());
-        for base in env::split_paths(&raw) {
+        let xdg_entries: Vec<_> = env::split_paths(&raw).collect();
+        for base in xdg_entries.into_iter().rev() {
             if base.is_absolute() {
-                push_unique(&mut dirs, &mut seen, base.join(APP_DIR).join(kind));
+                push_higher_precedence(&mut dirs, &mut seen, base.join(APP_DIR).join(kind));
             }
         }
     }
@@ -131,22 +134,22 @@ pub fn resource_dirs(kind: &str) -> Vec<PathBuf> {
     {
         #[cfg(unix)]
         if let Some(prefix) = exe_dir.parent() {
-            push_unique(
+            push_higher_precedence(
                 &mut dirs,
                 &mut seen,
                 prefix.join("share").join(APP_DIR).join(kind),
             );
         }
-        push_unique(&mut dirs, &mut seen, exe_dir.join(kind));
+        push_higher_precedence(&mut dirs, &mut seen, exe_dir.join(kind));
     }
 
-    push_unique(&mut dirs, &mut seen, PathBuf::from(kind));
+    push_higher_precedence(&mut dirs, &mut seen, PathBuf::from(kind));
 
     #[cfg(unix)]
     {
-        push_unique(&mut dirs, &mut seen, data_dir().join(kind));
+        push_higher_precedence(&mut dirs, &mut seen, data_dir().join(kind));
         if kind == "themes" {
-            push_unique(&mut dirs, &mut seen, config_dir().join(kind));
+            push_higher_precedence(&mut dirs, &mut seen, config_dir().join(kind));
         }
     }
 
