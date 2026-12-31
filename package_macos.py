@@ -130,9 +130,10 @@ def extract_spdx_ids(expr: str) -> list:
 
 
 def strip_copyright_header(text: str) -> str:
-    """Remove crate-specific Copyright lines so shared SPDX license texts stay generic."""
+    """Replace crate-specific Copyright lines with a generic SPDX placeholder."""
     out = []
     skipping_header = True
+    stripped_copyright = False
     for line in text.splitlines():
         stripped = line.strip()
         if skipping_header and (
@@ -140,10 +141,15 @@ def strip_copyright_header(text: str) -> str:
             or stripped.lower().startswith("the mit license")
             or stripped == ""
         ):
+            if stripped.lower().startswith("copyright"):
+                stripped_copyright = True
             continue
         skipping_header = False
         out.append(line)
-    return "\n".join(out).strip() or text.strip()
+    body = "\n".join(out).strip() or text.strip()
+    if stripped_copyright:
+        return f"Copyright (c) <copyright holders listed per crate above>\n\n{body}"
+    return body
 
 
 def build_spdx_texts(all_crates: dict) -> dict:
