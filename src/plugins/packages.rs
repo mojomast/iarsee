@@ -367,11 +367,17 @@ fn install_at(root: &Path, source: &Path, trusted_key: &str) -> Result<String, S
     }
     make_dir(&stage)?;
     write_new(&stage.join(MANIFEST), &content.manifest_bytes, false)?;
-    write_new(
-        &stage.join(&content.manifest.component),
-        &content.component_bytes,
-        false,
-    )?;
+    let component_dest = stage.join(&content.manifest.component);
+    write_new(&component_dest, &content.component_bytes, false)?;
+    #[cfg(unix)]
+    if content.manifest.version == 3
+        && !content.manifest.component.ends_with(".wasm")
+        && !content.manifest.component.ends_with(".wat")
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&component_dest, fs::Permissions::from_mode(0o755))
+            .map_err(|error| error.to_string())?;
+    }
     write_new(&stage.join(SIGNATURE), &signature, false)?;
     if pin.is_none() {
         let pending = package_state.join("publisher.pending");
