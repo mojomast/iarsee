@@ -20,8 +20,8 @@ STAGE="$DIST/stage"
 rm -rf "$STAGE"
 mkdir -p "$DIST" "$STAGE"
 
-# Ensure release binaries exist
-if [[ ! -x target/release/iarsee || ! -x sdk/target/release/examples/poll || ! -x sdk/target/release/examples/spark || ! -x sdk/beacon/target/release/beacon ]]; then
+# Always rebuild release binaries unless SKIP_BUILD=1 is explicitly requested
+if [[ "${SKIP_BUILD:-0}" != "1" ]]; then
   "$ROOT/scripts/linux/build.sh"
 fi
 
@@ -131,6 +131,8 @@ for sz in (256, 128, 64, 48):
 PY
 }
 
+ARTIFACTS=()
+
 # 1. Portable .tar.gz
 echo "==> Building portable .tar.gz"
 TAR_NAME="iarsee-${VERSION}-linux-${ARCH}"
@@ -138,6 +140,7 @@ TAR_ROOT="$STAGE/$TAR_NAME"
 populate_prefix "$TAR_ROOT"
 install -m 0644 "$NOTICES" "$TAR_ROOT/NOTICES.txt"
 tar -C "$STAGE" -czf "$DIST/${TAR_NAME}.tar.gz" "$TAR_NAME"
+ARTIFACTS+=("${TAR_NAME}.tar.gz")
 
 # 2. Debian/Ubuntu .deb
 echo "==> Building .deb package"
@@ -164,8 +167,10 @@ Description: Native IRC client with pixel typography and channel apps
  channel apps.
 EOF
 dpkg-deb --root-owner-group --build "$DEB_ROOT" "$DIST/${DEB_NAME}.deb"
+ARTIFACTS+=("${DEB_NAME}.deb")
 
 # 3. Portable AppImage (requires appimagetool in PATH or APPIMAGETOOL env)
+APPIMAGE_FILE="iarsee-${VERSION}-linux-${ARCH}.AppImage"
 APPIMAGETOOL="${APPIMAGETOOL:-$(command -v appimagetool || true)}"
 if [[ -n "$APPIMAGETOOL" && -x "$APPIMAGETOOL" ]]; then
   echo "==> Building AppImage with $APPIMAGETOOL"
@@ -182,8 +187,10 @@ export XDG_DATA_DIRS="$HERE/usr/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/sha
 exec "$HERE/usr/bin/iarsee" "$@"
 EOF
   chmod 0755 "$APPDIR/AppRun"
-  ARCH="$ARCH" "$APPIMAGETOOL" --appimage-extract-and-run "$APPDIR" "$DIST/iarsee-${VERSION}-linux-${ARCH}.AppImage"
+  ARCH="$ARCH" "$APPIMAGETOOL" --appimage-extract-and-run "$APPDIR" "$DIST/$APPIMAGE_FILE"
+  ARTIFACTS+=("$APPIMAGE_FILE")
 else
+  rm -f "$DIST/$APPIMAGE_FILE"
   echo "==> Skipping AppImage (set APPIMAGETOOL or install appimagetool to enable)"
 fi
 
@@ -191,10 +198,7 @@ fi
 echo "==> Writing SHA256SUMS.txt"
 (
   cd "$DIST"
-  rm -f SHA256SUMS.txt
-  for f in *.tar.gz *.deb *.AppImage; do
-    [[ -f "$f" ]] && sha256sum "$f" >> SHA256SUMS.txt
-  done
+  sha256sum "${ARTIFACTS[@]}" > SHA256SUMS.txt
 )
 
 rm -rf "$STAGE"
