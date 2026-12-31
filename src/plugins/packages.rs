@@ -360,11 +360,15 @@ fn install_at(root: &Path, source: &Path, trusted_key: &str) -> Result<String, S
     }
     make_dir(&stage)?;
     write_new(&stage.join(MANIFEST), &content.manifest_bytes, false)?;
-    write_new(
-        &stage.join(&content.manifest.component),
-        &content.component_bytes,
-        false,
-    )?;
+    let staged_component =
+        crate::platform::resolve_component_path(&stage, &content.manifest.component);
+    write_new(&staged_component, &content.component_bytes, false)?;
+    #[cfg(unix)]
+    if content.manifest.version == 3 && crate::platform::is_native_component(&staged_component) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&staged_component, fs::Permissions::from_mode(0o755))
+            .map_err(|error| error.to_string())?;
+    }
     write_new(&stage.join(SIGNATURE), &signature, false)?;
     if pin.is_none() {
         let pending = package_state.join("publisher.pending");
