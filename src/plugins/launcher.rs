@@ -420,7 +420,11 @@ mod platform {
             let mut child = spawn(Path::new("/bin/sh"), false).unwrap();
             // The background process inherits stdout, so it holds the pipe
             // open after the shell exits unless group cleanup reaches it.
-            child.input.write_all(b"sleep 60 &\nexit\n").await.unwrap();
+            child
+                .input
+                .write_all(b"/bin/sleep 60 &\nexit\n")
+                .await
+                .unwrap();
             tokio::time::timeout(DEADLINE, async {
                 while !child.exited() {
                     tokio::time::sleep(Duration::from_millis(10)).await;

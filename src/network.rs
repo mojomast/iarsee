@@ -99,6 +99,8 @@ fn parse_bytes(mut line: &[u8]) -> Option<Wire> {
 }
 
 #[cfg(test)]
+// Keep the loopback fixtures beside the parser tests in this module.
+#[allow(clippy::items_after_test_module)]
 mod tests {
     use super::*;
     use tokio::net::{

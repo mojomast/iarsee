@@ -1290,7 +1290,7 @@ impl Iarsee {
                 let runtime = if !spec.native {
                     "Sandboxed Wasm"
                 } else if !spec.approved {
-                    "Native locked · --isolated-app or --native-app"
+                    "Native locked · --isolated-app or --native-app + absolute path"
                 } else if spec.isolated {
                     if cfg!(windows) {"Windows AppContainer"} else if cfg!(target_os="macos") {"macOS Seatbelt"} else {"Linux bubblewrap"}
                 } else {
@@ -1366,7 +1366,7 @@ impl Iarsee {
                             col()
                                 .gap_1()
                                 .child(tag(
-                                    if spec.isolated { "Restricted token · no network capabilities" } else { "Outside the sandbox · can use files and the network" },
+                                    if spec.isolated { "Isolated launch · no network access requested" } else { "Outside the sandbox · can use files and the network" },
                                     t.warning,
                                 ))
                                 .child(self.panel_note(spec.file_label()))

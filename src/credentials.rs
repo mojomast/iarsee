@@ -208,6 +208,15 @@ mod platform {
         Ok(value)
     }
 
+    pub(super) fn classify_clear_output(code: Option<i32>, stderr: &[u8]) -> Result<(), String> {
+        match code {
+            Some(0) => Ok(()),
+            // No match is a normal outcome when removing a passwordless profile.
+            Some(1) if stderr.is_empty() => Ok(()),
+            _ => Err(LINUX_ERROR.into()),
+        }
+    }
+
     pub fn forget(profile: &Profile) -> Result<(), String> {
         if !profile.tls {
             return Ok(());
@@ -217,12 +226,11 @@ mod platform {
             .args(["clear", "service", "iarsee", "target", &name])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
+            .output()
         {
-            Ok(status) if status.success() => Ok(()),
+            Ok(out) => classify_clear_output(out.status.code(), &out.stderr),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            _ => Err(LINUX_ERROR.into()),
+            Err(_) => Err(LINUX_ERROR.into()),
         }
     }
 }
@@ -415,6 +423,16 @@ mod tests {
             channels: vec![],
             account: "Account".into(),
         }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn linux_clear_distinguishes_missing_entry_from_keyring_error() {
+        assert!(platform::classify_clear_output(Some(0), b"").is_ok());
+        assert!(platform::classify_clear_output(Some(1), b"").is_ok());
+        assert!(platform::classify_clear_output(Some(1), b"Keyring locked").is_err());
+        assert!(platform::classify_clear_output(Some(2), b"").is_err());
+        assert!(platform::classify_clear_output(None, b"").is_err());
     }
 
     #[test]

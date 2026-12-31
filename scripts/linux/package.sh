@@ -88,7 +88,7 @@ PREFIX="$STAGE/$RELEASE_BASE"
 RESOURCES="$PREFIX/share/iarsee"
 mkdir -p \
   "$PREFIX/bin" \
-  "$RESOURCES"/{themes,plugins,sdk/beacon,demos/duet,docs/screenshots,catalog/maple} \
+  "$RESOURCES"/{assets,themes,plugins,sdk/beacon,demos/duet,docs/screenshots,catalog/maple} \
   "$PREFIX/share"/{applications,metainfo,icons/hicolor/scalable/apps}
 
 install -m 0755 target/release/iarsee "$PREFIX/bin/iarsee"
@@ -126,8 +126,9 @@ stage_native_manifest demos/duet/plugin.toml "$RESOURCES/demos/duet/plugin.toml"
 
 install -m 0644 \
   AUTOMATION.md CHANNELS.md CHAT-WINDOWS.md CREDENTIALS.md DEVELOPMENT.md \
-  GUIDE.md LAYOUT.md LINUX.md PACKAGES.md PEERS.md PLAN.md PLUGIN-RESEARCH.md \
-  PORTING.md README.md RELEASE.md UNIX-WORKERS.md WIDGETS.md "$RESOURCES/docs/"
+  GUIDE.md LAYOUT.md LINUX.md MACOS.md PACKAGES.md PEERS.md PLAN.md PLUGIN-RESEARCH.md \
+  PORTING.md README.md RELEASE.md UNIX-WORKERS.md WIDGETS.md "$RESOURCES/"
+install -m 0644 assets/iarsee.png assets/OFL.txt "$RESOURCES/assets/"
 install -m 0644 docs/screenshots/*.png "$RESOURCES/docs/screenshots/"
 if [[ -d docs/screenshots/linux ]]; then
   mkdir -p "$RESOURCES/docs/screenshots/linux"
