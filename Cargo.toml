@@ -1,7 +1,7 @@
 [package]
 name = "iarsee"
 version = "0.1.2"
-description = "Windows-first IRC client with pixel typography and channel apps for WebAssembly and native code"
+description = "Desktop IRC client with pixel typography and channel apps for WebAssembly and native code"
 repository = "https://github.com/mojomast/iarsee"
 edition = "2024"
 publish = false

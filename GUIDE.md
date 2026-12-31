@@ -1,6 +1,8 @@
 # Using iarsee 0.1.2 on Windows
 
-iarsee is a Windows-first IRC client with a command-driven workspace.
+For the current desktop preview, see the [iarsee 0.1.4 · Ritz guide](https://github.com/mojomast/iarsee/blob/v0.1.4/GUIDE.md) for Windows, Linux and macOS. This page documents the earlier Windows build.
+
+iarsee is a desktop IRC client with a command-driven workspace.
 It starts in an offline sample workspace, iarsee Lab; it does not connect to a
 network or enable plugins on startup.
 

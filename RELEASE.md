@@ -1,3 +1,11 @@
+## iarsee 0.1.4 · Ritz
+
+[Download the desktop preview](https://github.com/mojomast/iarsee/releases/tag/v0.1.4) for Windows x64, Linux x86_64 and macOS (Apple silicon and Intel). See the [Ritz release notes](https://github.com/mojomast/iarsee/blob/v0.1.4/RELEASE.md) for installation, changes since Vermont and verification details.
+
+## iarsee 0.1.3 · Vermont
+
+[Windows x64 preview and release notes](https://github.com/mojomast/iarsee/releases/tag/v0.1.3-windows.1)
+
 ## iarsee 0.1.2 · Supernintendo Chalmers
 
 Press **F1** for a pixel-art space flight through the changelog and credits. **Space** pauses the reel, **Left/Right** jump between sections, and **Replay** starts over. Turn off motion in `/effects` for a scrollable reader.
