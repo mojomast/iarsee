@@ -5,11 +5,11 @@ package main
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"net"
 	"os"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"time"
 
@@ -19,14 +19,16 @@ import (
 const pipeTimeout = time.Second
 
 func socketPath() (string, error) {
-	uid := os.Geteuid()
-	var dir string
 	if runtimeDir := os.Getenv("XDG_RUNTIME_DIR"); runtimeDir != "" && filepath.IsAbs(runtimeDir) {
-		dir = filepath.Join(runtimeDir, "iarsee")
-	} else {
-		dir = filepath.Join(os.TempDir(), fmt.Sprintf("iarsee-%d", uid))
+		return filepath.Join(runtimeDir, "iarsee", "duet-v1.sock"), nil
 	}
-	return filepath.Join(dir, "duet-v1.sock"), nil
+	if stateDir := os.Getenv("XDG_STATE_HOME"); stateDir != "" && filepath.IsAbs(stateDir) {
+		return filepath.Join(stateDir, "iarsee", "duet-v1.sock"), nil
+	}
+	if home := os.Getenv("HOME"); home != "" && filepath.IsAbs(home) {
+		return filepath.Join(home, ".local", "state", "iarsee", "duet-v1.sock"), nil
+	}
+	return "", errors.New("XDG_RUNTIME_DIR, XDG_STATE_HOME, or HOME must be set to an absolute path")
 }
 
 func ensurePrivateDir(dir string, uid uint32) error {
@@ -97,11 +99,15 @@ func listenLocal(path string) (net.Listener, error) {
 type socketListener struct {
 	net.Listener
 	path string
+	once sync.Once
 }
 
 func (l *socketListener) Close() error {
-	err := l.Listener.Close()
-	_ = os.Remove(l.path)
+	var err error
+	l.once.Do(func() {
+		err = l.Listener.Close()
+		_ = os.Remove(l.path)
+	})
 	return err
 }
 

@@ -139,3 +139,24 @@ func TestInviteRequiresCompactPSKAddress(t *testing.T) {
 		t.Fatal("accepted a PSK-free invitation or a hostname")
 	}
 }
+
+func TestSocketCloseIsIdempotent(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "private", "duet-idempotent.sock")
+	first, err := listenLocal(path)
+	if err != nil {
+		t.Fatalf("first listen: %v", err)
+	}
+	if err := first.Close(); err != nil {
+		t.Fatalf("first close: %v", err)
+	}
+	second, err := listenLocal(path)
+	if err != nil {
+		t.Fatalf("second listen: %v", err)
+	}
+	defer second.Close()
+	// Closing the first listener again must not remove the second listener's socket.
+	_ = first.Close()
+	if _, err := os.Lstat(path); err != nil {
+		t.Fatalf("second socket was removed by duplicate Close: %v", err)
+	}
+}
