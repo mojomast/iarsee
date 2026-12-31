@@ -198,6 +198,18 @@ mod platform {
             return Ok(());
         }
         let name = target(profile)?;
+        let lookup = secret_tool()
+            .args(["lookup", "service", "iarsee", "target", &name])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output();
+        match lookup {
+            // No saved secret exists (or secret-tool is not installed, so none could be stored).
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(_) => return Err(LINUX_ERROR.into()),
+            Ok(out) if !out.status.success() || out.stdout.is_empty() => return Ok(()),
+            Ok(_) => {}
+        }
         let status = secret_tool()
             .args(["clear", "service", "iarsee", "target", &name])
             .stdin(Stdio::null())
