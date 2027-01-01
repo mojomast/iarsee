@@ -34,10 +34,13 @@ this. To try two separate profiles on one machine, enter `127.0.0.1`.
    and shared app data. Live sessions and delivery queues end on exit.
    Each direction allows 16,384 events and 64 unacknowledged events.
 6. **Hide room** keeps the session and any sharing active. Use `/rooms` to
-   return. **Leave room** clears the transcript and live composer. A disconnect
-   clears app state and leaves a read-only transcript and unsent draft
-   until you discard them. “Delivery unconfirmed” means the peer may
-   already have the message.
+   return. **Leave room** clears the live transcript and composer. A disconnect
+   clears app state and leaves the last 128 chat lines and unsent draft
+   until you discard them. After an interruption, **Review unconfirmed messages**
+   shows retained outgoing messages without a receipt. “Submission unconfirmed”
+   means the client did not observe a completed write. “Sent · Delivery
+   unconfirmed” means it observed a write but no acknowledgement. In either
+   case the peer may have received the message. Sending it again risks duplicates.
 7. After saving or restoring your device, **Save encrypted draft copy**
    keeps one local copy of the current unsent text, up to 4,096 UTF-8 bytes.
    Wait for confirmation. Editing, sending, disconnecting or leaving keeps
@@ -48,6 +51,15 @@ this. To try two separate profiles on one machine, enter `127.0.0.1`.
    The text opens read-only. Copying it may leave it in clipboard history.
    **Delete saved copy…** requires confirmation before another draft can be saved.
    Closing the view ignores pending results; writes and deletions may still finish.
+9. **Save encrypted chat copy** keeps the last 128 chat lines from both sides
+   in a separate local slot, with delivery labels as observed when you clicked.
+   You can do this in chat or after disconnection. Later messages and receipts
+   leave the copy unchanged. The copy excludes your composer and shared apps.
+10. Outside a session, restore the same device and choose **Review saved chat**.
+    Check both original fingerprints before **Fingerprints match · Show chat**.
+    Use **Older** and **Newer** to read eight messages per page. Recovery stays
+    offline and never retries messages. **Delete saved copy…** removes the entire
+    chat copy after confirmation and leaves the saved draft alone.
 
 Classic starts in chat, Creative Studio opens the Pixel Board consent
 screen, and Developer opens Checklist. This is a local starting view.

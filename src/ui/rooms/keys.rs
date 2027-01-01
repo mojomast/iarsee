@@ -110,11 +110,23 @@ impl Rooms {
             Stage::Home if self.identity.background_notice().is_some() => {
                 vec![Button(Create), Button(Join)]
             }
-            Stage::Home => match self.identity.recovery {
-                Some(Recovery::Review(_)) => vec![Button(RevealDraft), Button(Cancel)],
-                Some(Recovery::Visible(..)) => vec![Button(DeleteDraft), Button(Cancel)],
+            Stage::Home => match &self.identity.recovery {
+                Some(Recovery::Review(..)) => vec![Button(RevealCopy), Button(Cancel)],
+                Some(Recovery::Visible(_, content, page)) => {
+                    let mut order = Vec::new();
+                    if let Content::Chat(lines) = content {
+                        if *page > 0 {
+                            order.push(Button(ChatPage(page - 1)));
+                        }
+                        if page + 1 < lines.len().div_ceil(CHAT_PAGE) {
+                            order.push(Button(ChatPage(page + 1)));
+                        }
+                    }
+                    order.extend([Button(DeleteCopy), Button(Cancel)]);
+                    order
+                }
                 Some(Recovery::ConfirmDelete(..)) => {
-                    vec![Button(Cancel), Button(ConfirmDeleteDraft)]
+                    vec![Button(Cancel), Button(ConfirmDeleteCopy)]
                 }
                 None => {
                     let mut order = vec![
@@ -124,7 +136,7 @@ impl Rooms {
                         Button(RestoreIdentity),
                     ];
                     if self.identity.saved(&self.service) {
-                        order.push(Button(RecoverDraft));
+                        order.extend([Button(Recover(Slot::Draft)), Button(Recover(Slot::Chat))]);
                     }
                     order
                 }
@@ -162,16 +174,26 @@ impl Rooms {
                 } else {
                     order.extend([Input(Field::Message), Button(Send)]);
                     if self.identity.saved(&self.service) {
-                        order.push(Button(SaveDraft));
+                        order.extend([Button(SaveDraft), Button(SaveChat)]);
                     }
                 }
                 order.push(Button(Leave));
                 order
             }
-            Stage::Disconnected { .. } if self.identity.saved(&self.service) => {
-                vec![Button(SaveDraft), Button(Discard)]
+            Stage::Disconnected {
+                reviewing: true, ..
+            } => vec![Button(Cancel)],
+            Stage::Disconnected { .. } => {
+                let mut order = Vec::new();
+                if self.can_review_unconfirmed() {
+                    order.push(Button(ReviewUnconfirmed));
+                }
+                if self.identity.saved(&self.service) {
+                    order.extend([Button(SaveDraft), Button(SaveChat)]);
+                }
+                order.push(Button(Discard));
+                order
             }
-            Stage::Disconnected { .. } => vec![Button(Discard)],
         }
     }
 }
@@ -210,7 +232,22 @@ impl Iarsee {
             (None, true) => order.len() - 1,
             (None, false) => 0,
         };
-        self.focus_room_target(Some(order[index]), window, cx);
+        let target = order[index];
+        // The tab ring includes fixed footer actions. Only scroll the body
+        // for buttons whose location is known, and only on keyboard traversal.
+        if let Target::Button(action) = target {
+            use super::Action::*;
+            let y = match action {
+                SaveDraft | SaveChat | SaveIdentity | RestoreIdentity | Recover(_) | RevealCopy
+                | DeleteCopy | ConfirmDeleteCopy => Some(-self.dialog_scroll.max_offset().y),
+                Create | Join | ChatPage(_) | ReviewUnconfirmed | Tab(_) => Some(px(0.)),
+                _ => None,
+            };
+            if let Some(y) = y {
+                self.dialog_scroll.set_offset(point(px(0.), y));
+            }
+        }
+        self.focus_room_target(Some(target), window, cx);
     }
 
     fn focus_room_target(

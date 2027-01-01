@@ -15,8 +15,11 @@ const MAX_TEXT_BYTES: usize = 4096;
 #[derive(Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
 pub enum Source {
     Peer,
+    /// Submitted to the stream; no device receipt observed.
     LocalUnconfirmed,
     LocalDelivered,
+    /// No submission event observed. A write may still have occurred.
+    LocalQueued,
 }
 
 #[derive(Clone, Eq, PartialEq)]

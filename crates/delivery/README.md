@@ -56,6 +56,16 @@ crypto session state. SQLite metadata and checkpoint size may remain visible;
 authenticated older databases can still be restored. Message bodies are
 plaintext in application memory.
 
+## Offline chat copies
+
+The `transcript` module writes an immutable snapshot to a dedicated store
+with its own key. `create` accepts 1–128 printable messages in order, up to
+4,096 UTF-8 bytes each. `inspect` validates revision one and the entire
+snapshot before returning the binding. Check both pins before `read`.
+Delivery labels describe observations at save time. A missing submission
+event or missing receipt leaves delivery uncertain. This format contains
+no retry queue, session secrets, app state or grants.
+
 ## Two-client catch-up test
 
 Run `cargo test --offline --locked -j1 --test catch_up` in this crate.

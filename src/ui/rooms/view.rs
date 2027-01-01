@@ -29,22 +29,23 @@ impl Iarsee {
             Stage::Home if rooms.identity.recovery.is_some() && rooms.identity.busy().is_none() => {
                 let review = rooms.identity.recovery.as_ref().unwrap();
                 let (binding, label, action) = match review {
-                    Recovery::Review(b) => (b, "Fingerprints match · Show draft", Action::RevealDraft),
-                    Recovery::Visible(b, _) => (b, "Delete saved copy…", Action::DeleteDraft),
-                    Recovery::ConfirmDelete(b, _) => (b, "Permanently delete saved copy", Action::ConfirmDeleteDraft),
+                    Recovery::Review(Slot::Draft, b) => (b, "Fingerprints match · Show draft", Action::RevealCopy),
+                    Recovery::Review(Slot::Chat, b) => (b, "Fingerprints match · Show chat", Action::RevealCopy),
+                    Recovery::Visible(b, ..) => (b, "Delete saved copy…", Action::DeleteCopy),
+                    Recovery::ConfirmDelete(b, _) => (b, "Permanently delete saved copy", Action::ConfirmDeleteCopy),
                 };
                 panel
-                    .child(callout()
-                        .child(tag("YOUR DEVICE", t.accent))
-                        .child(crate::native::display_pin(binding.local_pin))
-                        .child(tag("ORIGINAL PEER", t.accent))
-                        .child(crate::native::display_pin(binding.peer_pin)))
+                    .child(self.original_devices(binding))
                     .child(match review {
-                        Recovery::Review(_) => note("Compare both full fingerprints. This opens a local copy without reconnecting or sending anything."),
-                        Recovery::Visible(_, text) => callout()
+                        Recovery::Review(..) => note("Compare both full fingerprints. This opens a local copy without reconnecting or sending anything."),
+                        Recovery::Visible(_, Content::Draft(text), _) => callout()
                             .child(Label::new(text.to_string()).selectable(true))
                             .child(note("Copying text may leave it in clipboard history.")),
-                        Recovery::ConfirmDelete(..) => note("Delete this local draft and its vault key? This cannot be undone. Backups may retain copies.").text_color(rgb(t.warning)),
+                        Recovery::Visible(_, Content::Chat(lines), page) => self.saved_chat(lines, *page, cx),
+                        Recovery::ConfirmDelete(_, content) => note(match content {
+                            Content::Draft(_) => "Delete this local draft and its vault key? This cannot be undone. Backups may retain copies.",
+                            Content::Chat(_) => "Delete the entire saved chat and its vault key? This cannot be undone. Backups may retain copies.",
+                        }).text_color(rgb(t.warning)),
                     })
                     .child(button(label, action, false))
             }
@@ -55,7 +56,7 @@ impl Iarsee {
                 .child(
                     callout()
                         .child(self.display("Private LAN room", t.accent, 17.))
-                        .child(note("Chat with one other device on your LAN over direct, mutually authenticated TLS. The room and its messages stay in memory for this session."))
+                        .child(note("Chat with one other device on your LAN over direct, mutually authenticated TLS. Chat stays in memory unless you save a copy."))
                 )
                 .child(note("Start on the guest device: open Join room and send its public device card to the host. Use a trusted channel outside the room to compare fingerprints."))
                 .when(rooms.identity.busy().is_none(), |panel| panel.child(
@@ -69,14 +70,16 @@ impl Iarsee {
                         .child(tag("CURRENT DEVICE FINGERPRINT", t.accent))
                         .child(div().child(rooms.service.fingerprint()))
                         .child(note("Save stores this device key locally. Restore it manually after restarting. You can use a temporary device if storage is unavailable."))
-                        .child(note("Room identity is separate from Contacts. Save or restore it to keep one encrypted draft on this device. Chat history and apps stay in memory."))
+                        .child(note("Room identity is separate from Contacts. Save or restore it to keep one encrypted draft and one chat copy on this device. Apps stay in memory."))
                         .when(rooms.identity.busy().is_none() && rooms.identity.background_notice().is_none(), |device| device.child(
                             row()
                                 .flex_wrap()
                                 .gap_2()
                                 .child(button("Save identity", Action::SaveIdentity, false))
                                 .child(button("Restore identity", Action::RestoreIdentity, false))
-                                .when(rooms.identity.saved(&rooms.service), |row| row.child(button("Recover draft", Action::RecoverDraft, false))),
+                                .when(rooms.identity.saved(&rooms.service), |row| row
+                                    .child(button("Recover draft", Action::Recover(Slot::Draft), false))
+                                    .child(button("Review saved chat", Action::Recover(Slot::Chat), false))),
                         )),
                 ),
             Stage::Create => panel
@@ -142,20 +145,32 @@ impl Iarsee {
             Stage::Connecting => panel.child(note("Connecting to the verified host…")),
             Stage::Chat(peer) => panel
                 .child(tag(format!("{}  /  Direct TLS  ·  {peer}",rooms.preset.name()), t.accent).truncate())
-                .child(note("Hiding keeps chat and app sharing open. Return with /rooms. Leaving clears the live chat and composer. Saved draft copies stay on this device."))
+                .child(note("Hiding keeps chat and app sharing open. Return with /rooms. Leaving clears live chat and the composer. Saved copies stay on this device."))
                 .child(self.room_tabs(cx))
                 .child(match rooms.apps.tab {
                     Some(app) => self.room_app(app, cx),
                     None => self.room_chat(peer, cx),
                 }),
-            Stage::Disconnected { peer, reason } => {
+            Stage::Disconnected { reviewing: true, .. } => {
+                panel.child(tag("UNCONFIRMED MESSAGES", t.warning))
+                    .children(rooms.binding.as_ref().map(|binding| self.original_devices(binding)))
+                    .child(note("These messages may already have arrived. Sending them again could create duplicates. No messages will be retried automatically."))
+                    .child(note("Newest first · Only the last 128 chat lines are available. Copying text may leave it in clipboard history."))
+                    .children(rooms.lines.iter().rev().filter_map(|line| {
+                        let delivery = line.unconfirmed()?;
+                        Some(callout().child(note(delivery.label(true)))
+                            .child(Label::new(line.text.clone()).selectable(true)))
+                    }))
+            }
+            Stage::Disconnected { peer, reason, .. } => {
                 let draft = rooms.message.read(cx).value();
                 panel
                     .child(tag(format!("Disconnected from {peer}"), t.warning))
-                    .when(!reason.is_empty(), |panel| panel.child(self.panel_note(reason.clone())))
-                    .child(note("The final chat and draft are held in RAM until you discard them. Unconfirmed messages may or may not have arrived."))
+                    .child(self.panel_note(reason.to_string()))
+                    .child(note("The last 128 chat lines and draft stay in memory until discarded. Unconfirmed messages may already have arrived."))
+                    .when(rooms.can_review_unconfirmed(), |panel| panel.child(button("Review unconfirmed messages", Action::ReviewUnconfirmed, false)))
                     .child(self.room_messages(peer, true))
-                    .when(rooms.identity.saved(&rooms.service), |panel| panel.child(self.draft_button(cx)))
+                    .when(rooms.identity.saved(&rooms.service), |panel| panel.child(self.copy_buttons(cx)))
                     .when(!draft.is_empty(), |panel| {
                         panel.child(
                             col()
@@ -176,6 +191,41 @@ impl Iarsee {
         }
     }
 
+    fn original_devices(&self, binding: &Binding) -> Div {
+        let t = &self.ws.theme;
+        col()
+            .flex_none()
+            .gap_1()
+            .p_3()
+            .bg(rgb(t.bg))
+            .child(tag("YOUR DEVICE", t.accent))
+            .child(crate::native::display_pin(binding.local_pin))
+            .child(tag("ORIGINAL PEER", t.accent))
+            .child(crate::native::display_pin(binding.peer_pin))
+    }
+
+    fn saved_chat(&self, lines: &[Line], page: usize, cx: &Context<Self>) -> Div {
+        let t = &self.ws.theme;
+        let pages = lines.len().div_ceil(CHAT_PAGE);
+        col().flex_none().gap_2()
+            .child(self.panel_note(format!("Saved chat · {} messages · Newest first · Page {} of {pages}", lines.len(), page + 1)))
+            .child(self.panel_note("Receipts reflect the moment you saved. Unconfirmed messages may have arrived. Copying text may leave it in clipboard history."))
+            .child(row().gap_2()
+                .when(page > 0, |row| row.child(self.room_button("Newer", Action::ChatPage(page - 1), false, cx)))
+                .when(page + 1 < pages, |row| row.child(self.room_button("Older", Action::ChatPage(page + 1), false, cx))))
+            .children(lines.iter().rev().skip(page * CHAT_PAGE).take(CHAT_PAGE).map(|line| {
+                let label = match line.source {
+                    Source::Peer => "Peer",
+                    Source::LocalDelivered => "You · Delivered to device",
+                    Source::LocalUnconfirmed => "You · Sent · Delivery unconfirmed",
+                    Source::LocalQueued => "You · Submission unconfirmed",
+                };
+                col().flex_none().p_2().gap_1().bg(rgb(t.bg))
+                    .child(tag(label, t.secondary))
+                    .child(Label::new(line.text.to_string()).selectable(true))
+            }))
+    }
+
     fn room_chat(&self, peer: &str, cx: &Context<Self>) -> Div {
         col()
             .gap_2()
@@ -185,23 +235,29 @@ impl Iarsee {
                 Some("Newest first · Enter to send"),
                 &self.rooms.message,
             ))
-            .child(
-                row()
-                    .gap_2()
-                    .child(self.room_button("Send", Action::Send, true, cx))
-                    .when(self.rooms.identity.saved(&self.rooms.service), |row| {
-                        row.child(self.draft_button(cx))
-                    }),
-            )
+            .child(self.room_button("Send", Action::Send, true, cx))
+            .when(self.rooms.identity.saved(&self.rooms.service), |panel| {
+                panel.child(self.copy_buttons(cx))
+            })
     }
 
-    fn draft_button(&self, cx: &Context<Self>) -> impl IntoElement {
-        let label = if self.rooms.identity.busy().is_some() {
+    fn copy_buttons(&self, cx: &Context<Self>) -> Div {
+        let active = self.rooms.identity.active_copy();
+        let draft = if active == Some(Slot::Draft) {
             "Saving draft…"
         } else {
             "Save encrypted draft copy"
         };
-        self.room_button(label, Action::SaveDraft, false, cx)
+        let chat = if active == Some(Slot::Chat) {
+            "Saving chat…"
+        } else {
+            "Save encrypted chat copy"
+        };
+        col().flex_none().gap_1()
+            .child(self.panel_note("Chat copy includes both sides of the last 128 messages. Drafts are saved separately."))
+            .child(row().flex_wrap().gap_2()
+                .child(self.room_button(draft, Action::SaveDraft, false, cx))
+                .child(self.room_button(chat, Action::SaveChat, false, cx)))
     }
 
     fn room_messages(&self, peer: &str, disconnected: bool) -> Stateful<Div> {
@@ -221,15 +277,9 @@ impl Iarsee {
             .children(rooms.lines.iter().rev().map(|line| {
                 let (sender, detail) = match &line.source {
                     LineSource::Peer => (peer, None),
-                    LineSource::Local { delivery, .. } => (
-                        "You",
-                        Some(match (delivery, disconnected) {
-                            (Delivery::Delivered, _) => "Delivered to device",
-                            (_, true) => "Delivery unconfirmed",
-                            (Delivery::Queued, false) => "Queued",
-                            (Delivery::Sent, false) => "Sent",
-                        }),
-                    ),
+                    LineSource::Local { delivery, .. } => {
+                        ("You", Some(delivery.label(disconnected)))
+                    }
                 };
                 col()
                     .flex_none()
@@ -259,6 +309,9 @@ impl Iarsee {
             Stage::Create => ("Review guest fingerprint", Action::ReviewGuest),
             Stage::Join => ("Preview invitation", Action::ReviewHost),
             Stage::Chat(_) => ("Leave room", Action::Leave),
+            Stage::Disconnected {
+                reviewing: true, ..
+            } => ("Back to chat", Action::Cancel),
             Stage::Disconnected { .. } => ("Discard live chat & draft", Action::Discard),
             _ => ("Cancel setup", Action::Cancel),
         };

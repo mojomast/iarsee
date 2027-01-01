@@ -35,6 +35,7 @@ fn save_once_and_reopen_in_display_order() {
         line(Source::LocalDelivered, "  synthetic opening  "),
         line(Source::Peer, "synthetic reply 🐚"),
         line(Source::LocalUnconfirmed, "synthetic follow-up"),
+        line(Source::LocalQueued, "synthetic last message"),
     ];
     create(store, BINDING, &lines).unwrap();
     assert!(matches!(
@@ -157,7 +158,7 @@ fn validates_all_authenticated_contents_before_returning_a_binding_or_lines() {
     let mut invalid_utf8 = good.clone();
     *invalid_utf8.last_mut().unwrap() = 0xff;
     let unknown_source =
-        postcard::to_allocvec(&(MAGIC, VERSION, BINDING, vec![(3u8, "ok")])).unwrap();
+        postcard::to_allocvec(&(MAGIC, VERSION, BINDING, vec![(4u8, "ok")])).unwrap();
     for bytes in [
         vec![],
         MAGIC.to_vec(),

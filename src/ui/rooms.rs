@@ -1,8 +1,11 @@
 //! Native LAN rooms have their own inputs and transient state.
 use super::*;
-use crate::native::{Event, Panel, Service, Snapshot, inspect_card, inspect_invite};
-use crate::peers::identity::draft::Request;
-use iarsee_delivery::Binding;
+use crate::native::{EndReason, Event, Panel, Service, Snapshot, inspect_card, inspect_invite};
+use crate::peers::identity::copies::{self, Content, Request, Slot};
+use iarsee_delivery::{
+    Binding,
+    transcript::{Line, Source},
+};
 use iarsee_workspaces::{Application as Tool, BundledTemplate, Panel as WorkspacePanel};
 use identity::Recovery;
 use std::{collections::VecDeque, net::Ipv4Addr};
@@ -13,6 +16,8 @@ mod identity;
 mod keys;
 pub(crate) use keys::bind_room_keys;
 mod view;
+
+const CHAT_PAGE: usize = 8;
 
 const PRESETS: [BundledTemplate; 3] = [
     BundledTemplate::Classic,
@@ -42,10 +47,13 @@ pub(super) enum Action {
     SaveIdentity,
     RestoreIdentity,
     SaveDraft,
-    RecoverDraft,
-    RevealDraft,
-    DeleteDraft,
-    ConfirmDeleteDraft,
+    SaveChat,
+    Recover(Slot),
+    RevealCopy,
+    ChatPage(usize),
+    DeleteCopy,
+    ConfirmDeleteCopy,
+    ReviewUnconfirmed,
     Preset(BundledTemplate),
     CopyCard,
     ReviewGuest,
@@ -88,7 +96,8 @@ enum Stage {
     Chat(String),
     Disconnected {
         peer: String,
-        reason: String,
+        reason: EndReason,
+        reviewing: bool,
     },
 }
 
@@ -140,6 +149,18 @@ enum Delivery {
     Delivered,
 }
 
+impl Delivery {
+    fn label(self, disconnected: bool) -> &'static str {
+        match (self, disconnected) {
+            (Self::Delivered, _) => "Delivered to device",
+            (Self::Queued, true) => "Submission unconfirmed",
+            (Self::Sent, true) => "Sent · Delivery unconfirmed",
+            (Self::Queued, false) => "Queued",
+            (Self::Sent, false) => "Sent",
+        }
+    }
+}
+
 enum LineSource {
     Peer,
     Local { id: u64, delivery: Delivery },
@@ -148,6 +169,37 @@ enum LineSource {
 struct RoomLine {
     source: LineSource,
     text: String,
+}
+
+impl RoomLine {
+    fn snapshot(&self) -> Line {
+        let source = match self.source {
+            LineSource::Peer => Source::Peer,
+            LineSource::Local {
+                delivery: Delivery::Delivered,
+                ..
+            } => Source::LocalDelivered,
+            LineSource::Local {
+                delivery: Delivery::Queued,
+                ..
+            } => Source::LocalQueued,
+            LineSource::Local {
+                delivery: Delivery::Sent,
+                ..
+            } => Source::LocalUnconfirmed,
+        };
+        Line {
+            source,
+            text: Zeroizing::new(self.text.clone()),
+        }
+    }
+
+    fn unconfirmed(&self) -> Option<Delivery> {
+        match self.source {
+            LineSource::Local { delivery, .. } if delivery != Delivery::Delivered => Some(delivery),
+            _ => None,
+        }
+    }
 }
 
 pub(super) struct Rooms {
@@ -169,6 +221,17 @@ pub(super) struct Rooms {
 }
 
 impl Rooms {
+    fn can_review_unconfirmed(&self) -> bool {
+        matches!(
+            self.stage,
+            Stage::Disconnected {
+                reason: EndReason::Interrupted,
+                ..
+            }
+        ) && self.binding.is_some()
+            && self.lines.iter().any(|line| line.unconfirmed().is_some())
+    }
+
     pub(super) fn new(
         runtime: &tokio::runtime::Handle,
         window: &mut Window,
@@ -218,6 +281,9 @@ impl Rooms {
     pub(super) fn hide(&mut self, window: &mut Window, cx: &mut Context<Iarsee>) {
         self.identity.discard_result();
         self.keyboard = None;
+        if let Stage::Disconnected { reviewing, .. } = &mut self.stage {
+            *reviewing = false;
+        }
         if matches!(self.stage, Stage::Chat(_) | Stage::Disconnected { .. }) {
             self.apps.tab = None;
             return;
@@ -286,17 +352,23 @@ impl Rooms {
             }
             return Ok(());
         }
-        if let Some(recovery) = &self.identity.recovery {
+        if let Some(recovery) = &mut self.identity.recovery {
             match (action, recovery) {
-                (Action::RevealDraft, Recovery::Review(b)) => {
-                    self.identity.draft(&self.service, Request::Reveal(*b))?;
+                (Action::RevealCopy, Recovery::Review(slot, b)) => {
+                    let request = Request::Reveal(*slot, *b);
+                    self.identity.copy(&self.service, request)?;
                 }
-                (Action::DeleteDraft, Recovery::Visible(b, text)) => {
-                    self.identity.recovery = Some(Recovery::ConfirmDelete(*b, text.clone()));
+                (Action::ChatPage(next), Recovery::Visible(_, Content::Chat(lines), page))
+                    if next < lines.len().div_ceil(CHAT_PAGE) =>
+                {
+                    *page = next;
                 }
-                (Action::ConfirmDeleteDraft, Recovery::ConfirmDelete(b, text)) => {
-                    self.identity
-                        .draft(&self.service, Request::Delete(*b, text.clone()))?;
+                (Action::DeleteCopy, Recovery::Visible(b, content, _)) => {
+                    self.identity.recovery = Some(Recovery::ConfirmDelete(*b, content.clone()));
+                }
+                (Action::ConfirmDeleteCopy, Recovery::ConfirmDelete(b, content)) => {
+                    let request = Request::Delete(*b, content.clone());
+                    self.identity.copy(&self.service, request)?;
                 }
                 (Action::Cancel, _) => self.identity.discard_result(),
                 _ => {}
@@ -304,12 +376,31 @@ impl Rooms {
             return Ok(());
         }
         match (action, &self.stage) {
-            (Action::RecoverDraft, Stage::Home) => {
-                self.identity.draft(&self.service, Request::Inspect)?;
+            (Action::Recover(slot), Stage::Home) => {
+                self.identity.copy(&self.service, Request::Inspect(slot))?;
             }
-            (Action::SaveDraft, Stage::Chat(_) | Stage::Disconnected { .. })
-                if self.apps.tab.is_none() =>
-            {
+            (
+                Action::SaveChat,
+                Stage::Chat(_)
+                | Stage::Disconnected {
+                    reviewing: false, ..
+                },
+            ) if self.apps.tab.is_none() => {
+                let binding = self.binding.ok_or("No authenticated room is available.")?;
+                if self.lines.is_empty() {
+                    return Err("There are no chat messages to save.".into());
+                }
+                let chat = Content::Chat(self.lines.iter().map(RoomLine::snapshot).collect());
+                self.identity
+                    .copy(&self.service, Request::Save(binding, chat))?;
+            }
+            (
+                Action::SaveDraft,
+                Stage::Chat(_)
+                | Stage::Disconnected {
+                    reviewing: false, ..
+                },
+            ) if self.apps.tab.is_none() => {
                 let binding = self.binding.ok_or("No authenticated room is available.")?;
                 let value = self.message.read(cx).value();
                 if !iarsee_room_core::printable(&value, 4096) {
@@ -317,9 +408,9 @@ impl Rooms {
                         "Enter a draft of 1–4096 UTF-8 bytes without control characters.".into(),
                     );
                 }
-                self.identity.draft(
+                self.identity.copy(
                     &self.service,
-                    Request::Save(binding, Zeroizing::new(value.to_string())),
+                    Request::Save(binding, Content::Draft(Zeroizing::new(value.to_string()))),
                 )?;
             }
             (Action::Preset(preset), Stage::Create | Stage::Join) => self.preset = preset,
@@ -425,7 +516,17 @@ impl Rooms {
                 | Action::ClearItem(_),
                 Stage::Chat(_),
             ) => self.apps.action(action, &mut self.service, window, cx)?,
-            (Action::Cancel, Stage::Home | Stage::Chat(_) | Stage::Disconnected { .. }) => {}
+            (Action::ReviewUnconfirmed, _) if self.can_review_unconfirmed() => {
+                if let Stage::Disconnected { reviewing, .. } = &mut self.stage {
+                    *reviewing = true;
+                }
+            }
+            (Action::Cancel, Stage::Disconnected { .. }) => {
+                if let Stage::Disconnected { reviewing, .. } = &mut self.stage {
+                    *reviewing = false;
+                }
+            }
+            (Action::Cancel, Stage::Home | Stage::Chat(_)) => {}
             (Action::Cancel, _) => {
                 self.discard(window, cx);
                 self.status = Some("Room cancelled.".into());
@@ -476,6 +577,13 @@ impl Iarsee {
         }
         if stage != std::mem::discriminant(&self.rooms.stage)
             || tab != self.rooms.apps.tab
+            || matches!(
+                action,
+                Action::ChatPage(_)
+                    | Action::DeleteCopy
+                    | Action::Cancel
+                    | Action::ReviewUnconfirmed
+            )
             || self.rooms.status.is_some()
         {
             self.dialog_scroll = ScrollHandle::default();
@@ -490,7 +598,7 @@ impl Iarsee {
         let initial_stage = std::mem::discriminant(&rooms.stage);
         let current = visible
             && (matches!(rooms.stage, Stage::Home)
-                || (rooms.identity.saving_draft()
+                || (rooms.identity.active_copy().is_some()
                     && matches!(rooms.stage, Stage::Chat(_) | Stage::Disconnected { .. })));
         let awaited = rooms.identity.busy().is_some();
         let stored = rooms
@@ -511,10 +619,7 @@ impl Iarsee {
                     rooms.keyboard = None;
                 }
                 (Event::Connected(name), Stage::Waiting(_) | Stage::Connecting) => {
-                    rooms.binding = rooms
-                        .service
-                        .session_binding()
-                        .map(crate::peers::identity::draft::binding);
+                    rooms.binding = rooms.service.session_binding().map(copies::binding);
                     rooms.stage = Stage::Chat(name);
                     rooms.apps.tab = first_tool(rooms.preset);
                     rooms.status = None;
@@ -546,6 +651,7 @@ impl Iarsee {
                     rooms.stage = Stage::Disconnected {
                         peer: peer.clone(),
                         reason,
+                        reviewing: false,
                     };
                     rooms.status = None;
                     rooms.keyboard = None;
@@ -557,11 +663,7 @@ impl Iarsee {
                 }
                 (Event::Ended(reason), stage) if stage.active() => {
                     rooms.reset(window, cx);
-                    rooms.status = Some(if reason.is_empty() {
-                        "Room ended.".into()
-                    } else {
-                        reason
-                    });
+                    rooms.status = Some(reason.to_string());
                 }
                 _ => continue,
             }
@@ -578,7 +680,48 @@ impl Iarsee {
 
 #[cfg(test)]
 mod tests {
-    use super::{PRESETS, Panel, Sharing, Snapshot, Stage, first_tool};
+    use super::{
+        Delivery, EndReason, LineSource, PRESETS, Panel, RoomLine, Sharing, Snapshot, Source,
+        Stage, first_tool,
+    };
+
+    #[test]
+    fn interrupted_messages_preserve_submission_uncertainty_and_device_receipts() {
+        for (delivery, label, historical) in [
+            (
+                Delivery::Queued,
+                "Submission unconfirmed",
+                Source::LocalQueued,
+            ),
+            (
+                Delivery::Sent,
+                "Sent · Delivery unconfirmed",
+                Source::LocalUnconfirmed,
+            ),
+            (
+                Delivery::Delivered,
+                "Delivered to device",
+                Source::LocalDelivered,
+            ),
+        ] {
+            let line = RoomLine {
+                source: LineSource::Local { id: 3, delivery },
+                text: "message".into(),
+            };
+            assert_eq!(delivery.label(true), label);
+            assert!(line.snapshot().source == historical);
+            assert_eq!(
+                line.unconfirmed().is_some(),
+                delivery != Delivery::Delivered
+            );
+        }
+        let peer = RoomLine {
+            source: LineSource::Peer,
+            text: "reply".into(),
+        };
+        assert!(peer.snapshot().source == Source::Peer);
+        assert!(peer.unconfirmed().is_none());
+    }
 
     #[test]
     fn presets_only_select_the_initial_tab() {
@@ -608,7 +751,8 @@ mod tests {
 
         let ended = Stage::Disconnected {
             peer: "private name".into(),
-            reason: "private reason".into(),
+            reason: EndReason::Interrupted,
+            reviewing: false,
         };
         assert_eq!(ended.shell_status(Sharing::Active), Some("Disconnected"));
         assert_eq!(Stage::Home.shell_status(Sharing::Off), None);

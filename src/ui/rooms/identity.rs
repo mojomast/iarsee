@@ -1,8 +1,8 @@
-//! Serialize explicit device and draft operations off the UI thread.
+//! Serialize explicit device and protected copy operations off the UI thread.
 use crate::{
     native::Service,
     peers::identity::{
-        draft::{self, Reply, Request},
+        copies::{self, Content, Reply, Request, Slot},
         native_store,
     },
 };
@@ -17,19 +17,19 @@ use zeroize::Zeroizing;
 pub(super) enum Operation {
     Save,
     Restore,
-    Draft([u8; 32]),
+    Copy([u8; 32], Slot),
 }
 
 pub(super) enum Recovery {
-    Review(Binding),
-    Visible(Binding, Zeroizing<String>),
-    ConfirmDelete(Binding, Zeroizing<String>),
+    Review(Slot, Binding),
+    Visible(Binding, Content, usize),
+    ConfirmDelete(Binding, Content),
 }
 
 enum Outcome {
     Saved,
     Restore(Zeroizing<Vec<u8>>),
-    Draft(Reply),
+    Copy(Reply),
 }
 
 struct Pending {
@@ -58,8 +58,8 @@ impl Identity {
     pub(super) fn busy(&self) -> Option<&'static str> {
         let pending = self.pending.as_ref().filter(|p| !p.discarded)?;
         Some(match pending.operation {
-            Operation::Draft(_) => {
-                "Working on the protected draft… Closing this view ignores the result. A save or deletion may still finish."
+            Operation::Copy(..) => {
+                "Opening protected storage… Closing this view ignores the result. A save or deletion may still finish."
             }
             Operation::Save => {
                 "Saving identity… If you stop waiting or close Rooms, the save may still complete."
@@ -73,8 +73,8 @@ impl Identity {
     pub(super) fn background_notice(&self) -> Option<&'static str> {
         let pending = self.pending.as_ref().filter(|p| p.discarded)?;
         Some(match pending.operation {
-            Operation::Draft(_) => {
-                "The draft request is still running. Its result will be ignored."
+            Operation::Copy(..) => {
+                "The storage request is still running. Its result will be ignored."
             }
             Operation::Save => {
                 "The save may still complete. You can create or join with the current device."
@@ -95,7 +95,7 @@ impl Identity {
         }
         let (send, result) = oneshot::channel::<Result<Outcome, String>>();
         match operation {
-            Operation::Draft(_) => return Err("A draft request is required.".into()),
+            Operation::Copy(..) => return Err("A protected copy request is required.".into()),
             Operation::Save => {
                 let bytes = service.save_device()?;
                 self.runtime.spawn_blocking(move || {
@@ -141,26 +141,28 @@ impl Identity {
         self.saved_pin.is_some() && self.saved_pin == service.device_pin()
     }
 
-    pub(super) fn saving_draft(&self) -> bool {
-        self.pending
-            .as_ref()
-            .is_some_and(|pending| matches!(pending.operation, Operation::Draft(_)))
+    pub(super) fn active_copy(&self) -> Option<Slot> {
+        match self.pending.as_ref().filter(|p| !p.discarded)?.operation {
+            Operation::Copy(_, slot) => Some(slot),
+            _ => None,
+        }
     }
 
-    pub(super) fn draft(&mut self, service: &Service, request: Request) -> Result<(), String> {
+    pub(super) fn copy(&mut self, service: &Service, request: Request) -> Result<(), String> {
         let pin = self
             .saved_pin
             .filter(|_| self.saved(service))
-            .ok_or("Save or restore this device in LAN Rooms before using protected drafts.")?;
+            .ok_or("Save or restore this device in LAN Rooms before using protected copies.")?;
         if self.pending.is_some() {
             return Err("Wait for the previous storage request to finish.".into());
         }
+        let slot = request.slot();
         let (send, result) = oneshot::channel();
         self.runtime.spawn_blocking(move || {
-            let _ = send.send(draft::run(pin, request).map(Outcome::Draft));
+            let _ = send.send(copies::run(pin, request).map(Outcome::Copy));
         });
         self.pending = Some(Pending {
-            operation: Operation::Draft(pin),
+            operation: Operation::Copy(pin, slot),
             result,
             discarded: false,
         });
@@ -185,7 +187,7 @@ impl Identity {
         };
         // Once the requesting view is gone, reopening it cannot revive a restore.
         pending.discarded |= !requesting_view_visible;
-        if let Operation::Draft(pin) = pending.operation {
+        if let Operation::Copy(pin, _) = pending.operation {
             pending.discarded |= service.device_pin() != Some(pin);
         }
         let result = match pending.result.try_recv() {
@@ -208,21 +210,25 @@ impl Identity {
                     }
                     Err(error) => format!("{error} Your current device was kept."),
                 },
-                Ok(Outcome::Draft(reply)) => match reply {
-                    Reply::Saved => {
+                Ok(Outcome::Copy(reply)) => match reply {
+                    Reply::Saved(Slot::Draft) => {
                         "Draft copy saved locally. Sending or leaving will keep this copy.".into()
                     }
-                    Reply::Review(binding) => {
-                        self.recovery = Some(Recovery::Review(binding));
-                        "Review the original devices before showing this draft.".into()
+                    Reply::Saved(Slot::Chat) => {
+                        "Chat copy saved locally. Later messages and receipts won’t change it."
+                            .into()
                     }
-                    Reply::Text(binding, text) => {
-                        self.recovery = Some(Recovery::Visible(binding, text));
-                        "Saved draft · Offline, read only".into()
+                    Reply::Review(slot, binding) => {
+                        self.recovery = Some(Recovery::Review(slot, binding));
+                        "Review the original devices before showing this copy.".into()
+                    }
+                    Reply::Visible(binding, content) => {
+                        self.recovery = Some(Recovery::Visible(binding, content, 0));
+                        "Offline · Read only".into()
                     }
                     Reply::Deleted => {
                         self.recovery = None;
-                        "Saved draft and its vault key deleted.".into()
+                        "Saved copy and its vault key deleted.".into()
                     }
                 },
                 Err(error) => error,
@@ -270,45 +276,54 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn draft_recovery_requires_saved_device_and_drops_late_plaintext() {
+    async fn recovery_requires_saved_device_and_drops_late_plaintext() {
         let runtime = Handle::current();
-        for (hide, cancel, switch) in [
-            (true, false, false),
-            (false, true, false),
-            (false, false, true),
-            (false, false, false),
-        ] {
-            let mut service = Service::new(&runtime);
-            let pin = service.device_pin().unwrap();
-            let mut fresh = Identity::new(&runtime);
-            assert!(fresh.draft(&service, Request::Inspect).is_err());
-            assert!(fresh.pending.is_none());
-            let (mut identity, send) = waiting(Operation::Draft(pin));
-            identity.saved_pin = Some(pin);
-            let mut status = None;
-            if cancel {
+        for slot in [Slot::Draft, Slot::Chat] {
+            for (hide, cancel, switch) in [
+                (true, false, false),
+                (false, true, false),
+                (false, false, true),
+                (false, false, false),
+            ] {
+                let mut service = Service::new(&runtime);
+                let pin = service.device_pin().unwrap();
+                let mut fresh = Identity::new(&runtime);
+                assert!(fresh.copy(&service, Request::Inspect(slot)).is_err());
+                assert!(fresh.pending.is_none());
+                let (mut identity, send) = waiting(Operation::Copy(pin, slot));
+                identity.saved_pin = Some(pin);
+                let mut status = None;
+                if cancel {
+                    identity.discard_result();
+                }
+                if switch {
+                    service = Service::new(&runtime);
+                }
+                assert!(!identity.poll(&mut service, &mut status, !hide));
+                let binding = Binding {
+                    room: [1; 32],
+                    local_pin: pin,
+                    peer_pin: [2; 32],
+                };
+                let text = Zeroizing::new("local only".to_owned());
+                let content = match slot {
+                    Slot::Draft => Content::Draft(text),
+                    Slot::Chat => Content::Chat(vec![iarsee_delivery::transcript::Line {
+                        source: iarsee_delivery::transcript::Source::Peer,
+                        text,
+                    }]),
+                };
+                assert!(
+                    send.send(Ok(Outcome::Copy(Reply::Visible(binding, content))))
+                        .is_ok()
+                );
+                assert!(identity.poll(&mut service, &mut status, true));
+                assert_eq!(identity.recovery.is_some(), !(hide || cancel || switch));
+                assert_eq!(status.is_some(), identity.recovery.is_some());
+                assert!(service.session_binding().is_none());
                 identity.discard_result();
+                assert!(identity.recovery.is_none());
             }
-            if switch {
-                service = Service::new(&runtime);
-            }
-            assert!(!identity.poll(&mut service, &mut status, !hide));
-            let binding = Binding {
-                room: [1; 32],
-                local_pin: pin,
-                peer_pin: [2; 32],
-            };
-            let text = Zeroizing::new("local only".to_owned());
-            assert!(
-                send.send(Ok(Outcome::Draft(Reply::Text(binding, text))))
-                    .is_ok()
-            );
-            assert!(identity.poll(&mut service, &mut status, true));
-            assert_eq!(identity.recovery.is_some(), !(hide || cancel || switch));
-            assert_eq!(status.is_some(), identity.recovery.is_some());
-            assert!(service.session_binding().is_none());
-            identity.discard_result();
-            assert!(identity.recovery.is_none());
         }
     }
 

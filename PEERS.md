@@ -14,11 +14,13 @@ Saving the device protects its private key with a separate OS-vault-backed
 store. It does not save peer trust, chats or app contents. A profile backup
 alone is insufficient to restore the device; an older valid snapshot may
 still be accepted. Compare both fingerprints again when pairing.
-An explicit draft save uses its own encrypted database and fresh vault key.
-The checkpoint records the full SHA-256 digest of that session's invitation
+Explicit draft and chat saves each use a separate encrypted database and
+fresh vault key. Each copy records the full SHA-256 digest of that session's invitation
 and both authenticated device pins. A new invitation creates a different
 session. Recovery is offline, requires manual review and restores no grants.
-The profile reveals the presence and approximate size of a saved draft.
+The chat copy holds up to 128 messages and their historical delivery labels.
+It omits display names, the composer, queues, app data and permissions.
+The profile reveals the presence and approximate size of each saved copy.
 Deleting a copy removes its key first; an interruption can leave an encrypted
 file blocking a new save. Backups and clipboard history can retain copies.
 The Contacts commands below use different keys, invitations and transports.

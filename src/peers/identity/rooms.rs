@@ -8,7 +8,7 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-pub(crate) mod draft;
+pub(crate) mod copies;
 
 const SERVICE: &str = "com.mojomast.iarsee.native-rooms.v1";
 const KEY_TAG: &[u8; 32] = b"iarsee-native-rooms-store-key-v1";
