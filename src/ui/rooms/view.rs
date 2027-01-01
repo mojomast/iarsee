@@ -31,6 +31,9 @@ impl Iarsee {
         );
         match &rooms.stage {
             Stage::Home => panel
+                .children(rooms.identity.busy().or_else(|| rooms.identity.background_notice()).map(|message| {
+                    note(message).text_color(rgb(t.warning))
+                }))
                 .child(
                     callout()
                         .child(self.display("Private LAN room", t.accent, 17.))
@@ -49,14 +52,13 @@ impl Iarsee {
                         .child(div().child(rooms.service.fingerprint()))
                         .child(note("Save stores this device key locally. Restore it manually after restarting. You can use a temporary device if storage is unavailable."))
                         .child(note("Room identity is separate from Contacts. Messages and shared app contents are never saved."))
-                        .child(match rooms.identity.busy() {
-                            Some(progress) => note(progress),
-                            None => row()
+                        .when(rooms.identity.busy().is_none(), |device| device.child(
+                            row()
                                 .flex_wrap()
                                 .gap_2()
                                 .child(button("Save identity", Action::SaveIdentity, false))
                                 .child(button("Restore identity", Action::RestoreIdentity, false)),
-                        }),
+                        )),
                 ),
             Stage::Create => panel
                 .child(templates())
@@ -124,7 +126,7 @@ impl Iarsee {
             Stage::Connecting => panel.child(note("Connecting to the verified host…")),
             Stage::Chat(peer) => panel
                 .child(tag(format!("{}  /  Direct TLS  ·  {peer}",rooms.preset.name()), t.accent).truncate())
-                .child(note("History stays in RAM (latest 128 messages). Close to hide the room, or leave to clear the chat and draft."))
+                .child(note("Hiding keeps the connection and app sharing open. Use Return or /rooms to come back. Leave room stops sharing and clears the chat (up to 128 messages in RAM) and draft."))
                 .child(self.room_tabs(cx))
                 .child(match rooms.apps.tab {
                     Some(app) => self.room_app(app, cx),
@@ -212,6 +214,9 @@ impl Iarsee {
 
     pub(in crate::ui) fn room_footer(&self, cx: &Context<Self>) -> AnyElement {
         let (label, action) = match self.rooms.stage {
+            Stage::Home if self.rooms.identity.busy().is_some() => {
+                ("Stop waiting · Keep current device", Action::Cancel)
+            }
             Stage::Home => {
                 return self
                     .panel_note("Direct LAN · Two devices")
@@ -228,6 +233,7 @@ impl Iarsee {
     pub(in crate::ui) fn room_close_label(&self) -> &'static str {
         match self.rooms.stage {
             Stage::Chat(_) | Stage::Disconnected { .. } => "Hide room",
+            Stage::Home if self.rooms.identity.busy().is_some() => "Stop waiting & close",
             Stage::Home => "Close",
             _ => "Cancel setup",
         }

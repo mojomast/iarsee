@@ -1,6 +1,6 @@
 //! Native LAN rooms have their own inputs and transient state.
 use super::*;
-use crate::native::{Event, Panel, Service, inspect_card, inspect_invite};
+use crate::native::{Event, Panel, Service, Snapshot, inspect_card, inspect_invite};
 use iarsee_workspaces::{Application as Tool, BundledTemplate, Panel as WorkspacePanel};
 use std::{collections::VecDeque, net::Ipv4Addr};
 
@@ -82,7 +82,39 @@ enum Stage {
     },
 }
 
+#[derive(Clone, Copy)]
+enum Sharing {
+    Off,
+    Pending,
+    Active,
+}
+
+impl Sharing {
+    fn from_snapshot(snapshot: &Snapshot) -> Self {
+        if snapshot.board.is_some() || snapshot.list.is_some() {
+            Self::Active
+        } else if snapshot.board_allowed || snapshot.list_allowed {
+            Self::Pending
+        } else {
+            Self::Off
+        }
+    }
+}
+
 impl Stage {
+    // Only static, content-free labels may leave the Rooms panel.
+    fn shell_status(&self, sharing: Sharing) -> Option<&'static str> {
+        match self {
+            Self::Chat(_) => Some(match sharing {
+                Sharing::Off => "Connected · Chat only",
+                Sharing::Pending => "Connected · App sharing pending",
+                Sharing::Active => "Connected · Sharing apps",
+            }),
+            Self::Disconnected { .. } => Some("Disconnected"),
+            _ => None,
+        }
+    }
+
     fn active(&self) -> bool {
         matches!(
             self,
@@ -118,6 +150,7 @@ pub(super) struct Rooms {
     invite: Entity<InputState>,
     message: Entity<InputState>,
     apps: apps::Apps,
+    sharing: Sharing,
     lines: VecDeque<RoomLine>,
     status: Option<String>,
     keyboard: Option<keys::Target>,
@@ -151,6 +184,7 @@ impl Rooms {
             invite: cx.new(|cx| InputState::new(window, cx).masked(true)),
             message,
             apps: apps::Apps::new(window, cx),
+            sharing: Sharing::Off,
             lines: VecDeque::new(),
             status: None,
             keyboard: None,
@@ -193,6 +227,7 @@ impl Rooms {
         self.status = None;
         self.keyboard = None;
         self.apps.reset(window, cx);
+        self.sharing = Sharing::Off;
         self.clear_inputs(window, cx);
     }
 
@@ -232,6 +267,9 @@ impl Rooms {
         cx: &mut Context<Iarsee>,
     ) -> Result<(), String> {
         if self.identity.busy().is_some() {
+            if action == Action::Cancel {
+                self.identity.discard_result();
+            }
             return Ok(());
         }
         match (action, &self.stage) {
@@ -361,6 +399,13 @@ impl Iarsee {
         self.overlay == Some(Overlay::Rooms) && self.ws.results.is_none()
     }
 
+    pub(super) fn hidden_room_status(&self) -> Option<&'static str> {
+        if self.room_visible() {
+            return None;
+        }
+        self.rooms.stage.shell_status(self.rooms.sharing)
+    }
+
     pub(super) fn room_action(
         &mut self,
         action: Action,
@@ -413,6 +458,7 @@ impl Iarsee {
                     rooms.delivery(id, Delivery::Delivered)
                 }
                 (Event::Apps(snapshot), Stage::Chat(_)) => {
+                    rooms.sharing = Sharing::from_snapshot(&snapshot);
                     rooms.apps.apply(*snapshot, window, cx);
                     let draft = keys::Target::Input(keys::Field::Item);
                     if visible
@@ -431,6 +477,7 @@ impl Iarsee {
                     rooms.status = None;
                     rooms.keyboard = None;
                     rooms.apps.reset(window, cx);
+                    rooms.sharing = Sharing::Off;
                     if visible {
                         window.focus(&self.panel_focus, cx);
                     }
@@ -450,5 +497,37 @@ impl Iarsee {
         if changed {
             cx.notify();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Sharing, Snapshot, Stage};
+
+    #[test]
+    fn shell_reports_only_connection_and_sharing_state() {
+        let chat = Stage::Chat("private name".into());
+        let mut snapshot = Snapshot::default();
+        let status = |snapshot: &Snapshot| chat.shell_status(Sharing::from_snapshot(snapshot));
+        assert_eq!(status(&snapshot), Some("Connected · Chat only"));
+        snapshot.board_allowed = true;
+        assert_eq!(status(&snapshot), Some("Connected · App sharing pending"));
+        snapshot.board = Some([0; 256]);
+        assert_eq!(status(&snapshot), Some("Connected · Sharing apps"));
+        snapshot.board = None;
+        snapshot.list_allowed = true;
+        snapshot.list = Some(vec![Some(("private item".into(), false))]);
+        assert_eq!(status(&snapshot), Some("Connected · Sharing apps"));
+
+        let ended = Stage::Disconnected {
+            peer: "private name".into(),
+            reason: "private reason".into(),
+        };
+        assert_eq!(ended.shell_status(Sharing::Active), Some("Disconnected"));
+        assert_eq!(Stage::Home.shell_status(Sharing::Off), None);
+        assert_eq!(
+            Stage::Waiting("invite".into()).shell_status(Sharing::Off),
+            None
+        );
     }
 }
