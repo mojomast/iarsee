@@ -16,6 +16,25 @@ pub(super) enum Target {
     Button(Action),
 }
 
+fn grid_step(action: Action, key: &str) -> Option<Action> {
+    let (mut x, mut y, side) = match action {
+        Action::Paint(x, y) => (x, y, 16),
+        Action::SelectColor(index) => (index % 4, index / 4, 4),
+        _ => return None,
+    };
+    match key {
+        "left" => x = x.saturating_sub(1),
+        "right" => x = (x + 1).min(side - 1),
+        "up" => y = y.saturating_sub(1),
+        "down" => y = (y + 1).min(side - 1),
+        _ => return None,
+    }
+    Some(match action {
+        Action::Paint(..) => Action::Paint(x, y),
+        _ => Action::SelectColor(y * side + x),
+    })
+}
+
 impl Rooms {
     pub(super) fn subscribe_room_fields(&self, window: &mut Window, cx: &mut Context<Iarsee>) {
         for (field, input) in [
@@ -119,6 +138,9 @@ impl Iarsee {
             };
             input.update(cx, |state, cx| state.focus(window, cx));
         } else {
+            if let Some(Target::Button(action)) = target {
+                self.rooms.apps.focus_button(action);
+            }
             window.focus(&self.panel_focus, cx);
         }
         cx.notify();
@@ -178,12 +200,18 @@ impl Iarsee {
                 }
                 true
             }
-            "enter" | "space" if !key.modifiers.shift => {
+            name if !key.modifiers.shift => {
                 if let Some(target @ Target::Button(action)) = self.rooms.keyboard
                     && order.contains(&target)
                 {
-                    self.room_action(action, window, cx);
-                    return true;
+                    if matches!(name, "enter" | "space") {
+                        self.room_action(action, window, cx);
+                        return true;
+                    }
+                    if let Some(next) = grid_step(action, name) {
+                        self.focus_room_target(Some(Target::Button(next)), window, cx);
+                        return true;
+                    }
                 }
                 false
             }
@@ -198,7 +226,17 @@ impl Iarsee {
         primary: bool,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        self.panel_action(label, Choice::Room(action), primary, cx)
+        let button = self.panel_action(label, Choice::Room(action), primary, cx);
+        self.room_control(button, action, cx)
+    }
+
+    pub(super) fn room_control(
+        &self,
+        button: Stateful<Div>,
+        action: Action,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        button
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, window, cx| {
