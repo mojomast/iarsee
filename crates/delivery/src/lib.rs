@@ -104,6 +104,17 @@ impl Checkpoint {
             receipts: Vec::new(),
         }
     }
+
+    fn require_revision(&self, expected: u64) -> Result<(), Error> {
+        if self.revision != expected {
+            return Err(iarsee_private_store::Error::Conflict {
+                expected,
+                actual: self.revision,
+            }
+            .into());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug)]
@@ -219,13 +230,7 @@ impl Delivery {
     pub fn set_draft(&mut self, expected_revision: u64, draft: Option<&[u8]>) -> Result<(), Error> {
         let draft = draft.map(Body::new).transpose()?;
         self.update(move |checkpoint| {
-            if checkpoint.revision != expected_revision {
-                return Err(iarsee_private_store::Error::Conflict {
-                    expected: expected_revision,
-                    actual: checkpoint.revision,
-                }
-                .into());
-            }
+            checkpoint.require_revision(expected_revision)?;
             if checkpoint.draft == draft {
                 return Ok(Update::Unchanged(()));
             }
@@ -274,6 +279,39 @@ impl Delivery {
                 cleared_draft: clear_draft,
             });
             Ok(Update::Commit(OutboundStatus::Queued))
+        })
+    }
+
+    /// Confirm the first pending item from a reviewed [`Self::checkpoint`].
+    /// Return its original contents only once submission intent is committed.
+    /// A fresh review of an already submitted front permits an explicit retry
+    /// without a write. This neither sends the item nor reserves it for a sender.
+    pub fn prepare_front(
+        &mut self,
+        expected_revision: u64,
+        expected_sequence: u64,
+        expected_attempt: Attempt,
+    ) -> Result<Outgoing, Error> {
+        self.update(|checkpoint| {
+            checkpoint.require_revision(expected_revision)?;
+            require_sequence(expected_sequence)?;
+            let front = checkpoint.pending.first().ok_or(Error::NotQueued)?;
+            require_next(front.sequence, expected_sequence)?;
+            if front.attempt != expected_attempt {
+                return Err(Error::SequenceConflict);
+            }
+
+            let item = Outgoing {
+                sequence: front.sequence,
+                attempt: front.attempt,
+                body: Body::new(front.body.as_bytes())?,
+                cleared_draft: front.cleared_draft,
+            };
+            if front.sequence <= checkpoint.submitted_through {
+                return Ok(Update::Unchanged(item));
+            }
+            checkpoint.submitted_through = front.sequence;
+            Ok(Update::Commit(item))
         })
     }
 

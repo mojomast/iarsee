@@ -72,12 +72,14 @@ impl Client {
 
     // Test-only, one message in flight: a sequence and exactly five body bytes.
     async fn send_to(&mut self, peer: &mut Self) -> (u64, InboundStatus) {
-        let pending = self.delivery.checkpoint().unwrap().pending;
-        let item = &pending[0];
-        assert_eq!(
-            self.delivery.mark_submitted(item.sequence).unwrap(),
-            OutboundStatus::Submitted
-        );
+        let reviewed = self.delivery.checkpoint().unwrap();
+        let front = reviewed.pending.first().unwrap();
+        assert_eq!(front.sequence, reviewed.acknowledged_through + 1);
+        let item = self
+            .delivery
+            .prepare_front(reviewed.revision, front.sequence, front.attempt)
+            .unwrap();
+        assert!(item.body == front.body);
         let sent = self.delivery.checkpoint().unwrap();
         assert_eq!(sent.submitted_through, item.sequence);
         assert_eq!(sent.acknowledged_through + 1, item.sequence);

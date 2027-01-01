@@ -242,6 +242,120 @@ fn outbound_retries_keep_sequence_and_do_not_clear_a_later_draft() {
 }
 
 #[test]
+fn prepare_front_commits_once_and_reopens_with_the_original_item() {
+    let (_directory, path) = database();
+    let mut delivery = open(&path, true);
+    delivery.set_draft(1, Some(MESSAGE)).unwrap();
+    delivery.enqueue(1, ATTEMPT, MESSAGE, true).unwrap();
+    delivery.enqueue(2, [42; 16], b"next", false).unwrap();
+    let reviewed = delivery.checkpoint().unwrap();
+    let front = &reviewed.pending[0];
+    let item = delivery
+        .prepare_front(reviewed.revision, front.sequence, front.attempt)
+        .unwrap();
+    assert_eq!(item.sequence, 1);
+    assert_eq!(item.attempt, ATTEMPT);
+    assert_eq!(item.body.as_bytes(), MESSAGE);
+    assert!(item.cleared_draft);
+    drop(delivery);
+
+    let mut reopened = open(&path, false);
+    let sent = reopened.checkpoint().unwrap();
+    assert_eq!(sent.revision, reviewed.revision + 1);
+    assert_eq!((sent.submitted_through, sent.acknowledged_through), (1, 0));
+    assert_eq!(sent.pending.len(), 2);
+    assert!(matches!(
+        reopened.prepare_front(reviewed.revision, 1, ATTEMPT),
+        Err(Error::Store(iarsee_private_store::Error::Conflict { .. }))
+    ));
+    assert!(matches!(
+        reopened.prepare_front(sent.revision, 1, [42; 16]),
+        Err(Error::SequenceConflict)
+    ));
+    let retry = reopened.prepare_front(sent.revision, 1, ATTEMPT).unwrap();
+    assert_eq!(retry.sequence, item.sequence);
+    assert_eq!(retry.attempt, item.attempt);
+    assert!(retry.body == item.body && retry.cleared_draft);
+    assert_eq!(reopened.checkpoint().unwrap().revision, sent.revision);
+}
+
+#[test]
+fn prepare_front_rejects_mismatches_and_unrelated_writes_without_submission() {
+    let (_directory, path) = database();
+    let mut delivery = open(&path, true);
+    assert!(matches!(
+        delivery.prepare_front(1, 1, ATTEMPT),
+        Err(Error::NotQueued)
+    ));
+    assert_eq!(delivery.checkpoint().unwrap().revision, 1);
+    delivery.enqueue(1, ATTEMPT, MESSAGE, false).unwrap();
+    delivery.enqueue(2, [42; 16], b"next", false).unwrap();
+    let revision = delivery.checkpoint().unwrap().revision;
+    assert!(matches!(
+        delivery.prepare_front(revision, 0, ATTEMPT),
+        Err(Error::InvalidSequence)
+    ));
+    assert!(matches!(
+        delivery.prepare_front(revision, 2, [42; 16]),
+        Err(Error::SequenceGap {
+            expected: 1,
+            actual: 2
+        })
+    ));
+    assert!(matches!(
+        delivery.prepare_front(revision, 1, [42; 16]),
+        Err(Error::SequenceConflict)
+    ));
+    let mut other = open(&path, false);
+    assert_eq!(other.checkpoint().unwrap().revision, revision);
+    other.set_draft(revision, Some(b"unrelated")).unwrap();
+    assert!(matches!(
+        delivery.prepare_front(revision, 1, ATTEMPT),
+        Err(Error::Store(iarsee_private_store::Error::Conflict { expected, actual }))
+            if expected == revision && actual == revision + 1
+    ));
+    let current = other.checkpoint().unwrap();
+    assert_eq!(current.revision, revision + 1);
+    assert_eq!(current.submitted_through, 0);
+    assert_eq!(current.draft.unwrap().as_bytes(), b"unrelated");
+}
+
+#[test]
+fn prepare_front_never_redirects_a_pre_ack_review_to_the_next_message() {
+    let (_directory, path) = database();
+    let mut delivery = open(&path, true);
+    delivery.enqueue(1, ATTEMPT, MESSAGE, false).unwrap();
+    delivery.enqueue(2, [42; 16], b"next", false).unwrap();
+    delivery.mark_submitted(1).unwrap();
+    let reviewed = delivery.checkpoint().unwrap();
+    let front = &reviewed.pending[0];
+    let mut other = open(&path, false);
+    other.acknowledge(1).unwrap();
+    let revision = other.checkpoint().unwrap().revision;
+    assert!(matches!(
+        delivery.prepare_front(reviewed.revision, front.sequence, front.attempt),
+        Err(Error::Store(iarsee_private_store::Error::Conflict { .. }))
+    ));
+    assert!(matches!(
+        delivery.prepare_front(revision, front.sequence, front.attempt),
+        Err(Error::SequenceGap {
+            expected: 2,
+            actual: 1
+        })
+    ));
+    let current = other.checkpoint().unwrap();
+    assert_eq!(current.revision, revision);
+    assert_eq!(current.submitted_through, 1);
+    assert_eq!(current.pending.len(), 1);
+    let next = &current.pending[0];
+    let item = delivery
+        .prepare_front(current.revision, next.sequence, next.attempt)
+        .unwrap();
+    assert_eq!(item.sequence, 2);
+    assert_eq!(item.body.as_bytes(), b"next");
+}
+
+#[test]
 fn gaps_do_not_skip_required_prior_submission_or_acknowledgment() {
     let (_directory, path) = database();
     let mut delivery = open(&path, true);
@@ -511,6 +625,26 @@ fn interrupted_enqueue_preserves_draft_and_sequence_then_retries_once() {
 }
 
 #[test]
+fn interrupted_preparation_leaves_the_review_valid_until_submission_commits() {
+    let (_directory, path) = database();
+    let mut delivery = open(&path, true);
+    delivery.enqueue(1, ATTEMPT, MESSAGE, false).unwrap();
+    let revision = delivery.checkpoint().unwrap().revision;
+    drop(delivery);
+
+    interrupt_update(&path, "prepare");
+    let mut reopened = open(&path, false);
+    let recovered = reopened.checkpoint().unwrap();
+    assert_eq!(recovered.revision, revision);
+    assert_eq!(recovered.submitted_through, 0);
+    let item = reopened.prepare_front(revision, 1, ATTEMPT).unwrap();
+    assert_eq!(item.body.as_bytes(), MESSAGE);
+    let committed = open(&path, false).checkpoint().unwrap();
+    assert_eq!(committed.revision, revision + 1);
+    assert_eq!(committed.submitted_through, 1);
+}
+
+#[test]
 fn interrupted_ack_keeps_submitted_message_retryable_until_receipt_commits() {
     let (_directory, path) = database();
     let mut delivery = open(&path, true);
@@ -609,6 +743,10 @@ fn update_worker() {
             delivery.enqueue(1, ATTEMPT, MESSAGE, true).unwrap(),
             OutboundStatus::Queued
         ),
+        "prepare" => {
+            let revision = delivery.checkpoint().unwrap().revision;
+            delivery.prepare_front(revision, 1, ATTEMPT).unwrap();
+        }
         "ack" => assert_eq!(
             delivery.acknowledge(1).unwrap(),
             OutboundStatus::Acknowledged

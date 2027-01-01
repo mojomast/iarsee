@@ -30,6 +30,17 @@ identity, or another conversation’s key. Use blocking workers for this API.
   A retry returns the existing status; a different attempt or body conflicts.
   Retain that request identity if the calling app needs to retry across its own
   restart. An expired receipt cannot confirm that an older attempt matched.
+- For one message in flight, review `checkpoint()` and its first pending item.
+  Pass that revision, sequence and attempt to
+  `prepare_front(expected_revision, expected_sequence, expected_attempt)`.
+  It returns the original `Outgoing` only after submission intent is committed.
+  The store checks the reviewed revision again when committing. An empty queue,
+  a mismatched front or a stale revision (even after an unrelated write) fails
+  without advancing the queue. After an ACK, review the new front separately.
+  Explicitly preparing an already submitted front with a current review returns
+  the same item without another write. Preparation does not reserve the item,
+  retry automatically or make network sends or other external effects atomic
+  with the local commit.
 - `mark_submitted(sequence)` records intent **before** the caller attempts
   external delivery. It advances in sequence order. Both queued and submitted
   items remain in `pending` until `acknowledge(sequence)` records a peer ACK.
@@ -98,7 +109,8 @@ these decisions, keys and device exports in memory across a simulated restart.
 The native `SessionBinding.room` identifies a single invitation and changes
 with each fresh invitation, even for the same devices.
 
-Alice commits submission intent before writing. Bob commits the message, then
+Alice reviews the front and calls `prepare_front` before writing the returned
+sequence and bytes. Bob commits the message, then
 the test drops both connections, devices and stores before he sends an ACK.
 The clients restore their devices, verify both stored bindings with reversed
 local and peer roles, check the new invitation’s pins and confirm the stable
