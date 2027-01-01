@@ -87,10 +87,29 @@ original bytes. All handoffs and ACKs are local calls.
   outbox still fits the peer’s replay window. After catch-up, the next message
   displaces the oldest replay entry; retrying that entry returns `ReplayExpired`.
 
-The native `SessionBinding.room` identifies one invitation and changes with a
-fresh invitation, even for the same devices. Production resumption still needs
-a stable conversation ID, explicit review, fresh peer authentication, vault
-integration and authenticated transport for messages and ACKs. The test uses
-no network and establishes no exactly-once UI or app effects. Resuming delivery
-grants no app permissions: the host must check current consent, scope and grant
-generation before applying any app action, including a retry.
+## Catch-up over loopback TLS
+
+Run `cargo test --offline --locked -j1 --test tls_catch_up` in this crate.
+[`tests/tls_catch_up.rs`](tests/tls_catch_up.rs) uses `iarsee-direct` for
+mutually authenticated TLS on IPv4 loopback only. Each client has a dedicated
+encrypted store and random key. The fixture simulates user approval of both
+device fingerprints and a separately generated conversation ID. It retains
+these decisions, keys and device exports in memory across a simulated restart.
+The native `SessionBinding.room` identifies a single invitation and changes
+with each fresh invitation, even for the same devices.
+
+Alice commits submission intent before writing. Bob commits the message, then
+the test drops both connections, devices and stores before he sends an ACK.
+The clients restore their devices, verify both stored bindings with reversed
+local and peer roles, check the new invitation’s pins and confirm the stable
+conversation ID over TLS. A different device or conversation prevents replay.
+Alice explicitly retries the original sequence and bytes. Bob reports
+`Duplicate` without changing his checkpoint and sends the ACK over TLS.
+After both directions catch up, a final reopen verifies empty outboxes and
+one ordered copy of each message.
+
+The fixed-size exchanges and retry decisions exist only in this test. The
+desktop client does not yet resume delivery over the network. Neither test
+exercises a production vault, UI effects, app state or permissions. Resuming
+delivery grants no app permissions: the host must check current consent, scope
+and grant generation before applying any app action, including a retry.

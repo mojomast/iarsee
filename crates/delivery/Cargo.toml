@@ -14,8 +14,10 @@ serde = { version = "1", features = ["derive"] }
 zeroize = "1.9"
 
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+iarsee-direct = { path = "../direct" }
 rusqlite = { version = "0.37", features = ["bundled"] }
 tempfile = "3"
+tokio = { version = "1", features = ["io-util", "macros", "rt", "time"] }
 
 [profile.dev]
 debug = 0
