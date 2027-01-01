@@ -1,9 +1,153 @@
-use iarsee_studio::{bundled_project, decode, export, Action, Editor, Session, MAX_PACKAGE_BYTES};
+use iarsee_studio::{
+    bundled_project, decode, export, Action, Control, Editor, Project, Session, MAX_PACKAGE_BYTES,
+};
 use std::{
     env,
     fs::File,
-    io::{Read, Write},
+    io::{self, BufRead, Read, Write},
 };
+
+fn prompt(message: &str) -> Result<String, String> {
+    print!("{message}");
+    io::stdout().flush().map_err(|e| e.to_string())?;
+    let mut bytes = Vec::new();
+    io::stdin()
+        .lock()
+        .take(1025)
+        .read_until(b'\n', &mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.is_empty() {
+        return Err("input ended; nothing further was saved".into());
+    }
+    if bytes.len() > 1024 {
+        return Err("input line too long".into());
+    }
+    let line = String::from_utf8(bytes).map_err(|_| "input must be UTF-8")?;
+    Ok(line.trim_end_matches(['\r', '\n']).to_string())
+}
+
+fn consent(message: &str) -> Result<bool, String> {
+    Ok(prompt(message)? == "yes")
+}
+
+// The interactive journey deliberately accepts a filename, never a local path.
+fn safe_filename(name: &str) -> Result<(), String> {
+    if name.len() > 100
+        || name.starts_with('.')
+        || !name.ends_with(".json")
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err("use a simple .json filename in the current directory".into());
+    }
+    Ok(())
+}
+
+fn demo(project: &Project) -> Result<(), String> {
+    let mut session = Session::new(project)?;
+    for c in &project.controls {
+        match c {
+            Control::Counter { id, .. } => session.apply(Action::Increment {
+                control: id.clone(),
+            })?,
+            Control::Poll { id, .. } => {
+                for (participant, option) in [("alice", 0), ("bob", 1)] {
+                    session.apply(Action::Vote {
+                        control: id.clone(),
+                        participant: participant.into(),
+                        option,
+                    })?;
+                }
+            }
+            _ => {}
+        }
+    }
+    println!("Local synthetic run: {:#?}", session.view());
+    Ok(())
+}
+
+fn interactive_studio(name: &str) -> Result<(), String> {
+    safe_filename(name)?;
+    let source = bundled_project();
+    println!("Bundled editable source (declarative data): {source:#?}");
+    println!("Source and license are claims in the bundled data, not proof of provenance or publisher trust. Verify license terms before reuse.");
+    if !consent("Accept these source/license claims for this local remix? Type yes: ")? {
+        println!("Cancelled; no package exported.");
+        return Ok(());
+    }
+    let mut editor = Editor::remix(
+        &source,
+        "my-poll",
+        "Local creator",
+        "bundled:community-poll-v1",
+        "CC0-1.0",
+    )?;
+    println!("New project id: my-poll; attribution author claim: Local creator.");
+    loop {
+        match prompt("Choose title, options, preview, demo, export, or quit: ")?.as_str() {
+            "title" => {
+                let title = prompt("Poll title: ")?;
+                match editor.set_poll_title("poll", &title) {
+                    Ok(()) => println!("Poll title updated."),
+                    Err(e) => println!("Not changed: {e}"),
+                }
+            }
+            "options" => {
+                println!("Enter 2-8 options separated by | (no | inside an option).");
+                let input = prompt("Options: ")?;
+                let options = input.split('|').map(|s| s.trim().to_string()).collect();
+                match editor.set_poll_options("poll", options) {
+                    Ok(()) => println!("Poll options updated."),
+                    Err(e) => println!("Not changed: {e}"),
+                }
+            }
+            "preview" => println!("Clean isolated preview: {:#?}", editor.preview()?.view()),
+            "demo" => {
+                if consent("Run a fresh local demo with synthetic participants? Type yes: ")? {
+                    demo(editor.project())?;
+                } else {
+                    println!("Demo cancelled.");
+                }
+            }
+            "export" => {
+                if consent("Export inert data as a new file in the current directory? Type yes: ")?
+                {
+                    let data = export(editor.project())?;
+                    File::options()
+                        .write(true)
+                        .create_new(true)
+                        .open(name)
+                        .map_err(|e| format!("could not create new package: {e}"))?
+                        .write_all(&data)
+                        .map_err(|e| e.to_string())?;
+                    println!("Inert package exported. Preview and demo state were not included.");
+                    return Ok(());
+                }
+                println!("Export cancelled.");
+            }
+            "quit" => {
+                println!("Exited without exporting.");
+                return Ok(());
+            }
+            _ => println!("Unknown choice."),
+        }
+    }
+}
+
+fn interactive_receive(name: &str) -> Result<(), String> {
+    safe_filename(name)?;
+    let project = read_package(name)?;
+    println!("Validated inert package; all source, author, license, and attribution fields are unverified claims:");
+    println!("{project:#?}");
+    println!("Review claims and license terms independently. No publisher trust, grants, paths, or state are imported.");
+    if consent("Run a clean local synthetic session? Type yes: ")? {
+        demo(&project)?;
+    } else {
+        println!("No session run.");
+    }
+    Ok(())
+}
 
 fn read_package(path: &str) -> Result<iarsee_studio::Project, String> {
     let mut bytes = Vec::new();
@@ -17,6 +161,8 @@ fn read_package(path: &str) -> Result<iarsee_studio::Project, String> {
 fn run() -> Result<(), String> {
     let args: Vec<_> = env::args().skip(1).collect();
     match args.as_slice() {
+        [command, name] if command == "studio" => interactive_studio(name)?,
+        [command, name] if command == "receive" => interactive_receive(name)?,
         [command, path] if command == "remix" => {
             let source = bundled_project();
             let mut editor = Editor::remix(
@@ -54,30 +200,10 @@ fn run() -> Result<(), String> {
         }
         [command, path] if command == "run" => {
             let project = read_package(path)?;
-            let mut session = Session::new(&project)?;
-            for c in &project.controls {
-                match c {
-                    iarsee_studio::Control::Counter { id, .. } => {
-                        session.apply(Action::Increment {
-                            control: id.clone(),
-                        })?
-                    }
-                    iarsee_studio::Control::Poll { id, .. } => {
-                        for (participant, option) in [("alice", 0), ("bob", 1)] {
-                            session.apply(Action::Vote {
-                                control: id.clone(),
-                                participant: participant.into(),
-                                option,
-                            })?;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            println!("Local synthetic run: {:#?}", session.view());
+            demo(&project)?;
         }
         _ => {
-            return Err("usage: iarsee-studio remix <new-file> | review <file> | run <file>".into())
+            return Err("usage: iarsee-studio studio <new-filename.json> | receive <filename.json> | remix <new-file> | review <file> | run <file>".into())
         }
     }
     Ok(())

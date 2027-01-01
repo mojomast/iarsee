@@ -1,25 +1,58 @@
 # Iarsee Studio
 
-Standalone offline prototype for bounded, version 1 declarative projects. The bundled
-original “Community poll” is dedicated to the public domain under CC0-1.0 by
-Iarsee Studio contributors. Its source identifier is `bundled:community-poll-v1`.
+Standalone offline prototype for bounded, version 1 declarative projects. The
+editable starting project is the `bundled_project()` data in `src/lib.rs`, not
+an externally downloaded project. Its embedded attribution claims the author
+“Iarsee Studio contributors”, license `CC0-1.0`, and source identifier
+`bundled:community-poll-v1`. These are metadata claims, not verified evidence of
+authorship, license grant, or publisher identity.
 
 ## Offline remix and recipient journey
 
-From this directory, using installed Rust and cached dependencies:
+From this directory, using installed Rust and cached dependencies, create a
+package in the current directory:
 
 ```text
-cargo run --offline -- remix my-poll.json
-cargo run --offline -- review my-poll.json
-cargo run --offline -- run my-poll.json
+cargo run --offline -j 1 -- studio my-poll.json
 ```
 
-Remix explicitly compares the bundled source and license claims, creates a new
-identity, appends attribution, edits appearance, counter behavior and poll
-options, previews isolated synthetic state, and exports without overwriting.
-Review validates and displays all claims and controls; it does not execute a
-session. Run is a separate explicit action and performs fixed synthetic local
-actions. No network or AI provider is used.
+Read the printed source and license claims. Enter `yes` to accept them for this
+local remix. At the menu, choose `title` and enter a poll question, then choose
+`options` and enter, for example, `Cats | Dogs`. Choose `preview` to see a
+fresh empty session, `demo` and `yes` for a fresh synthetic run, and `preview`
+again to see that demo state did not persist. Choose `export` and `yes` to
+write an inert package; `quit` exits without export. Invalid edits leave the
+previous project unchanged. The example uses identity `my-poll` and author
+claim `Local creator`; the appended remix license is `Unspecified`, not a grant.
+The editor compares the bundled source/license strings, but does not verify
+them. It preserves existing lineage and appends the remix claim.
+
+To simulate a recipient on Windows PowerShell, from the crate directory use a
+new directory and copy the package without overwriting. These commands assume
+Cargo's default `target` directory and the build from the command above:
+
+```powershell
+New-Item -ItemType Directory target/recipient
+[System.IO.File]::Copy('my-poll.json', 'target/recipient/my-poll.json', $false)
+Push-Location target/recipient
+../debug/iarsee-studio.exe receive my-poll.json
+Pop-Location
+```
+
+Use another new directory if `target/recipient` already exists. The recipient
+sees the validated package and its **unverified** claims
+before being asked to type `yes` for a fresh local synthetic run; any other
+answer declines. Nothing runs merely from review. Both interactive commands
+accept only simple `.json` filenames in their current directory, never paths.
+Export uses exclusive creation and will not overwrite an existing file. Use a
+working directory you control: filenames can still resolve through filesystem
+links. Do not enter sensitive information as titles, options or metadata: these
+fields are exported as plain text.
+
+The older scripted `remix <new-file>`, `review <file>`, and `run <file>`
+commands remain available; unlike the interactive commands, they accept paths.
+`remix` exports a fixed demonstration and `run` explicitly starts a synthetic
+session. No network or AI provider is used.
 
 The library exposes `Project`, `Control`, `Editor`, `Session`, `View`, `Action`,
 `decode`, `export`, `check_source`, and an optional provider-independent

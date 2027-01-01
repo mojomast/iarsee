@@ -179,7 +179,7 @@ impl Editor {
         project.lineage.push(Attribution {
             project: source.id.clone(),
             author: author.into(),
-            license: "Remix attribution".into(),
+            license: "Unspecified".into(),
             source: "local remix".into(),
         });
         project.id = new_id.into();
@@ -208,6 +208,16 @@ impl Editor {
         let mut next = self.project.clone();
         match next.controls.iter_mut().find(|c| c.id() == id) {
             Some(Control::Poll { options: o, .. }) => *o = options,
+            _ => return Err("poll not found".into()),
+        }
+        next.validate()?;
+        self.project = next;
+        Ok(())
+    }
+    pub fn set_poll_title(&mut self, id: &str, title: &str) -> Result<(), String> {
+        let mut next = self.project.clone();
+        match next.controls.iter_mut().find(|c| c.id() == id) {
+            Some(Control::Poll { label, .. }) => *label = title.into(),
             _ => return Err("poll not found".into()),
         }
         next.validate()?;
