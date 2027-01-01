@@ -18,11 +18,7 @@ impl Iarsee {
                     PRESETS.map(|p| button(p.name(), Action::Preset(p), rooms.preset == p)),
                 ))
         };
-        let restore_hint = || {
-            note(
-                "Using a saved device after restarting? Cancel setup and restore it from LAN Rooms before exchanging cards.",
-            )
-        };
+        let restore_hint = || note("Saved device? Cancel setup and restore it in LAN Rooms first.");
         let panel = col().flex_none().gap_3().children(
             rooms
                 .status
@@ -66,8 +62,7 @@ impl Iarsee {
                 .child(restore_hint())
                 .child(self.panel_field("Your display name", Some("Shared with your guest"), &rooms.name))
                 .child(self.panel_field("Your LAN IPv4 address", Some("Enter manually; no port"), &rooms.ip))
-                .child(self.panel_field("Guest’s public device card", Some("Paste the entire card"), &rooms.card))
-                .child(button("Review guest fingerprint", Action::ReviewGuest, true)),
+                .child(self.panel_field("Guest’s public device card", Some("Paste the entire card"), &rooms.card)),
             Stage::Join => panel
                 .child(templates())
                 .child(restore_hint())
@@ -79,9 +74,7 @@ impl Iarsee {
                         .child(button("Copy public device card", Action::CopyCard, false)),
                 )
                 .child(self.panel_field("Your display name", Some("Shared with your host"), &rooms.name))
-                .child(self.panel_field("Private invitation from host", Some("Masked"), &rooms.invite))
-                .child(note("Use the invitation within 120 seconds of its creation."))
-                .child(button("Preview invitation", Action::ReviewHost, true)),
+                .child(self.panel_field("Private invitation from host", Some("Masked · expires after 120 seconds"), &rooms.invite)),
             Stage::ReviewGuest {
                 ip, fingerprint, ..
             } => panel
@@ -222,11 +215,14 @@ impl Iarsee {
                     .panel_note("Direct LAN · Two devices")
                     .into_any_element();
             }
+            Stage::Create => ("Review guest fingerprint", Action::ReviewGuest),
+            Stage::Join => ("Preview invitation", Action::ReviewHost),
             Stage::Chat(_) => ("Leave room", Action::Leave),
             Stage::Disconnected { .. } => ("Discard chat & draft", Action::Discard),
             _ => ("Cancel setup", Action::Cancel),
         };
-        self.room_button(label, action, false, cx)
+        let primary = matches!(action, Action::ReviewGuest | Action::ReviewHost);
+        self.room_button(label, action, primary, cx)
             .into_any_element()
     }
 

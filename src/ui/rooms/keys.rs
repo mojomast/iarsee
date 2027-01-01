@@ -45,12 +45,23 @@ impl Rooms {
             (Field::Message, &self.message),
             (Field::Item, self.apps.label_field()),
         ] {
-            cx.subscribe_in(input, window, move |this, _, event, _, cx| {
+            cx.subscribe_in(input, window, move |this, _, event, window, cx| {
                 if !this.room_visible() {
                     return;
                 }
                 let target = Target::Input(field);
                 match event {
+                    InputEvent::PressEnter { .. } => {
+                        // Enter on the final field may only open a review.
+                        // Connecting always takes a separate confirmation.
+                        let review = match (field, &this.rooms.stage) {
+                            (Field::Card, Stage::Create) => Action::ReviewGuest,
+                            (Field::Invite, Stage::Join) => Action::ReviewHost,
+                            _ => return,
+                        };
+                        this.room_action(review, window, cx);
+                        return;
+                    }
                     InputEvent::Focus if this.rooms.focus_order().contains(&target) => {
                         this.rooms.keyboard = Some(target);
                     }
@@ -87,7 +98,6 @@ impl Rooms {
                 Input(Field::Ip),
                 Input(Field::Card),
                 Button(ReviewGuest),
-                Button(Cancel),
             ],
             Stage::Join => vec![
                 Button(Preset(PRESETS[0])),
@@ -97,7 +107,6 @@ impl Rooms {
                 Input(Field::Name),
                 Input(Field::Invite),
                 Button(ReviewHost),
-                Button(Cancel),
             ],
             Stage::ReviewGuest { .. } => vec![Button(Edit), Button(ConfirmGuest), Button(Cancel)],
             Stage::ReviewHost { .. } => vec![Button(Edit), Button(ConfirmHost), Button(Cancel)],
