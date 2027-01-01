@@ -19,12 +19,36 @@ impl Iarsee {
                 ))
         };
         let restore_hint = || note("Saved device? Cancel setup and restore it in LAN Rooms first.");
+        let retry = rooms.retry_peer.is_some();
         let panel = col().flex_none().gap_3().children(
             rooms
                 .status
                 .as_ref()
                 .map(|status| self.panel_note(status.clone()).text_color(rgb(t.secondary))),
-        );
+        ).when(retry, |panel| panel
+            .child(tag("RECONNECT · SAME TWO DEVICES", t.accent))
+            .child(note("Compare fingerprints again. A fresh chat starts with no app access. The interrupted chat and draft stay read-only; nothing is resent."))
+            .when(rooms.previous.is_some(), |panel| panel.child(note("Reconnecting replaces the chat and draft currently under Previous chat.").text_color(rgb(t.warning)))));
+        if let Some((previous, page)) = rooms.previous_view() {
+            return panel
+                .child(tag("PREVIOUS CHAT · READ ONLY", t.accent))
+                .when(matches!(rooms.sharing, Sharing::Active | Sharing::Pending), |panel| {
+                    panel.child(note("App sharing in the current chat is still active or awaiting approval.").text_color(rgb(t.warning)))
+                })
+                .child(note(if matches!(rooms.stage, Stage::Chat(_)) {
+                    "Your new chat is still connected. Leaving clears both chats."
+                } else {
+                    "You are disconnected. Discarding the room clears both chats."
+                }))
+                .when(!previous.draft.is_empty(), |panel| {
+                    panel.child(
+                        callout().id("previous-draft").max_h(px(128.)).overflow_y_scroll()
+                            .child(tag("UNSENT DRAFT", t.secondary))
+                            .child(Label::new(previous.draft.to_string()).selectable(true)),
+                    )
+                })
+                .child(self.chat_copy(&previous.lines, page, false, cx));
+        }
         match &rooms.stage {
             Stage::Home if rooms.identity.recovery.is_some() && rooms.identity.busy().is_none() => {
                 let review = rooms.identity.recovery.as_ref().unwrap();
@@ -41,7 +65,7 @@ impl Iarsee {
                         Recovery::Visible(_, Content::Draft(text), _) => callout()
                             .child(Label::new(text.to_string()).selectable(true))
                             .child(note("Copying text may leave it in clipboard history.")),
-                        Recovery::Visible(_, Content::Chat(lines), page) => self.saved_chat(lines, *page, cx),
+                        Recovery::Visible(_, Content::Chat(lines), page) => self.chat_copy(lines, *page, true, cx),
                         Recovery::ConfirmDelete(_, content) => note(match content {
                             Content::Draft(_) => "Delete this local draft and its vault key? This cannot be undone. Backups may retain copies.",
                             Content::Chat(_) => "Delete the entire saved chat and its vault key? This cannot be undone. Backups may retain copies.",
@@ -83,15 +107,17 @@ impl Iarsee {
                         )),
                 ),
             Stage::Create => panel
-                .child(templates())
-                .child(note("Ask your guest to share their public device card from Join room. You’ll review their fingerprint before opening a listener."))
-                .child(restore_hint())
+                .when(!retry, |panel| panel.child(templates())
+                    .child(note("Ask your guest to share their public device card from Join room. You’ll review their fingerprint before opening a listener."))
+                    .child(restore_hint()))
+                .when(retry, |panel| panel.child(note("Ask the other person to choose Join again and send you their device card.")))
                 .child(self.panel_field("Your display name", Some("Shared with your guest"), &rooms.name))
                 .child(self.panel_field("Your LAN IPv4 address", Some("Enter manually; no port"), &rooms.ip))
-                .child(self.panel_field("Guest’s public device card", Some("Paste the entire card"), &rooms.card)),
+                .child(self.panel_field("Guest’s public device card", Some("Paste the entire card"), &rooms.card))
+                .when(retry, |panel| panel.child(button("Cancel reconnect", Action::Cancel, false))),
             Stage::Join => panel
-                .child(templates())
-                .child(restore_hint())
+                .when(!retry, |panel| panel.child(templates()).child(restore_hint()))
+                .when(retry, |panel| panel.child(note("Ask the other person to choose Host again and create a fresh invitation.")))
                 .child(
                     callout()
                         .child(tag("YOUR DEVICE FINGERPRINT", t.accent))
@@ -100,7 +126,8 @@ impl Iarsee {
                         .child(button("Copy public device card", Action::CopyCard, false)),
                 )
                 .child(self.panel_field("Your display name", Some("Shared with your host"), &rooms.name))
-                .child(self.panel_field("Private invitation from host", Some("Masked · expires after 120 seconds"), &rooms.invite)),
+                .child(self.panel_field("Private invitation from host", Some("Masked · expires after 120 seconds"), &rooms.invite))
+                .when(retry, |panel| panel.child(button("Cancel reconnect", Action::Cancel, false))),
             Stage::ReviewGuest {
                 ip, fingerprint, ..
             } => panel
@@ -169,6 +196,12 @@ impl Iarsee {
                     .child(self.panel_note(reason.to_string()))
                     .child(note("The last 128 chat lines and draft stay in memory until discarded. Unconfirmed messages may already have arrived."))
                     .when(rooms.can_review_unconfirmed(), |panel| panel.child(button("Review unconfirmed messages", Action::ReviewUnconfirmed, false)))
+                    .when(rooms.previous.is_some(), |panel| panel.child(button("Previous chat", Action::PreviousChat, false)))
+                    .when(rooms.can_retry(), |panel| panel
+                        .child(note("Reconnect within 10 minutes using the same devices. One person hosts again and the other joins with a fresh invitation. Each device can start up to five attempts, including cancelled connections."))
+                        .child(row().gap_2()
+                            .child(button("Host again", Action::HostAgain, true))
+                            .child(button("Join again", Action::JoinAgain, false))))
                     .child(self.room_messages(peer, true))
                     .when(rooms.identity.saved(&rooms.service), |panel| panel.child(self.copy_buttons(cx)))
                     .when(!draft.is_empty(), |panel| {
@@ -204,12 +237,17 @@ impl Iarsee {
             .child(crate::native::display_pin(binding.peer_pin))
     }
 
-    fn saved_chat(&self, lines: &[Line], page: usize, cx: &Context<Self>) -> Div {
+    fn chat_copy(&self, lines: &[Line], page: usize, saved: bool, cx: &Context<Self>) -> Div {
         let t = &self.ws.theme;
-        let pages = lines.len().div_ceil(CHAT_PAGE);
+        let pages = lines.len().div_ceil(CHAT_PAGE).max(1);
+        let title = if saved {
+            "Saved chat"
+        } else {
+            "Interrupted chat"
+        };
         col().flex_none().gap_2()
-            .child(self.panel_note(format!("Saved chat · {} messages · Newest first · Page {} of {pages}", lines.len(), page + 1)))
-            .child(self.panel_note("Receipts reflect the moment you saved. Unconfirmed messages may have arrived. Copying text may leave it in clipboard history."))
+            .child(self.panel_note(format!("{title} · {} messages · Newest first · Page {} of {pages}", lines.len(), page + 1)))
+            .child(self.panel_note("Receipts here won’t update. Unconfirmed messages may have arrived. Copying text may leave it in clipboard history."))
             .child(row().gap_2()
                 .when(page > 0, |row| row.child(self.room_button("Newer", Action::ChatPage(page - 1), false, cx)))
                 .when(page + 1 < pages, |row| row.child(self.room_button("Older", Action::ChatPage(page + 1), false, cx))))
@@ -229,6 +267,9 @@ impl Iarsee {
     fn room_chat(&self, peer: &str, cx: &Context<Self>) -> Div {
         col()
             .gap_2()
+            .when(self.rooms.previous.is_some(), |panel| {
+                panel.child(self.room_button("Previous chat", Action::PreviousChat, false, cx))
+            })
             .child(self.room_messages(peer, false))
             .child(self.panel_field(
                 "Message",
@@ -296,6 +337,11 @@ impl Iarsee {
     }
 
     pub(in crate::ui) fn room_footer(&self, cx: &Context<Self>) -> AnyElement {
+        if self.rooms.previous_view().is_some() {
+            return self
+                .room_button("Back to current chat", Action::Cancel, false, cx)
+                .into_any_element();
+        }
         let (label, action) = match self.rooms.stage {
             Stage::Home if self.rooms.identity.busy().is_some() => ("Stop waiting", Action::Cancel),
             Stage::Home if self.rooms.identity.recovery.is_some() => {
@@ -313,6 +359,7 @@ impl Iarsee {
                 reviewing: true, ..
             } => ("Back to chat", Action::Cancel),
             Stage::Disconnected { .. } => ("Discard live chat & draft", Action::Discard),
+            _ if self.rooms.retry_peer.is_some() => ("Cancel reconnect", Action::Cancel),
             _ => ("Cancel setup", Action::Cancel),
         };
         let primary = matches!(action, Action::ReviewGuest | Action::ReviewHost);
@@ -325,6 +372,7 @@ impl Iarsee {
             Stage::Chat(_) | Stage::Disconnected { .. } => "Hide room",
             Stage::Home if self.rooms.identity.busy().is_some() => "Stop waiting & close",
             Stage::Home => "Close",
+            _ if self.rooms.retry_peer.is_some() => "Cancel reconnect",
             _ => "Cancel setup",
         }
     }

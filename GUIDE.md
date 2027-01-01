@@ -61,6 +61,27 @@ this. To try two separate profiles on one machine, enter `127.0.0.1`.
     offline and never retries messages. **Delete saved copy…** removes the entire
     chat copy after confirmation and leaves the saved draft alone.
 
+### Reconnect after an interruption
+
+Keep both clients open. On the disconnected screens, one person chooses
+**Host again** and the other **Join again**. Exchange the device card and
+a fresh invitation, then check the address and compare full fingerprints
+again. Both devices must be returning from the same interrupted chat.
+Each device has ten minutes from detecting the interruption and up to five
+attempts across both roles. Cancelling setup leaves the interrupted chat
+and draft available. Starting a listener or joining consumes an attempt,
+even if you then cancel. Always exchange a new invitation.
+
+After reconnecting, **Previous chat** shows the interrupted messages and
+unsent draft read-only. The new composer starts empty. Nothing is resent,
+and apps need fresh permission from both people. Only the most recent
+interrupted chat is kept this way. Another successful reconnect replaces
+it; leaving, discarding or exiting clears it. Save a protected copy before
+reconnecting if you want to keep it. After a deliberate Leave or a restart,
+create a new room instead.
+
+### Room apps and keyboard controls
+
 Classic starts in chat, Creative Studio opens the Pixel Board consent
 screen, and Developer opens Checklist. This is a local starting view.
 Your choice grants no permissions and leaves the other device's layout

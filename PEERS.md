@@ -10,6 +10,14 @@ review. The invitation discloses the host endpoint and device information.
 Only manual private, link-local or loopback IPv4 is supported. There is no
 automatic discovery, relay fallback or native connection to IRC.
 
+Manual reconnect is available while both clients retain the same interrupted
+session. Each checks a fresh invitation against the original device pins.
+Inside the new mutually authenticated TLS connection, both must identify
+the same interrupted session before chat opens. This links the sessions
+for the two participants. A normal join cannot complete a reconnect.
+The new session has independent receipts and app grants. No pending text,
+board edits or checklist data is replayed.
+
 Saving the device protects its private key with a separate OS-vault-backed
 store. It does not save peer trust, chats or app contents. A profile backup
 alone is insufficient to restore the device; an older valid snapshot may

@@ -54,6 +54,9 @@ pub(super) enum Action {
     DeleteCopy,
     ConfirmDeleteCopy,
     ReviewUnconfirmed,
+    HostAgain,
+    JoinAgain,
+    PreviousChat,
     Preset(BundledTemplate),
     CopyCard,
     ReviewGuest,
@@ -202,10 +205,33 @@ impl RoomLine {
     }
 }
 
+// Never reuse the previous session's local message IDs or composer. In
+// particular a receipt for message 1 in a new session cannot settle an old 1.
+struct PreviousChat {
+    lines: Vec<Line>,
+    draft: Zeroizing<String>,
+    page: Option<usize>,
+}
+
+impl PreviousChat {
+    fn capture(lines: &mut VecDeque<RoomLine>, draft: &str) -> Option<Self> {
+        if lines.is_empty() && draft.is_empty() {
+            return None;
+        }
+        Some(Self {
+            lines: lines.drain(..).map(|line| line.snapshot()).collect(),
+            draft: Zeroizing::new(draft.to_owned()),
+            page: None,
+        })
+    }
+}
+
 pub(super) struct Rooms {
     service: Service,
     identity: identity::Identity,
     binding: Option<Binding>,
+    retry_peer: Option<String>,
+    previous: Option<PreviousChat>,
     stage: Stage,
     name: Entity<InputState>,
     ip: Entity<InputState>,
@@ -221,6 +247,23 @@ pub(super) struct Rooms {
 }
 
 impl Rooms {
+    fn can_retry(&self) -> bool {
+        matches!(
+            self.stage,
+            Stage::Disconnected {
+                reason: EndReason::Interrupted,
+                reviewing: false,
+                ..
+            }
+        ) && self.binding.is_some()
+            && self.service.interrupted_binding().map(copies::binding) == self.binding
+    }
+
+    fn previous_view(&self) -> Option<(&PreviousChat, usize)> {
+        let previous = self.previous.as_ref()?;
+        Some((previous, previous.page?))
+    }
+
     fn can_review_unconfirmed(&self) -> bool {
         matches!(
             self.stage,
@@ -243,6 +286,7 @@ impl Rooms {
                 && this.overlay == Some(Overlay::Rooms)
                 && matches!(this.rooms.stage, Stage::Chat(_))
                 && this.rooms.apps.tab.is_none()
+                && this.rooms.previous_view().is_none()
             {
                 this.room_action(Action::Send, window, cx);
             }
@@ -252,6 +296,8 @@ impl Rooms {
             service: Service::new(runtime),
             identity: identity::Identity::new(runtime),
             binding: None,
+            retry_peer: None,
+            previous: None,
             stage: Stage::Home,
             name: cx.new(|cx| InputState::new(window, cx)),
             ip: cx.new(|cx| InputState::new(window, cx)),
@@ -269,8 +315,8 @@ impl Rooms {
         rooms
     }
 
-    fn clear_inputs(&mut self, window: &mut Window, cx: &mut Context<Iarsee>) {
-        for input in [&self.name, &self.ip, &self.card, &self.message] {
+    fn clear_setup(&mut self, window: &mut Window, cx: &mut Context<Iarsee>) {
+        for input in [&self.name, &self.ip, &self.card] {
             input.update(cx, |state, cx| *state = InputState::new(window, cx));
         }
         self.invite.update(cx, |state, cx| {
@@ -278,9 +324,33 @@ impl Rooms {
         });
     }
 
+    fn clear_composer(&self, window: &mut Window, cx: &mut Context<Iarsee>) {
+        self.message
+            .update(cx, |state, cx| *state = InputState::new(window, cx));
+    }
+
+    fn back_to_interruption(&mut self, window: &mut Window, cx: &mut Context<Iarsee>) {
+        if let Some(peer) = self.retry_peer.take() {
+            self.service.cancel_retry();
+            self.clear_setup(window, cx);
+            self.keyboard = None;
+            self.stage = Stage::Disconnected {
+                peer,
+                reason: EndReason::Interrupted,
+                reviewing: false,
+            };
+            self.status =
+                Some("Reconnect cancelled. Your previous chat and draft are unchanged.".into());
+        }
+    }
+
     pub(super) fn hide(&mut self, window: &mut Window, cx: &mut Context<Iarsee>) {
         self.identity.discard_result();
         self.keyboard = None;
+        self.back_to_interruption(window, cx);
+        if let Some(previous) = &mut self.previous {
+            previous.page = None;
+        }
         if let Stage::Disconnected { reviewing, .. } = &mut self.stage {
             *reviewing = false;
         }
@@ -292,15 +362,15 @@ impl Rooms {
     }
 
     fn discard(&mut self, window: &mut Window, cx: &mut Context<Iarsee>) {
-        if self.stage.active() {
-            self.service.leave();
-        }
+        self.service.leave();
         self.reset(window, cx);
     }
 
     fn reset(&mut self, window: &mut Window, cx: &mut Context<Iarsee>) {
         self.identity.discard_result();
         self.binding = None;
+        self.retry_peer = None;
+        self.previous = None;
         self.preset = BundledTemplate::Classic;
         self.stage = Stage::Home;
         self.lines.clear();
@@ -308,7 +378,8 @@ impl Rooms {
         self.keyboard = None;
         self.apps.reset(window, cx);
         self.sharing = Sharing::Off;
-        self.clear_inputs(window, cx);
+        self.clear_setup(window, cx);
+        self.clear_composer(window, cx);
     }
 
     fn line(&mut self, source: LineSource, text: String) {
@@ -346,6 +417,22 @@ impl Rooms {
         window: &mut Window,
         cx: &mut Context<Iarsee>,
     ) -> Result<(), String> {
+        if let Some(previous) = &mut self.previous
+            && previous.page.is_some()
+        {
+            match action {
+                Action::ChatPage(page) if page < previous.lines.len().div_ceil(CHAT_PAGE) => {
+                    previous.page = Some(page);
+                }
+                Action::Cancel => previous.page = None,
+                _ => {}
+            }
+            return Ok(());
+        }
+        if self.retry_peer.is_some() && action == Action::Cancel {
+            self.back_to_interruption(window, cx);
+            return Ok(());
+        }
         if matches!(self.stage, Stage::Home) && self.identity.busy().is_some() {
             if action == Action::Cancel {
                 self.identity.discard_result();
@@ -376,6 +463,32 @@ impl Rooms {
             return Ok(());
         }
         match (action, &self.stage) {
+            (
+                Action::PreviousChat,
+                Stage::Chat(_)
+                | Stage::Disconnected {
+                    reviewing: false, ..
+                },
+            ) if self.apps.tab.is_none() => {
+                if let Some(previous) = &mut self.previous {
+                    previous.page = Some(0);
+                }
+            }
+            (Action::HostAgain | Action::JoinAgain, Stage::Disconnected { peer, .. })
+                if self.can_retry() =>
+            {
+                if self.identity.busy().is_some() {
+                    return Err("Wait for the protected save to finish before reconnecting.".into());
+                }
+                self.retry_peer = Some(peer.clone());
+                self.clear_setup(window, cx);
+                self.preset = BundledTemplate::Classic;
+                self.stage = if action == Action::HostAgain {
+                    Stage::Create
+                } else {
+                    Stage::Join
+                };
+            }
             (Action::Recover(slot), Stage::Home) => {
                 self.identity.copy(&self.service, Request::Inspect(slot))?;
             }
@@ -413,7 +526,9 @@ impl Rooms {
                     Request::Save(binding, Content::Draft(Zeroizing::new(value.to_string()))),
                 )?;
             }
-            (Action::Preset(preset), Stage::Create | Stage::Join) => self.preset = preset,
+            (Action::Preset(preset), Stage::Create | Stage::Join) if self.retry_peer.is_none() => {
+                self.preset = preset
+            }
             (Action::SaveIdentity, Stage::Home) => {
                 self.identity
                     .start(identity::Operation::Save, &self.service)?;
@@ -450,7 +565,11 @@ impl Rooms {
                     .parse()
                     .map_err(|_| "Enter this device’s LAN IPv4 address, without a port.")?;
                 let card = self.card.read(cx).value().trim().to_owned();
-                let fingerprint = inspect_card(&card)?;
+                let fingerprint = if self.retry_peer.is_some() {
+                    self.service.review_retry_card(&card)?
+                } else {
+                    inspect_card(&card)?
+                };
                 self.stage = Stage::ReviewGuest {
                     name,
                     ip,
@@ -461,7 +580,11 @@ impl Rooms {
             (Action::ReviewHost, Stage::Join) => {
                 let name = self.name(cx)?;
                 let invite = self.invite.read(cx).value().trim().to_owned();
-                let preview = inspect_invite(&invite)?;
+                let preview = if self.retry_peer.is_some() {
+                    self.service.review_retry_invite(&invite)?
+                } else {
+                    inspect_invite(&invite)?
+                };
                 self.stage = Stage::ReviewHost {
                     name,
                     invite,
@@ -469,14 +592,22 @@ impl Rooms {
                 };
             }
             (Action::ConfirmGuest, Stage::ReviewGuest { name, ip, card, .. }) => {
-                self.service.host(name, &ip.to_string(), card)?;
+                if self.retry_peer.is_some() {
+                    self.service.retry_host(name, &ip.to_string(), card)?;
+                } else {
+                    self.service.host(name, &ip.to_string(), card)?;
+                }
                 self.stage = Stage::StartingHost;
-                self.clear_inputs(window, cx);
+                self.clear_setup(window, cx);
             }
             (Action::ConfirmHost, Stage::ReviewHost { name, invite, .. }) => {
-                self.service.join(name, invite)?;
+                if self.retry_peer.is_some() {
+                    self.service.retry_join(name, invite)?;
+                } else {
+                    self.service.join(name, invite)?;
+                }
                 self.stage = Stage::Connecting;
-                self.clear_inputs(window, cx);
+                self.clear_setup(window, cx);
             }
             (Action::Edit, Stage::ReviewGuest { .. } | Stage::ReviewHost { .. }) => {
                 self.stage = if matches!(self.stage, Stage::ReviewGuest { .. }) {
@@ -583,6 +714,7 @@ impl Iarsee {
                     | Action::DeleteCopy
                     | Action::Cancel
                     | Action::ReviewUnconfirmed
+                    | Action::PreviousChat
             )
             || self.rooms.status.is_some()
         {
@@ -619,10 +751,18 @@ impl Iarsee {
                     rooms.keyboard = None;
                 }
                 (Event::Connected(name), Stage::Waiting(_) | Stage::Connecting) => {
+                    let retried = rooms.retry_peer.take().is_some();
+                    if retried {
+                        let draft = rooms.message.read(cx).value();
+                        rooms.previous = PreviousChat::capture(&mut rooms.lines, &draft);
+                        rooms.clear_composer(window, cx);
+                    }
                     rooms.binding = rooms.service.session_binding().map(copies::binding);
                     rooms.stage = Stage::Chat(name);
                     rooms.apps.tab = first_tool(rooms.preset);
-                    rooms.status = None;
+                    rooms.status = retried.then(|| {
+                        "Reconnected. No messages were resent. Apps require new approvals.".into()
+                    });
                     rooms.keyboard = None;
                     if visible && rooms.apps.tab.is_none() {
                         rooms
@@ -648,6 +788,9 @@ impl Iarsee {
                     }
                 }
                 (Event::Ended(reason), Stage::Chat(peer)) => {
+                    if let Some(previous) = &mut rooms.previous {
+                        previous.page = None;
+                    }
                     rooms.stage = Stage::Disconnected {
                         peer: peer.clone(),
                         reason,
@@ -662,8 +805,18 @@ impl Iarsee {
                     }
                 }
                 (Event::Ended(reason), stage) if stage.active() => {
-                    rooms.reset(window, cx);
-                    rooms.status = Some(reason.to_string());
+                    if rooms.retry_peer.is_some() {
+                        rooms.back_to_interruption(window, cx);
+                        rooms.status = Some(format!(
+                            "Reconnect failed. {reason} Your chat and draft are unchanged."
+                        ));
+                    } else {
+                        rooms.reset(window, cx);
+                        rooms.status = Some(reason.to_string());
+                    }
+                    if visible {
+                        window.focus(&self.panel_focus, cx);
+                    }
                 }
                 _ => continue,
             }
@@ -681,9 +834,33 @@ impl Iarsee {
 #[cfg(test)]
 mod tests {
     use super::{
-        Delivery, EndReason, LineSource, PRESETS, Panel, RoomLine, Sharing, Snapshot, Source,
-        Stage, first_tool,
+        Delivery, EndReason, LineSource, PRESETS, Panel, PreviousChat, RoomLine, Sharing, Snapshot,
+        Source, Stage, first_tool,
     };
+
+    #[test]
+    fn reconnect_separates_old_receipts_and_unsent_text_from_new_messages() {
+        let mut lines = std::collections::VecDeque::new();
+        assert!(PreviousChat::capture(&mut lines, "").is_none());
+        let only_draft = PreviousChat::capture(&mut lines, "unsent").unwrap();
+        assert!(only_draft.lines.is_empty() && only_draft.draft.as_str() == "unsent");
+        let local = |delivery| RoomLine {
+            source: LineSource::Local { id: 1, delivery },
+            text: "same local ID".into(),
+        };
+        lines.push_back(local(Delivery::Sent));
+        lines.push_back(RoomLine {
+            source: LineSource::Peer,
+            text: "old reply".into(),
+        });
+        let old = PreviousChat::capture(&mut lines, " draft ").unwrap();
+        assert!(lines.is_empty() && old.page.is_none());
+        lines.push_back(local(Delivery::Delivered));
+        assert!(old.lines[0].source == Source::LocalUnconfirmed);
+        assert!(old.lines[1].source == Source::Peer);
+        assert!(old.draft.as_str() == " draft ");
+        assert!(lines[0].snapshot().source == Source::LocalDelivered);
+    }
 
     #[test]
     fn interrupted_messages_preserve_submission_uncertainty_and_device_receipts() {

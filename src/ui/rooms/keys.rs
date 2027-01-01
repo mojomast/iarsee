@@ -25,6 +25,17 @@ pub(super) enum Target {
     Button(Action),
 }
 
+fn chat_pages(len: usize, page: usize) -> Vec<Target> {
+    let mut buttons = Vec::new();
+    if page > 0 {
+        buttons.push(Target::Button(Action::ChatPage(page - 1)));
+    }
+    if page + 1 < len.div_ceil(CHAT_PAGE) {
+        buttons.push(Target::Button(Action::ChatPage(page + 1)));
+    }
+    buttons
+}
+
 fn grid_step(action: Action, key: &str) -> Option<Action> {
     let (mut x, mut y, side) = match action {
         Action::Paint(x, y) => (x, y, 16),
@@ -105,6 +116,11 @@ impl Rooms {
     pub(super) fn focus_order(&self) -> Vec<Target> {
         use super::Action::*;
         use Target::{Button, Input};
+        if let Some((previous, page)) = self.previous_view() {
+            let mut order = chat_pages(previous.lines.len(), page);
+            order.push(Button(Cancel));
+            return order;
+        }
         match self.stage {
             Stage::Home if self.identity.busy().is_some() => vec![Button(Cancel)],
             Stage::Home if self.identity.background_notice().is_some() => {
@@ -113,15 +129,10 @@ impl Rooms {
             Stage::Home => match &self.identity.recovery {
                 Some(Recovery::Review(..)) => vec![Button(RevealCopy), Button(Cancel)],
                 Some(Recovery::Visible(_, content, page)) => {
-                    let mut order = Vec::new();
-                    if let Content::Chat(lines) = content {
-                        if *page > 0 {
-                            order.push(Button(ChatPage(page - 1)));
-                        }
-                        if page + 1 < lines.len().div_ceil(CHAT_PAGE) {
-                            order.push(Button(ChatPage(page + 1)));
-                        }
-                    }
+                    let mut order = match content {
+                        Content::Draft(_) => Vec::new(),
+                        Content::Chat(lines) => chat_pages(lines.len(), *page),
+                    };
                     order.extend([Button(DeleteCopy), Button(Cancel)]);
                     order
                 }
@@ -141,6 +152,20 @@ impl Rooms {
                     order
                 }
             },
+            Stage::Create if self.retry_peer.is_some() => vec![
+                Input(Field::Name),
+                Input(Field::Ip),
+                Input(Field::Card),
+                Button(ReviewGuest),
+                Button(Cancel),
+            ],
+            Stage::Join if self.retry_peer.is_some() => vec![
+                Button(CopyCard),
+                Input(Field::Name),
+                Input(Field::Invite),
+                Button(ReviewHost),
+                Button(Cancel),
+            ],
             Stage::Create => vec![
                 Button(Preset(PRESETS[0])),
                 Button(Preset(PRESETS[1])),
@@ -172,6 +197,9 @@ impl Rooms {
                 if let Some(panel) = self.apps.tab {
                     self.apps.append_focus_order(panel, &mut order);
                 } else {
+                    if self.previous.is_some() {
+                        order.push(Button(PreviousChat));
+                    }
                     order.extend([Input(Field::Message), Button(Send)]);
                     if self.identity.saved(&self.service) {
                         order.extend([Button(SaveDraft), Button(SaveChat)]);
@@ -187,6 +215,12 @@ impl Rooms {
                 let mut order = Vec::new();
                 if self.can_review_unconfirmed() {
                     order.push(Button(ReviewUnconfirmed));
+                }
+                if self.previous.is_some() {
+                    order.push(Button(PreviousChat));
+                }
+                if self.can_retry() {
+                    order.extend([Button(HostAgain), Button(JoinAgain)]);
                 }
                 if self.identity.saved(&self.service) {
                     order.extend([Button(SaveDraft), Button(SaveChat)]);
@@ -238,9 +272,20 @@ impl Iarsee {
         if let Target::Button(action) = target {
             use super::Action::*;
             let y = match action {
+                Cancel
+                    if self.rooms.retry_peer.is_some()
+                        && matches!(self.rooms.stage, Stage::Create | Stage::Join) =>
+                {
+                    Some(-self.dialog_scroll.max_offset().y)
+                }
+                ConfirmGuest | ConfirmHost | Edit | CopyInvite => {
+                    Some(-self.dialog_scroll.max_offset().y)
+                }
+                CopyCard => Some(px(0.)),
                 SaveDraft | SaveChat | SaveIdentity | RestoreIdentity | Recover(_) | RevealCopy
                 | DeleteCopy | ConfirmDeleteCopy => Some(-self.dialog_scroll.max_offset().y),
-                Create | Join | ChatPage(_) | ReviewUnconfirmed | Tab(_) => Some(px(0.)),
+                Create | Join | ChatPage(_) | ReviewUnconfirmed | PreviousChat | HostAgain
+                | JoinAgain | Tab(_) => Some(px(0.)),
                 _ => None,
             };
             if let Some(y) = y {
@@ -281,9 +326,8 @@ impl Iarsee {
             return;
         }
         let target = match (action, &self.rooms.stage) {
-            (Action::Create, Stage::Create) | (Action::Join, Stage::Join) => {
-                Some(Target::Input(Field::Name))
-            }
+            (Action::Create | Action::HostAgain, Stage::Create)
+            | (Action::Join | Action::JoinAgain, Stage::Join) => Some(Target::Input(Field::Name)),
             (Action::Edit, Stage::Create) => Some(Target::Input(Field::Card)),
             (Action::Edit, Stage::Join) => Some(Target::Input(Field::Invite)),
             (Action::Tab(tab), Stage::Chat(_)) => Some(Target::Button(Action::Tab(tab))),

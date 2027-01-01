@@ -95,10 +95,17 @@ and record the platform, build hash and outcome without credentials or chat text
 3. Confirm deletion of one copy. Restart and verify the other copy remains
    readable. Inspect the test profile, SQLite journals and IRC history for
    synthetic plaintext. Repeat in the opposite deletion order.
-4. Reconnect the test LAN, pair afresh and interrupt delivery. Compare abrupt
-   loss with an explicit Leave. Check that review never sends, and that a
-   newly paired session starts with no app permissions. Dispose of the test
-   accounts, credentials and profiles together.
+4. Reconnect the test LAN, pair afresh and approve Pixel Board on both ends.
+   Draw, leave a draft and interrupt delivery. Confirm both clients detect
+   the loss. Record detection time separately from pairing time. Cancel one
+   reconnect after creating an invitation. Verify the old draft remains and
+   an incorrect device card or stale original invitation fails review.
+5. Swap host and guest roles and [reconnect](GUIDE.md#reconnect-after-an-interruption).
+   Confirm the previous chat is read-only, its draft stays out of the new
+   composer and new receipts leave old labels unchanged. Verify that sharing
+   needs two new approvals and the board starts blank. Explicit Leave must
+   give no reconnect option. Dispose of the test accounts and profiles
+   together with their credentials.
 
 ### Extension boundaries
 

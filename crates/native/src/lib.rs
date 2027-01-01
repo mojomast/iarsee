@@ -3,6 +3,8 @@
 #![forbid(unsafe_code)]
 mod apps;
 mod retry;
+#[cfg(test)]
+mod retry_tests;
 use apps::{Apps, Command, Gate};
 pub use apps::{Panel, Snapshot};
 use iarsee_direct::{Device, Host, fingerprint, inspect, join};
