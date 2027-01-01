@@ -1,5 +1,7 @@
-use iarsee_direct::fingerprint;
-use iarsee_native::{Event, Panel, Service, SessionBinding, Snapshot, display_pin, inspect_card};
+use iarsee_direct::{Channel, Device, fingerprint, join};
+use iarsee_native::{
+    EndReason, Event, Panel, Service, SessionBinding, Snapshot, display_pin, inspect_card,
+};
 use sha2::{Digest, Sha256};
 use std::{
     io::{BufRead, BufReader, Write},
@@ -7,6 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
+    io::AsyncWriteExt,
     runtime::Handle,
     time::{sleep, timeout},
 };
@@ -45,8 +48,112 @@ async fn cancel_then_pair_reject_wrong_recipient_and_end() {
     assert!(matches!(next(&mut a).await,Event::Connected(n) if n=="b"));
     assert!(matches!(next(&mut b).await,Event::Connected(n) if n=="a"));
     a.leave();
-    assert!(matches!(next(&mut b).await, Event::Ended(reason) if reason.contains("left the room")));
+    assert!(a.poll().is_none());
+    assert!(matches!(
+        next(&mut b).await,
+        Event::Ended(EndReason::PeerLeft)
+    ));
     assert!(b.poll().is_none());
+}
+
+#[tokio::test]
+async fn setup_failure_preserves_the_direct_diagnostic() {
+    let mut host = Service::new(&Handle::current());
+    let guest = Device::generate().unwrap();
+    host.host("host", "192.0.2.1", &guest.card()).unwrap();
+    let Event::Ended(reason) = next(&mut host).await else {
+        panic!("expected setup failure");
+    };
+    let detail = "address must be private IPv4 or loopback";
+    assert_eq!(reason, EndReason::Setup(detail.into()));
+    assert_eq!(reason.to_string(), detail);
+    assert!(host.session_binding().is_none());
+    assert!(host.poll().is_none());
+}
+
+// Use a direct guest so dropping the stream cannot send a room Leave.
+async fn direct_guest() -> (Service, Channel) {
+    let mut host = Service::new(&Handle::current());
+    let guest = Device::generate().unwrap();
+    host.host("host", "127.0.0.1", &guest.card()).unwrap();
+    let Event::Invitation(invite) = next(&mut host).await else {
+        panic!("expected invitation");
+    };
+    let mut channel = join(&guest, &invite).await.unwrap();
+    let mut hello = Sha256::digest(invite.as_bytes())[..16].to_vec();
+    hello.extend_from_slice(b"guest");
+    channel.write_u32(hello.len() as u32).await.unwrap();
+    channel.write_all(&hello).await.unwrap();
+    channel.flush().await.unwrap();
+    assert!(matches!(next(&mut host).await, Event::Connected(_)));
+    (host, channel)
+}
+
+#[tokio::test]
+async fn peer_disappears_after_submission_without_acknowledging() {
+    let (mut host, guest) = direct_guest().await;
+    let id = host.send("unconfirmed").unwrap();
+    assert!(matches!(next(&mut host).await, Event::Submitted(i) if i == id));
+    drop(guest);
+    assert!(matches!(
+        next(&mut host).await,
+        Event::Ended(EndReason::Interrupted)
+    ));
+    assert!(host.session_binding().is_none());
+    assert!(host.send("offline").is_err());
+    assert!(host.poll().is_none());
+}
+
+#[tokio::test]
+async fn invalid_room_frame_ends_with_a_fixed_protocol_message() {
+    let (mut host, mut guest) = direct_guest().await;
+    let data = b"private invalid frame";
+    guest.write_u32(data.len() as u32).await.unwrap();
+    guest.write_all(data).await.unwrap();
+    guest.flush().await.unwrap();
+    let Event::Ended(reason) = next(&mut host).await else {
+        panic!("expected protocol failure");
+    };
+    assert_eq!(reason, EndReason::Protocol);
+    assert_eq!(
+        reason.to_string(),
+        "Room data was invalid or incompatible. Session closed."
+    );
+}
+
+#[tokio::test]
+async fn full_event_queue_preserves_the_terminal_limit_reason() {
+    let rt = Handle::current();
+    let (mut host, mut guest) = (Service::new(&rt), Service::new(&rt));
+    host.host("host", "127.0.0.1", &guest.card().unwrap())
+        .unwrap();
+    let Event::Invitation(invite) = next(&mut host).await else {
+        panic!("expected invitation");
+    };
+    guest.join("guest", &invite).unwrap();
+    assert!(matches!(next(&mut host).await, Event::Connected(_)));
+    assert!(matches!(next(&mut guest).await, Event::Connected(_)));
+
+    // Keep the guest's event queue full until the host observes the disconnect.
+    for _ in 0..128 {
+        let id = host.send("queued").unwrap();
+        assert!(matches!(next(&mut host).await, Event::Submitted(i) if i == id));
+        assert!(matches!(next(&mut host).await, Event::Acknowledged(i) if i == id));
+    }
+    host.send("overflow").unwrap();
+    assert!(matches!(next(&mut host).await, Event::Submitted(_)));
+    assert!(matches!(
+        next(&mut host).await,
+        Event::Ended(EndReason::Interrupted)
+    ));
+    for _ in 0..128 {
+        assert!(matches!(next(&mut guest).await, Event::Text(_)));
+    }
+    assert!(matches!(
+        next(&mut guest).await,
+        Event::Ended(EndReason::Limit)
+    ));
+    assert!(guest.poll().is_none());
 }
 
 #[tokio::test]
@@ -121,7 +228,10 @@ async fn binding_follows_polled_connection_and_changes_with_each_invitation() {
         };
         leaving.leave();
         assert!(leaving.session_binding().is_none());
-        assert!(matches!(next(remaining).await, Event::Ended(_)));
+        assert!(matches!(
+            next(remaining).await,
+            Event::Ended(EndReason::PeerLeft)
+        ));
         assert!(remaining.session_binding().is_none());
     }
 }

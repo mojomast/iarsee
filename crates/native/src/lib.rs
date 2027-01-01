@@ -9,6 +9,7 @@ use iarsee_room_core::{Action, Change, DeviceId, Effect, MAX_FRAME, Room, RoomId
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
+    fmt,
     net::Ipv4Addr,
     sync::{Arc, OnceLock},
     time::Duration,
@@ -28,6 +29,37 @@ const LIMIT: &str = "Room closed at its traffic or queue limit. Pair again to st
 const UNAVAILABLE: &str = "Cannot create a local device. No connection was made.";
 const IO_LIMIT: Duration = Duration::from_secs(10);
 
+/// Why a room worker ended. A local leave or cancellation drops the event sink.
+#[derive(Debug, PartialEq, Eq)]
+pub enum EndReason {
+    /// The connection or worker stopped without a confirmed Leave.
+    Interrupted,
+    /// The authenticated peer's Leave was applied by the room.
+    PeerLeft,
+    Protocol,
+    Limit,
+    /// A fixed diagnostic from direct transport setup.
+    Setup(String),
+}
+
+impl fmt::Display for EndReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Interrupted => LOST,
+            Self::PeerLeft => "Your guest or host left the room.",
+            Self::Protocol => INVALID,
+            Self::Limit => LIMIT,
+            Self::Setup(detail) => detail,
+        })
+    }
+}
+
+impl From<iarsee_direct::Error> for EndReason {
+    fn from(error: iarsee_direct::Error) -> Self {
+        Self::Setup(error.to_string())
+    }
+}
+
 pub enum Event {
     Apps(Box<Snapshot>),
     Invitation(String),
@@ -35,7 +67,7 @@ pub enum Event {
     Text(String),
     Submitted(u64),
     Acknowledged(u64),
-    Ended(String),
+    Ended(EndReason),
 }
 
 /// Identifies one authenticated session. A fresh invitation changes `room`
@@ -199,11 +231,9 @@ impl Service {
         let binding = Arc::new(OnceLock::new());
         let worker_binding = binding.clone();
         let task = self.runtime.spawn(async move {
-            let result = connect(setup, rx, &tx, worker_gate, &worker_binding).await;
-            let reason = result
-                .err()
-                .unwrap_or_else(|| "Your guest or host left the room.".into());
-            let _ = tx.send(Event::Ended(reason)).await;
+            if let Err(reason) = connect(setup, rx, &tx, worker_gate, &worker_binding).await {
+                let _ = tx.send(Event::Ended(reason)).await;
+            }
         });
         self.session = Some(Session {
             task,
@@ -254,7 +284,9 @@ impl Service {
                 Ok(Event::Apps(snapshot)) if !snapshot.current(&s.gate) => continue,
                 Ok(event) => break event,
                 Err(mpsc::error::TryRecvError::Empty) => return None,
-                Err(mpsc::error::TryRecvError::Disconnected) => break Event::Ended(LOST.into()),
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    break Event::Ended(EndReason::Interrupted);
+                }
             }
         };
         match event {
@@ -294,7 +326,7 @@ async fn connect(
     events: &Events,
     gate: Gate,
     binding: &OnceLock<SessionBinding>,
-) -> Result<(), String> {
+) -> Result<(), EndReason> {
     let Setup {
         device,
         remote,
@@ -303,76 +335,67 @@ async fn connect(
     } = setup;
     let (mut channel, invite, creator) = match start {
         Start::Create(ip, card) => {
-            let host = Host::bind(&device, ip, &card)
-                .await
-                .map_err(|e| e.to_string())?;
+            let host = Host::bind(&device, ip, &card).await?;
             let invite = host.invitation();
             events
                 .try_send(Event::Invitation(invite.clone()))
-                .map_err(|_| LIMIT)?;
-            (
-                host.accept().await.map_err(|e| e.to_string())?,
-                invite,
-                true,
-            )
+                .map_err(|_| EndReason::Limit)?;
+            (host.accept().await?, invite, true)
         }
-        Start::Join(invite) => (
-            join(&device, &invite).await.map_err(|e| e.to_string())?,
-            invite,
-            false,
-        ),
+        Start::Join(invite) => (join(&device, &invite).await?, invite, false),
     };
     // Bind the transcript to the exact reviewed one-time invitation.
     let digest: [u8; 32] = Sha256::digest(invite.as_bytes()).into();
     let id = RoomId(digest[..16].try_into().unwrap());
     let local_pin = device.fingerprint();
     let source = DeviceId(remote);
-    let room = Room::open(id, DeviceId(local_pin), source, creator).map_err(|_| INVALID)?;
+    let room =
+        Room::open(id, DeviceId(local_pin), source, creator).map_err(|_| EndReason::Protocol)?;
     let mut hello = Vec::from(id.0);
     hello.extend_from_slice(name.as_bytes());
     write(&mut channel, &hello).await?;
     let peer = timeout(IO_LIMIT, read(&mut channel))
         .await
-        .map_err(|_| LOST)??;
+        .map_err(|_| EndReason::Interrupted)??;
     let name = peer
         .strip_prefix(&id.0)
         .and_then(|bytes| std::str::from_utf8(bytes).ok())
         .filter(|s| printable(s, 64))
-        .ok_or(INVALID)?;
+        .ok_or(EndReason::Protocol)?;
     binding
         .set(SessionBinding {
             room: digest,
             local_pin,
             peer_pin: remote,
         })
-        .map_err(|_| INVALID)?;
+        .map_err(|_| EndReason::Protocol)?;
     events
         .try_send(Event::Connected(name.to_owned()))
-        .map_err(|_| LIMIT)?;
+        .map_err(|_| EndReason::Limit)?;
     let apps = Apps::new(id, local_pin, remote, creator, gate);
-    run(channel, room, source, commands, events, apps)
-        .await
-        .map_err(String::from)
+    run(channel, room, source, commands, events, apps).await
 }
 
-async fn write(w: &mut (impl AsyncWrite + Unpin), frame: &[u8]) -> Result<(), &'static str> {
+async fn write(w: &mut (impl AsyncWrite + Unpin), frame: &[u8]) -> Result<(), EndReason> {
     timeout(IO_LIMIT, async {
         w.write_u32(frame.len() as u32).await?;
         w.write_all(frame).await?;
         w.flush().await
     })
     .await
-    .map_err(|_| LOST)?
-    .map_err(|_| LOST)
+    .map_err(|_| EndReason::Interrupted)?
+    .map_err(|_| EndReason::Interrupted)
 }
 
-async fn read(r: &mut (impl AsyncRead + Unpin)) -> Result<Vec<u8>, &'static str> {
-    let n = r.read_u32().await.map_err(|_| LOST)? as usize;
+async fn read(r: &mut (impl AsyncRead + Unpin)) -> Result<Vec<u8>, EndReason> {
+    let n = r.read_u32().await.map_err(|_| EndReason::Interrupted)? as usize;
     if n > MAX_FRAME {
-        return Err(INVALID);
+        return Err(EndReason::Protocol);
     }
     let mut bytes = vec![0; n];
-    r.read_exact(&mut bytes).await.map_err(|_| LOST)?;
+    r.read_exact(&mut bytes)
+        .await
+        .map_err(|_| EndReason::Interrupted)?;
     Ok(bytes)
 }
 
@@ -383,7 +406,8 @@ async fn run(
     mut commands: Commands,
     events: &Events,
     mut apps: Apps,
-) -> Result<(), &'static str> {
+) -> Result<(), EndReason> {
+    use EndReason::{Interrupted, Limit, Protocol};
     let (mut reader, mut writer) = tokio::io::split(channel);
     let mut pending = BTreeMap::new();
     let period = Duration::from_secs(5);
@@ -409,27 +433,27 @@ async fn run(
                     }
                     return Ok(());
                 }
-                value=&mut frame=>break value.map_err(|_|LOST)??,
+                value=&mut frame=>break value.map_err(|_|Interrupted)??,
                 cmd=commands.recv(), if room.unacknowledged()<iarsee_room_core::WINDOW=>{
                     match cmd {
                         None=>return Ok(()),
                         Some(Command::Text(id,text))=>{
-                            let (sent,bytes)=room.local(Action::Message(text)).map_err(|_|LIMIT)?;
+                            let (sent,bytes)=room.local(Action::Message(text)).map_err(|_|Limit)?;
                             write(&mut writer,&bytes).await?;
                             pending.insert(sent.1,id);
-                            events.try_send(Event::Submitted(id)).map_err(|_|LIMIT)?;
+                            events.try_send(Event::Submitted(id)).map_err(|_|Limit)?;
                         }
                         Some(cmd)=>{
-                            if let Some(op)=apps.local(cmd)? {
-                                let (_,bytes)=room.application(op).map_err(|_|LIMIT)?;
+                            if let Some(op)=apps.local(cmd).map_err(|_|Protocol)? {
+                                let (_,bytes)=room.application(op).map_err(|_|Limit)?;
                                 write(&mut writer,&bytes).await?;
-                                apps.notify(events)?;
+                                apps.notify(events).map_err(|_|Limit)?;
                             }
                         }
                     }
                 }
                 _=beat.tick()=>{
-                    if attempts>=3{return Err(LOST);}
+                    if attempts>=3{return Err(Interrupted);}
                     if room.unacknowledged()>0{
                         attempts+=1;
                     }
@@ -444,41 +468,41 @@ async fn run(
             last = Instant::now();
         }
         if budget == 0 {
-            return Err(LIMIT);
+            return Err(Limit);
         }
         budget -= 1;
         if data.is_empty() {
             continue;
         }
-        let update = room.receive(source, &data).map_err(|_| INVALID)?;
+        let update = room.receive(source, &data).map_err(|_| Protocol)?;
         match update.effect {
             Effect::Applied(_, Change::Text(text)) => {
-                events.try_send(Event::Text(text)).map_err(|_| LIMIT)?
+                events.try_send(Event::Text(text)).map_err(|_| Limit)?
             }
             Effect::Applied(_, Change::Left) => {
                 for reply in update.replies {
                     let _ = write(&mut writer, &reply).await;
                 }
-                return Ok(());
+                return Err(EndReason::PeerLeft);
             }
             Effect::Applied(_, Change::App(op)) => {
-                apps.remote(op)?;
-                apps.notify(events)?;
+                apps.remote(op).map_err(|_| Protocol)?;
+                apps.notify(events).map_err(|_| Limit)?;
             }
-            Effect::Applied(_, _) => return Err(INVALID),
+            Effect::Applied(_, _) => return Err(Protocol),
             Effect::Acknowledged(ids) => {
                 attempts = 0;
                 for seq in ids {
                     if let Some(id) = pending.remove(&seq) {
                         events
                             .try_send(Event::Acknowledged(id))
-                            .map_err(|_| LIMIT)?;
+                            .map_err(|_| Limit)?;
                     }
                 }
             }
             // Direct TLS is ordered. A gap here indicates a protocol failure;
             // retransmission windows are for transports that can reorder.
-            Effect::Replay | Effect::Gap => return Err("Incomplete synchronization. Pair again."),
+            Effect::Replay | Effect::Gap => return Err(Protocol),
             Effect::Duplicate => {}
         }
         for reply in update.replies {
