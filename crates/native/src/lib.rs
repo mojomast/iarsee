@@ -1,6 +1,9 @@
 //! Private rooms have a dedicated queue, channel and event sink. This crate
 //! has no dependency on the desktop, Lab, IRC, log store or plugin workers.
 #![forbid(unsafe_code)]
+mod apps;
+use apps::{Apps, Command, Gate};
+pub use apps::{Panel, Snapshot};
 use iarsee_direct::{Device, Host, fingerprint, inspect, join};
 use iarsee_room_core::{Action, Change, DeviceId, Effect, MAX_FRAME, Room, RoomId, printable};
 use sha2::{Digest, Sha256};
@@ -20,6 +23,7 @@ const UNAVAILABLE: &str = "Cannot create a local device. No connection was made.
 const IO_LIMIT: Duration = Duration::from_secs(10);
 
 pub enum Event {
+    Apps(Box<Snapshot>),
     Invitation(String),
     Connected(String),
     Text(String),
@@ -31,7 +35,9 @@ pub enum Event {
 struct Session {
     task: JoinHandle<()>,
     events: mpsc::Receiver<Event>,
-    commands: mpsc::Sender<(u64, String)>,
+    commands: mpsc::Sender<Command>,
+    gate: Gate,
+    displayed: [Option<[u8; 16]>; 2],
     next: u64,
     connected: bool,
 }
@@ -70,6 +76,19 @@ pub fn inspect_invite(invite: &str) -> Result<String, String> {
 }
 
 impl Service {
+    pub fn save_device(&self) -> Result<zeroize::Zeroizing<Vec<u8>>, String> {
+        if self.session.is_some() {
+            return Err("Leave the room first.".into());
+        }
+        Ok(self.device.as_ref().ok_or(UNAVAILABLE)?.export())
+    }
+    pub fn restore_device(&mut self, bytes: &[u8]) -> Result<(), String> {
+        if self.session.is_some() {
+            return Err("Leave the room first.".into());
+        }
+        self.device = Some(Device::restore(bytes).map_err(|e| e.to_string())?);
+        Ok(())
+    }
     pub fn new(runtime: &Handle) -> Self {
         Self {
             runtime: runtime.clone(),
@@ -117,8 +136,10 @@ impl Service {
         let name = name.to_owned();
         let (commands, rx) = mpsc::channel(32);
         let (tx, events) = mpsc::channel(128);
+        let gate = Gate::default();
+        let worker_gate = gate.clone();
         let task = self.runtime.spawn(async move {
-            let result = connect(device, remote, start, name, rx, &tx).await;
+            let result = connect(device, remote, start, name, rx, &tx, worker_gate).await;
             let reason = result
                 .err()
                 .unwrap_or_else(|| "Your guest or host left the room.".into());
@@ -128,6 +149,8 @@ impl Service {
             task,
             events,
             commands,
+            gate,
+            displayed: [None; 2],
             next: 1,
             connected: false,
         });
@@ -139,7 +162,9 @@ impl Service {
         }
         let s = self.session.as_mut().filter(|s| s.connected).ok_or(LOST)?;
         let id = s.next;
-        s.commands.try_send((id, text.into())).map_err(|_| BUSY)?;
+        s.commands
+            .try_send(Command::Text(id, text.into()))
+            .map_err(|_| BUSY)?;
         s.next += 1;
         Ok(id)
     }
@@ -154,6 +179,7 @@ impl Service {
             Err(mpsc::error::TryRecvError::Disconnected) => Event::Ended(LOST.into()),
         };
         match event {
+            Event::Apps(ref snapshot) => s.displayed = snapshot.instances,
             Event::Connected(_) => s.connected = true,
             Event::Ended(_) => self.leave(),
             _ => {}
@@ -162,7 +188,7 @@ impl Service {
     }
 }
 
-type Commands = mpsc::Receiver<(u64, String)>;
+type Commands = mpsc::Receiver<Command>;
 type Events = mpsc::Sender<Event>;
 async fn connect(
     device: Device,
@@ -171,6 +197,7 @@ async fn connect(
     name: String,
     commands: Commands,
     events: &Events,
+    gate: Gate,
 ) -> Result<(), String> {
     let (mut channel, invite, creator) = match start {
         Start::Create(ip, card) => {
@@ -212,7 +239,8 @@ async fn connect(
     events
         .try_send(Event::Connected(name.to_owned()))
         .map_err(|_| BUSY)?;
-    run(channel, room, source, commands, events)
+    let apps = Apps::new(id, device.fingerprint(), remote, creator, gate);
+    run(channel, room, source, commands, events, apps)
         .await
         .map_err(String::from)
 }
@@ -244,6 +272,7 @@ async fn run(
     source: DeviceId,
     mut commands: Commands,
     events: &Events,
+    mut apps: Apps,
 ) -> Result<(), &'static str> {
     let (mut reader, mut writer) = tokio::io::split(channel);
     let mut pending = BTreeMap::new();
@@ -260,20 +289,31 @@ async fn run(
             tokio::select! {
                 value=&mut frame=>break value.map_err(|_|LOST)??,
                 cmd=commands.recv(), if room.unacknowledged()<iarsee_room_core::WINDOW=>{
-                    let Some((id,text))=cmd else {return Ok(());};
-                    let (sent,bytes)=room.local(Action::Message(text)).map_err(|_|BUSY)?;
-                    write(&mut writer,&bytes).await?;
-                    pending.insert(sent.1,id);
-                    events.try_send(Event::Submitted(id)).map_err(|_|BUSY)?;
+                    match cmd {
+                        None=>return Ok(()),
+                        Some(Command::Text(id,text))=>{
+                            let (sent,bytes)=room.local(Action::Message(text)).map_err(|_|BUSY)?;
+                            write(&mut writer,&bytes).await?;
+                            pending.insert(sent.1,id);
+                            events.try_send(Event::Submitted(id)).map_err(|_|BUSY)?;
+                        }
+                        Some(cmd)=>{
+                            if let Some(op)=apps.local(cmd)? {
+                                let (_,bytes)=room.application(op).map_err(|_|BUSY)?;
+                                write(&mut writer,&bytes).await?;
+                            }
+                            apps.notify(events)?;
+                        }
+                    }
                 }
                 _=beat.tick()=>{
                     if attempts>=3{return Err(LOST);}
-                    if let Some(bytes)=room.retry(){
+                    if room.unacknowledged()>0{
                         attempts+=1;
-                        write(&mut writer,bytes).await?;
-                    }else{
-                        write(&mut writer,&[]).await?;
                     }
+                    // TCP handles retransmission. Replaying an application
+                    // frame here could outlive its permission.
+                    write(&mut writer,&[]).await?;
                 }
             }
         };
@@ -294,6 +334,10 @@ async fn run(
                 events.try_send(Event::Text(text)).map_err(|_| BUSY)?
             }
             Effect::Applied(_, Change::Left) => return Ok(()),
+            Effect::Applied(_, Change::App(op)) => {
+                apps.remote(op)?;
+                apps.notify(events)?;
+            }
             Effect::Applied(_, _) => return Err(INVALID),
             Effect::Acknowledged(ids) => {
                 attempts = 0;

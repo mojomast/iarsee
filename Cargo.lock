@@ -3864,6 +3864,7 @@ dependencies = [
  "gpui-kit",
  "hex",
  "iarsee-native",
+ "iarsee-private-store",
  "iarsee-sdk",
  "image",
  "libc",
@@ -3911,10 +3912,25 @@ name = "iarsee-native"
 version = "0.2.0"
 dependencies = [
  "iarsee-direct",
+ "iarsee-room-apps",
  "iarsee-room-core",
  "sha2 0.10.9",
  "tokio",
+ "zeroize",
 ]
+
+[[package]]
+name = "iarsee-private-store"
+version = "0.1.0"
+dependencies = [
+ "ring",
+ "rusqlite",
+ "zeroize",
+]
+
+[[package]]
+name = "iarsee-room-apps"
+version = "0.1.0"
 
 [[package]]
 name = "iarsee-room-core"

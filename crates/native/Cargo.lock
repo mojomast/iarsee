@@ -262,10 +262,16 @@ name = "iarsee-native"
 version = "0.2.0"
 dependencies = [
  "iarsee-direct",
+ "iarsee-room-apps",
  "iarsee-room-core",
  "sha2",
  "tokio",
+ "zeroize",
 ]
+
+[[package]]
+name = "iarsee-room-apps"
+version = "0.1.0"
 
 [[package]]
 name = "iarsee-room-core"

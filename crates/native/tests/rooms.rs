@@ -1,4 +1,4 @@
-use iarsee_native::{Event, Service};
+use iarsee_native::{Event, Panel, Service, Snapshot};
 use std::{
     io::{BufRead, BufReader, Write},
     process::{Command, Stdio},
@@ -74,7 +74,8 @@ async fn two_process_room() {
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    let card = BufReader::new(guest.stdout.take().unwrap())
+    let mut output = BufReader::new(guest.stdout.take().unwrap());
+    let card = (&mut output)
         .lines()
         .map_while(Result::ok)
         .find_map(|s| s.split_once("CARD:").map(|(_, card)| card.to_owned()))
@@ -99,4 +100,67 @@ async fn two_process_room() {
     assert!(matches!(next(&mut host).await,Event::Text(t) if t=="reply"));
     assert!(matches!(next(&mut host).await, Event::Ended(_)));
     assert!(guest.wait().unwrap().success());
+}
+
+async fn snapshot(s: &mut Service) -> Box<Snapshot> {
+    match next(s).await {
+        Event::Apps(snapshot) => snapshot,
+        Event::Ended(reason) => panic!("unexpected end: {reason}"),
+        _ => panic!("expected app state"),
+    }
+}
+
+#[tokio::test]
+async fn encrypted_apps_require_both_grants_and_clear_on_revoke() {
+    let rt = Handle::current();
+    let (mut a, mut b) = (Service::new(&rt), Service::new(&rt));
+    let saved = a.save_device().unwrap();
+    let original = a.card().unwrap();
+    a = Service::new(&rt);
+    a.restore_device(&saved).unwrap();
+    assert_eq!(original, a.card().unwrap());
+    a.host("a", "127.0.0.1", &b.card().unwrap()).unwrap();
+    let Event::Invitation(inv) = next(&mut a).await else {
+        panic!("missing invitation")
+    };
+    b.join("b", &inv).unwrap();
+    assert!(matches!(next(&mut a).await, Event::Connected(_)));
+    assert!(matches!(next(&mut b).await, Event::Connected(_)));
+    assert!(a.restore_device(&saved).is_err());
+    assert!(a.paint(1, 2, 3).is_err());
+    a.allow(Panel::Board, true).unwrap();
+    assert!(snapshot(&mut a).await.board.is_none());
+    assert!(!snapshot(&mut b).await.board_allowed);
+    b.allow(Panel::Board, true).unwrap();
+    for device in [&mut a, &mut b] {
+        assert!(snapshot(device).await.board.is_some());
+        assert!(device.item(0, "denied", false).is_err());
+    }
+    let start = Instant::now();
+    a.paint(0, 0, 7).unwrap();
+    b.paint(0, 0, 9).unwrap();
+    let mut states = Vec::new();
+    for device in [&mut a, &mut b] {
+        snapshot(device).await;
+        states.push(snapshot(device).await.board.unwrap());
+    }
+    assert_eq!(states[0], states[1]);
+    assert!(matches!(states[0][0], 7 | 9));
+    eprintln!("concurrent pixel convergence {:?}", start.elapsed());
+    b.allow(Panel::Board, false).unwrap();
+    for device in [&mut a, &mut b] {
+        assert!(snapshot(device).await.board.is_none());
+        assert!(device.paint(0, 0, 8).is_err());
+    }
+    a.allow(Panel::List, true).unwrap();
+    snapshot(&mut a).await;
+    snapshot(&mut b).await;
+    b.allow(Panel::List, true).unwrap();
+    snapshot(&mut a).await;
+    snapshot(&mut b).await;
+    a.item(0, "first", true).unwrap();
+    assert_eq!(
+        snapshot(&mut b).await.list.unwrap()[0],
+        Some(("first".into(), true))
+    );
 }

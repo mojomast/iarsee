@@ -89,46 +89,66 @@ impl Iarsee {
             Stage::Connecting => panel.child(note("Connecting to the verified host…")),
             Stage::Chat(peer) => panel
                 .child(tag(format!("Connected to {peer}"), t.accent))
-                .child(
-                    col()
-                        .id("native-room-messages")
-                        .flex_none()
-                        .h(px(178.))
-                        .overflow_y_scroll()
-                        .bg(rgb(t.bg))
-                        .p_2()
-                        .gap_2()
-                        .when(rooms.lines.is_empty(), |messages| {
-                            messages.child(note("No messages yet. Chat is cleared when this room ends."))
-                        })
-                        .children(rooms.lines.iter().rev().map(|line| {
-                            let (sender, detail) = match &line.source {
-                                LineSource::Peer => (peer.as_str(), None),
-                                LineSource::Local { delivery, .. } => (
-                                    "You",
-                                    Some(match delivery {
-                                        Delivery::Queued => "Queued",
-                                        Delivery::Sent => "Sent",
-                                        Delivery::Delivered => "Delivered to device",
-                                    }),
-                                ),
-                            };
-                            col()
-                                .flex_none()
-                                .gap_1()
-                                .child(
-                                    row()
-                                        .justify_between()
-                                        .gap_2()
-                                        .child(tag(sender.to_owned(), t.secondary).truncate())
-                                        .children(detail.map(note)),
-                                )
-                                .child(div().child(line.text.clone()))
-                        })),
-                )
-                .child(self.panel_field("Message", Some("Newest first · Enter to send"), &rooms.message))
-                .child(button("Send", Action::Send, true)),
+                .child(self.room_tabs(cx))
+                .child(match rooms.apps.tab {
+                    Some(app) => self.room_app(app, cx),
+                    None => self.room_chat(peer, cx),
+                }),
         }
+    }
+
+    fn room_chat(&self, peer: &str, cx: &Context<Self>) -> Div {
+        let rooms = &self.rooms;
+        let t = &self.ws.theme;
+        col()
+            .gap_2()
+            .child(
+                col()
+                    .id("native-room-messages")
+                    .flex_none()
+                    .h(px(178.))
+                    .overflow_y_scroll()
+                    .bg(rgb(t.bg))
+                    .p_2()
+                    .gap_2()
+                    .when(rooms.lines.is_empty(), |messages| {
+                        messages.child(
+                            self.panel_note(
+                                "No messages yet. Chat is cleared when this room ends.",
+                            ),
+                        )
+                    })
+                    .children(rooms.lines.iter().rev().map(|line| {
+                        let (sender, detail) = match &line.source {
+                            LineSource::Peer => (peer, None),
+                            LineSource::Local { delivery, .. } => (
+                                "You",
+                                Some(match delivery {
+                                    Delivery::Queued => "Queued",
+                                    Delivery::Sent => "Sent",
+                                    Delivery::Delivered => "Delivered to device",
+                                }),
+                            ),
+                        };
+                        col()
+                            .flex_none()
+                            .gap_1()
+                            .child(
+                                row()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(tag(sender.to_owned(), t.secondary).truncate())
+                                    .children(detail.map(|text| self.panel_note(text))),
+                            )
+                            .child(div().child(line.text.clone()))
+                    })),
+            )
+            .child(self.panel_field(
+                "Message",
+                Some("Newest first · Enter to send"),
+                &rooms.message,
+            ))
+            .child(self.panel_action("Send", Choice::Room(Action::Send), true, cx))
     }
 
     pub(in crate::ui) fn room_footer(&self, cx: &Context<Self>) -> AnyElement {

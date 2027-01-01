@@ -1,8 +1,9 @@
 //! Native LAN rooms have their own inputs and transient state.
 use super::*;
-use crate::native::{Event, Service, inspect_card, inspect_invite};
+use crate::native::{Event, Panel, Service, inspect_card, inspect_invite};
 use std::{collections::VecDeque, net::Ipv4Addr};
 
+mod apps;
 mod view;
 
 #[derive(Clone, Copy)]
@@ -18,6 +19,13 @@ pub(super) enum Action {
     Edit,
     CopyInvite,
     Send,
+    Tab(Option<Panel>),
+    Allow(Panel, bool),
+    SelectColor(u8),
+    Paint(u8, u8),
+    AddItem,
+    ToggleItem(u8),
+    ClearItem(u8),
     Cancel,
     Leave,
 }
@@ -77,6 +85,7 @@ pub(super) struct Rooms {
     card: Entity<InputState>,
     invite: Entity<InputState>,
     message: Entity<InputState>,
+    apps: apps::Apps,
     lines: VecDeque<RoomLine>,
     status: Option<String>,
 }
@@ -92,6 +101,7 @@ impl Rooms {
             if matches!(event, InputEvent::PressEnter { .. })
                 && this.overlay == Some(Overlay::Rooms)
                 && matches!(this.rooms.stage, Stage::Chat(_))
+                && this.rooms.apps.tab.is_none()
             {
                 this.room_action(Action::Send, window, cx);
             }
@@ -105,6 +115,7 @@ impl Rooms {
             card: cx.new(|cx| InputState::new(window, cx)),
             invite: cx.new(|cx| InputState::new(window, cx).masked(true)),
             message,
+            apps: apps::Apps::new(window, cx),
             lines: VecDeque::new(),
             status: None,
         }
@@ -130,6 +141,7 @@ impl Rooms {
         self.stage = Stage::Home;
         self.lines.clear();
         self.status = None;
+        self.apps.reset(window, cx);
         self.clear_inputs(window, cx);
     }
 
@@ -235,7 +247,7 @@ impl Rooms {
                 cx.write_to_clipboard(ClipboardItem::new_string(invite.clone()));
                 self.status = Some("Invitation copied. Share it privately with your guest.".into());
             }
-            (Action::Send, Stage::Chat(_)) => {
+            (Action::Send, Stage::Chat(_)) if self.apps.tab.is_none() => {
                 let text = self.message.read(cx).value().trim().to_owned();
                 if !text.is_empty() {
                     let id = self.service.send(&text)?;
@@ -252,6 +264,16 @@ impl Rooms {
                     });
                 }
             }
+            (
+                Action::Tab(_)
+                | Action::Allow(..)
+                | Action::SelectColor(_)
+                | Action::Paint(..)
+                | Action::AddItem
+                | Action::ToggleItem(_)
+                | Action::ClearItem(_),
+                Stage::Chat(_),
+            ) => self.apps.action(action, &mut self.service, window, cx)?,
             (Action::Cancel, Stage::Home | Stage::Chat(_)) => {}
             (Action::Cancel, _) => {
                 self.hide(window, cx);
@@ -303,6 +325,9 @@ impl Iarsee {
                 (Event::Submitted(id), Stage::Chat(_)) => rooms.delivery(id, Delivery::Sent),
                 (Event::Acknowledged(id), Stage::Chat(_)) => {
                     rooms.delivery(id, Delivery::Delivered)
+                }
+                (Event::Apps(snapshot), Stage::Chat(_)) => {
+                    rooms.apps.apply(*snapshot, window, cx);
                 }
                 (Event::Ended(reason), stage) if stage.active() => {
                     rooms.reset(window, cx);
