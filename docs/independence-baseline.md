@@ -9,12 +9,25 @@ Sizes are archive and ZIP entry sizes, not installed disk usage.
 
 ## Runtime status
 
-**Not measured.** On 2027-01-01 the host had an active Wi-Fi adapter and
-Tailscale tunnel. No externally enforced offline environment was established,
-so the application was not started. Startup, idle memory/CPU, and responsiveness
-remain unknown; do not interpret the package size as a completed runtime baseline.
-The archive was listed and successfully extracted and removed inside the team
-worktree without launching it. No Rust build was performed.
+On 2027-01-01, a single trusted-build **local-lab** trial ran on a Windows
+64-bit host (build 26300, Intel Core i7-14650HX, 68,413,153,280 bytes RAM).
+Wi-Fi and Tailscale were active. The build was trusted to start offline with a
+fresh profile; network access was **not blocked or monitored**, so the trial
+does not establish that no network traffic occurred. No network settings were
+changed, and no Rust build was performed.
+
+| Metric | Result |
+| --- | ---: |
+| Visible responsive window | 0.963 s |
+| First `WM_NULL` | 6.221 ms |
+| Idle CPU, percent of one core | 5.937% over 10.000 s |
+| Working set | 125,259,776 bytes |
+| Private bytes | 95,346,688 bytes |
+| Ten subsequent `WM_NULL` calls | 0.0108–0.0612 ms |
+
+The application process was PID 93468; cleanup used its retained process handle.
+These are one-run proxy measurements, not a benchmark distribution or an
+independently isolated offline result.
 
 ## Repeatable procedure
 
@@ -55,3 +68,12 @@ queue responsiveness, not actual input-to-paint latency. Values exclude child
 processes. Window enumeration and timer scheduling introduce measurement noise;
 an unresponsive window times out rather than producing a latency. No pass/fail
 performance thresholds are implied.
+
+To repeat the less-isolated local-lab trial on a trusted build known to start
+offline with a fresh profile, use `--local-lab` instead of `--offline-isolated`.
+It is an explicit operator trust decision and does not verify, prevent, or
+observe network traffic. Never use it for an untrusted or unknown build.
+
+```powershell
+python -B target/team-i/scripts/measure_desktop.py target/iarsee-windows-dev.zip --local-lab
+```

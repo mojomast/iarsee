@@ -29,6 +29,11 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.2.0">
+      <description>
+        <p>Independence continues the native desktop, catalog, and Tailcat experience.</p>
+      </description>
+    </release>
     <release version="0.1.4" date="2026-12-31">
       <description>
         <p>Ritz adds a seventh theme alongside the Vermont catalog and Contacts features.</p>

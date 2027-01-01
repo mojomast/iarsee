@@ -3,8 +3,8 @@
 1 ICON "assets/iarsee.ico"
 
 1 VERSIONINFO
-FILEVERSION 0,1,4,0
-PRODUCTVERSION 0,1,4,0
+FILEVERSION 0,2,0,0
+PRODUCTVERSION 0,2,0,0
 FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
 FILEFLAGS 0
 FILEOS VOS_NT_WINDOWS32
@@ -14,12 +14,12 @@ BEGIN
     BEGIN
         BLOCK "040904B0"
         BEGIN
-            VALUE "Comments", "Ritz"
+            VALUE "Comments", "Independence"
             VALUE "FileDescription", "iarsee"
-            VALUE "FileVersion", "0.1.4"
+            VALUE "FileVersion", "0.2.0"
             VALUE "OriginalFilename", "iarsee.exe"
             VALUE "ProductName", "iarsee"
-            VALUE "ProductVersion", "0.1.4"
+            VALUE "ProductVersion", "0.2.0"
         END
     END
     BLOCK "VarFileInfo"

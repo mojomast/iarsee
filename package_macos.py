@@ -11,10 +11,10 @@ import sys
 import tempfile
 import tomllib
 
-VERSION = "0.1.4"
-BUILD_VERSION = "0.1.4"
-CODENAME = "Ritz"
-CODENAME_SLUG = "Ritz"
+VERSION = "0.2.0"
+BUILD_VERSION = "0.2.0"
+CODENAME = "Independence"
+CODENAME_SLUG = "Independence"
 BUNDLE_ID = "com.mojomast.iarsee"
 BASE_NAME = f"iarsee-{VERSION}-{CODENAME_SLUG}-macos"
 

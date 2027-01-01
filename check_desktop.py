@@ -140,7 +140,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("platform", choices=("linux", "macos"))
     parser.add_argument("root", type=Path, help="Linux prefix containing bin/ and share/, or .app")
-    parser.add_argument("--version", default="0.1.4", help="expected release version (default: 0.1.4)")
+    parser.add_argument("--version", default="0.2.0", help="expected release version (default: 0.2.0)")
     args = parser.parse_args()
     try:
         errors = check(args.root, args.platform, args.version)

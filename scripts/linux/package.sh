@@ -4,8 +4,8 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT"
 
-VERSION="0.1.4"
-CODENAME="Ritz"
+VERSION="0.2.0"
+CODENAME="Independence"
 DEB_VERSION="${VERSION}-1"
 ARCH="$(uname -m)"
 DEB_ARCH="$(dpkg --print-architecture)"

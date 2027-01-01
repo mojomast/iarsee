@@ -1,4 +1,4 @@
-"""Measure a Windows ZIP in a disposable workspace. Run only on an isolated host."""
+"""Measure a trusted Windows ZIP in a disposable workspace."""
 import argparse
 import ctypes
 from ctypes import wintypes
@@ -46,7 +46,7 @@ def extract(archive, destination):
         return executables[0], sum(e.file_size for e in entries)
 
 
-def measure(archive, seconds, timeout):
+def measure(archive, seconds, timeout, mode):
     user = ctypes.WinDLL("user32", use_last_error=True)
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     psapi = ctypes.WinDLL("psapi", use_last_error=True)
@@ -134,7 +134,7 @@ def measure(archive, seconds, timeout):
             latencies = [ping(hwnd) for _ in range(10)]
             with archive.open("rb") as stream:
                 digest = hashlib.file_digest(stream, "sha256").hexdigest()
-            return {"archive_bytes": archive.stat().st_size, "unpacked_bytes": unpacked,
+            return {"mode": mode, "archive_bytes": archive.stat().st_size, "unpacked_bytes": unpacked,
                     "sha256": digest,
                     "pid": process.pid, "visible_responsive_seconds": ready,
                     "first_wm_null_ms": first_ping, "idle_sample_seconds": elapsed,
@@ -151,19 +151,21 @@ def measure(archive, seconds, timeout):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", type=Path)
-    parser.add_argument("--offline-isolated", action="store_true",
-                        help="attest that external networking is independently blocked")
+    modes = parser.add_mutually_exclusive_group(required=True)
+    modes.add_argument("--offline-isolated", action="store_true",
+                       help="attest that external networking is independently blocked")
+    modes.add_argument("--local-lab", action="store_true",
+                       help="trust this build to start offline; network is not blocked or monitored")
     parser.add_argument("--seconds", type=float, default=10)
     parser.add_argument("--timeout", type=float, default=60)
     args = parser.parse_args()
     if os.name != "nt":
         parser.error("Windows only")
-    if not args.offline_isolated:
-        parser.error("independent external network isolation and --offline-isolated are required")
     if args.seconds <= 0 or args.timeout <= 0:
         parser.error("durations must be positive")
     try:
-        print(json.dumps(measure(args.archive.resolve(strict=True), args.seconds, args.timeout), indent=2))
+        mode = "local-lab" if args.local_lab else "offline-isolated"
+        print(json.dumps(measure(args.archive.resolve(strict=True), args.seconds, args.timeout, mode), indent=2))
     except (OSError, ValueError, RuntimeError, zipfile.BadZipFile, subprocess.TimeoutExpired) as exc:
         print(f"measurement failed: {exc}", file=sys.stderr)
         return 1

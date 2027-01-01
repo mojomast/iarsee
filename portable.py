@@ -6,7 +6,7 @@ import subprocess
 from zipfile import ZipFile, ZIP_DEFLATED
 
 
-NAME = "iarsee-0.1.4-Ritz-Windows-x64"
+NAME = "iarsee-0.2.0-Independence-Windows-x64"
 
 
 def files():

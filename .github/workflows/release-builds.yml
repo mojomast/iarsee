@@ -1,4 +1,4 @@
-name: Ritz release candidates
+name: Independence release candidates
 
 on:
   push:
@@ -51,13 +51,13 @@ jobs:
           cargo about generate --frozen --fail -c about.toml -m sdk/Cargo.toml -o target/SDK-NOTICES.txt notices.hbs
           cargo about generate --frozen --fail -c about.toml -m sdk/beacon/Cargo.toml -o target/BEACON-NOTICES.txt notices.hbs
           python portable.py
-          python -B verify_portable.py iarsee-0.1.4-Ritz-Windows-x64.zip
+          python -B verify_portable.py iarsee-0.2.0-Independence-Windows-x64.zip
       - uses: actions/upload-artifact@v4
         with:
-          name: iarsee-0.1.4-Ritz-Windows-x64
+          name: iarsee-0.2.0-Independence-Windows-x64
           path: |
-            iarsee-0.1.4-Ritz-Windows-x64.zip
-            iarsee-0.1.4-Ritz-Windows-x64.zip.sha256
+            iarsee-0.2.0-Independence-Windows-x64.zip
+            iarsee-0.2.0-Independence-Windows-x64.zip.sha256
           if-no-files-found: error
           retention-days: 14
 
@@ -104,7 +104,7 @@ jobs:
           PY
       - uses: actions/upload-artifact@v4
         with:
-          name: iarsee-0.1.4-Ritz-linux-x86_64
+          name: iarsee-0.2.0-Independence-linux-x86_64
           path: |
             dist/linux/*.tar.gz
             dist/linux/*.deb
@@ -136,7 +136,7 @@ jobs:
             cargo fetch --locked --target "$target" --manifest-path sdk/beacon/Cargo.toml
           done
           python3 package_macos.py --arch universal
-          (cd dist/macos && shasum -a 256 -c iarsee-0.1.4-Ritz-macos-universal-SHA256SUMS.txt)
+          (cd dist/macos && shasum -a 256 -c iarsee-0.2.0-Independence-macos-universal-SHA256SUMS.txt)
           codesign --verify --deep --strict --verbose=2 dist/macos/iarsee.app
           lipo dist/macos/iarsee.app/Contents/MacOS/iarsee -verify_arch arm64 x86_64
           for app in poll spark beacon; do
@@ -158,7 +158,7 @@ jobs:
           PY
       - uses: actions/upload-artifact@v4
         with:
-          name: iarsee-0.1.4-Ritz-macos-universal-adhoc
+          name: iarsee-0.2.0-Independence-macos-universal-adhoc
           path: |
             dist/macos/*.dmg
             dist/macos/*.zip
