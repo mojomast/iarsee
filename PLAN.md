@@ -56,7 +56,31 @@ for the tests and packaging process.
   plus explicit HTTPS link review and image previews.
 - [Desktop preview](https://github.com/mojomast/iarsee/releases/tag/v0.1.4) for Windows x64, Linux x86_64 and universal macOS. See [native verification](PORTING.md).
 
-## Next · everyday use
+## Independence through 1.0
+
+Development is on one integration line for **0.2.0 · Independence**.
+Each row below is a release gate. A tested component can ship earlier once
+its desktop integration and failure cases pass. See the [integration
+ledger](docs/independence.md) for evidence and open work.
+
+| Target | What users should be able to do | Evidence required |
+| --- | --- | --- |
+| **0.2 Independence** | Choose Create Room, Join Room, IRC or Lab. Exchange private messages directly on a LAN with no accounts or internet. | Two processes, then two desktop machines with internet blocked. Confirm the destination, keys, expiry, leave and delivery states. Time ten fresh setups; target median under 60 seconds. |
+| **0.3 Identity** | Keep a device, recognize a contact and notice a replacement. Choose a portrait or scan an invitation. | Test vault denial, lost devices, revocation, local encryption, migration and recovery on each OS. Inspect journals and backups. |
+| **0.4 Everywhere** | Recover from a broken connection and see which messages arrived. Opt into remote routes. | Crash at each write boundary; reconnect with bounded retries, gaps and duplicates. Separately test non-overlapping uptime via an authenticated ciphertext mailbox with quotas, expiry and deletion. |
+| **0.5 Playground** | Draw and maintain a list or poll together. | Three clients converge after concurrent edits, loss and replay; revoking access stops queued effects. Restore protected app state after restart. |
+| **0.6 Workshop** | Modify a starter locally, simulate multiple participants and inspect permissions. | An unfamiliar developer completes a change in ten minutes. Test version negotiation, quotas, isolation, stale output and existing v3 apps. Evaluate Script Studio against synthetic events only. |
+| **0.7 Community** | Invite, remove, leave and block in private groups. | Authenticated membership changes survive contention. Three members keep communicating when the creator leaves. Rejoining requires current authorization. |
+| **0.8 Pocket** | Use the same messaging engine without the desktop shell. | Headless interoperability fixtures, mobile compilation and lifecycle study, background and memory budgets. |
+| **0.9 Trust** | Understand privacy limits, recover safely and verify an installation. | Start now: threat model, dependency and permission reviews, data-loss drills, platform measurements, reproducible test instructions and packaging checks. |
+| **1.0 Public release** | Rely on supported clients for daily conversations. | Independent security assessment and retest, zero unresolved critical/high findings or known data-loss defects, 30 days of daily use on all three OSes, complete keyboard journeys and screen-reader/scaling checks, signed packages, notarized macOS distribution, verifiable updates and documented limitations. |
+
+The full acceptance run uses Alice, Bob and Charlie. Bob goes offline
+while the other two edit, catches up, then continues with Charlie after
+Alice exits. Alice must catch up on return. Record every service used.
+The legacy trusted-host rooms cannot pass the creator-offline test.
+
+## Continuing IRC and desktop work
 
 | Work | What would demonstrate readiness |
 | --- | --- |
