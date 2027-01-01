@@ -1,0 +1,517 @@
+use super::*;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::{Child, Command},
+    thread,
+    time::{Duration, Instant},
+};
+
+const KEY: [u8; 32] = [11; 32];
+const BINDING: Binding = Binding {
+    room: [23; 32],
+    local_pin: [25; 32],
+    peer_pin: [29; 32],
+};
+const ATTEMPT: Attempt = [31; 16];
+const MESSAGE: &[u8] = b"the only pending message";
+
+fn database() -> (tempfile::TempDir, PathBuf) {
+    let directory = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let path = directory.path().join("conversation.sqlite");
+    (directory, path)
+}
+
+fn open(path: &Path, create: bool) -> Delivery {
+    Delivery::open(Store::open(path, KEY).unwrap(), BINDING, create).unwrap()
+}
+
+#[test]
+fn binds_once_and_never_replaces_an_existing_checkpoint() {
+    let (_directory, path) = database();
+    assert!(matches!(
+        Delivery::open(Store::open(&path, KEY).unwrap(), BINDING, false),
+        Err(Error::NotInitialized)
+    ));
+    let delivery = open(&path, true);
+    let initial = delivery.checkpoint().unwrap();
+    assert_eq!(initial.binding, BINDING);
+    assert_eq!(initial.revision, 1);
+    assert_eq!(initial.next_sequence, 1);
+
+    for binding in [
+        Binding {
+            room: [99; 32],
+            ..BINDING
+        },
+        Binding {
+            local_pin: [99; 32],
+            ..BINDING
+        },
+        Binding {
+            peer_pin: [99; 32],
+            ..BINDING
+        },
+        Binding {
+            local_pin: BINDING.peer_pin,
+            peer_pin: BINDING.local_pin,
+            ..BINDING
+        },
+    ] {
+        assert!(matches!(
+            Delivery::open(Store::open(&path, KEY).unwrap(), binding, true),
+            Err(Error::BindingMismatch)
+        ));
+    }
+    assert!(matches!(
+        Store::open(&path, [99; 32]),
+        Err(iarsee_private_store::Error::AuthenticationFailed)
+    ));
+    assert_eq!(
+        open(&path, false).checkpoint().unwrap().revision,
+        initial.revision
+    );
+}
+
+#[test]
+fn outbound_retries_keep_sequence_and_do_not_clear_a_later_draft() {
+    let (_directory, path) = database();
+    let mut delivery = open(&path, true);
+    let revision = delivery.checkpoint().unwrap().revision;
+    delivery.set_draft(revision, Some(MESSAGE)).unwrap();
+    assert!(matches!(
+        delivery.set_draft(revision, None),
+        Err(Error::Store(iarsee_private_store::Error::Conflict { .. }))
+    ));
+    assert!(matches!(
+        delivery.enqueue(1, ATTEMPT, b"other", true),
+        Err(Error::DraftChanged)
+    ));
+    assert_eq!(
+        delivery.enqueue(1, ATTEMPT, MESSAGE, true).unwrap(),
+        OutboundStatus::Queued
+    );
+    let state = delivery.checkpoint().unwrap();
+    assert!(state.draft.is_none());
+    assert_eq!(state.pending.len(), 1);
+    assert_eq!(state.next_sequence, 2);
+    assert_eq!(state.pending[0].body.as_bytes(), MESSAGE);
+    drop(delivery);
+
+    let mut delivery = open(&path, false);
+    assert_eq!(
+        delivery.enqueue(1, ATTEMPT, MESSAGE, true).unwrap(),
+        OutboundStatus::Queued
+    );
+    assert_eq!(delivery.checkpoint().unwrap().revision, state.revision);
+    assert!(matches!(
+        delivery.enqueue(1, ATTEMPT, MESSAGE, false),
+        Err(Error::SequenceConflict)
+    ));
+    assert!(matches!(
+        delivery.enqueue(1, [0; 16], MESSAGE, true),
+        Err(Error::SequenceConflict)
+    ));
+    assert!(matches!(delivery.acknowledge(1), Err(Error::NotSubmitted)));
+    assert_eq!(
+        delivery.mark_submitted(1).unwrap(),
+        OutboundStatus::Submitted
+    );
+    drop(delivery);
+
+    let mut delivery = open(&path, false);
+    assert_eq!(
+        delivery.enqueue(1, ATTEMPT, MESSAGE, true).unwrap(),
+        OutboundStatus::Submitted
+    );
+    let revision = delivery.checkpoint().unwrap().revision;
+    delivery.set_draft(revision, Some(b"later draft")).unwrap();
+    assert_eq!(
+        delivery.acknowledge(1).unwrap(),
+        OutboundStatus::Acknowledged
+    );
+    let state = delivery.checkpoint().unwrap();
+    assert_eq!(
+        delivery.acknowledge(1).unwrap(),
+        OutboundStatus::Acknowledged
+    );
+    assert_eq!(
+        delivery.enqueue(1, ATTEMPT, MESSAGE, true).unwrap(),
+        OutboundStatus::Acknowledged
+    );
+    assert!(matches!(
+        delivery.enqueue(1, ATTEMPT, b"other", true),
+        Err(Error::SequenceConflict)
+    ));
+    let after_retry = delivery.checkpoint().unwrap();
+    assert_eq!(after_retry.revision, state.revision);
+    assert!(after_retry.pending.is_empty());
+    assert_eq!(after_retry.acknowledged_through, 1);
+    assert_eq!(after_retry.draft.unwrap().as_bytes(), b"later draft");
+}
+
+#[test]
+fn gaps_do_not_skip_required_prior_submission_or_acknowledgment() {
+    let (_directory, path) = database();
+    let mut delivery = open(&path, true);
+    assert!(matches!(delivery.mark_submitted(1), Err(Error::NotQueued)));
+    assert!(matches!(
+        delivery.enqueue(2, ATTEMPT, MESSAGE, false),
+        Err(Error::SequenceGap {
+            expected: 1,
+            actual: 2
+        })
+    ));
+    for sequence in [1, 2] {
+        delivery
+            .enqueue(sequence, [sequence as u8; 16], MESSAGE, false)
+            .unwrap();
+    }
+    let revision = delivery.checkpoint().unwrap().revision;
+    assert!(matches!(
+        delivery.mark_submitted(2),
+        Err(Error::SequenceGap {
+            expected: 1,
+            actual: 2
+        })
+    ));
+    assert_eq!(open(&path, false).checkpoint().unwrap().revision, revision);
+    delivery.mark_submitted(1).unwrap();
+    delivery.mark_submitted(2).unwrap();
+    assert!(matches!(
+        delivery.acknowledge(2),
+        Err(Error::SequenceGap {
+            expected: 1,
+            actual: 2
+        })
+    ));
+    delivery.acknowledge(1).unwrap();
+    delivery.acknowledge(2).unwrap();
+    assert!(delivery.checkpoint().unwrap().pending.is_empty());
+}
+
+#[test]
+fn inbound_cursor_survives_restart_and_only_exact_recent_retries_are_duplicates() {
+    let (_directory, path) = database();
+    let mut delivery = open(&path, true);
+    assert!(matches!(
+        delivery.receive(0, MESSAGE),
+        Err(Error::InvalidSequence)
+    ));
+    assert!(matches!(
+        delivery.receive(2, MESSAGE),
+        Err(Error::SequenceGap {
+            expected: 1,
+            actual: 2
+        })
+    ));
+    assert_eq!(
+        delivery.receive(1, MESSAGE).unwrap(),
+        InboundStatus::Accepted
+    );
+    drop(delivery);
+    let mut delivery = open(&path, false);
+    let first = delivery.checkpoint().unwrap();
+    assert_eq!(first.inbound_replay[0].body.as_bytes(), MESSAGE);
+    assert_eq!(
+        delivery.receive(1, MESSAGE).unwrap(),
+        InboundStatus::Duplicate
+    );
+    assert!(matches!(
+        delivery.receive(1, b"changed"),
+        Err(Error::SequenceConflict)
+    ));
+    assert_eq!(delivery.checkpoint().unwrap().revision, first.revision);
+    for sequence in 2..=(REPLAY_WINDOW as u64 + 1) {
+        delivery.receive(sequence, &sequence.to_be_bytes()).unwrap();
+    }
+    let checkpoint = open(&path, false).checkpoint().unwrap();
+    assert_eq!(checkpoint.inbound_through, REPLAY_WINDOW as u64 + 1);
+    assert_eq!(checkpoint.inbound_replay.len(), REPLAY_WINDOW);
+    assert_eq!(checkpoint.inbound_replay[0].sequence, 2);
+    assert!(matches!(
+        delivery.receive(1, MESSAGE),
+        Err(Error::ReplayExpired)
+    ));
+    assert_eq!(delivery.checkpoint().unwrap().revision, checkpoint.revision);
+}
+
+#[test]
+fn bounded_outbox_and_receipts_never_turn_old_retries_into_new_messages() {
+    let (_directory, path) = database();
+    let mut delivery = open(&path, true);
+    let too_large = vec![0; MAX_BODY_BYTES + 1];
+    let revision = delivery.checkpoint().unwrap().revision;
+    assert!(matches!(
+        delivery.set_draft(revision, Some(&too_large)),
+        Err(Error::BodyTooLarge)
+    ));
+    assert!(matches!(
+        delivery.enqueue(1, ATTEMPT, &too_large, false),
+        Err(Error::BodyTooLarge)
+    ));
+    assert!(matches!(
+        delivery.receive(1, &too_large),
+        Err(Error::BodyTooLarge)
+    ));
+    assert_eq!(delivery.checkpoint().unwrap().revision, revision);
+
+    for sequence in 1..=MAX_PENDING as u64 {
+        delivery.enqueue(sequence, ATTEMPT, MESSAGE, false).unwrap();
+    }
+    let last = MAX_PENDING as u64 + 1;
+    assert!(matches!(
+        delivery.enqueue(last, ATTEMPT, MESSAGE, false),
+        Err(Error::OutboxFull)
+    ));
+    delivery.mark_submitted(1).unwrap();
+    delivery.acknowledge(1).unwrap();
+    delivery.enqueue(last, ATTEMPT, MESSAGE, false).unwrap();
+    for sequence in 2..=last {
+        delivery.mark_submitted(sequence).unwrap();
+        delivery.acknowledge(sequence).unwrap();
+    }
+    assert_eq!(last, REPLAY_WINDOW as u64 + 1);
+    assert!(matches!(
+        delivery.enqueue(1, ATTEMPT, MESSAGE, false),
+        Err(Error::ReplayExpired)
+    ));
+    assert_eq!(
+        delivery.acknowledge(1).unwrap(),
+        OutboundStatus::Acknowledged
+    );
+    assert_eq!(delivery.checkpoint().unwrap().next_sequence, last + 1);
+}
+
+#[test]
+fn rejects_other_versions_and_invalid_checkpoint_contents_without_resetting() {
+    let (_directory, path) = database();
+    let mut delivery = open(&path, true);
+    let mut raw = Store::open(&path, KEY).unwrap();
+    let (revision, good) = raw.read().unwrap().unwrap();
+
+    let mut future = good.clone();
+    future[4] = 2;
+    let revision = raw.commit(revision, &future).unwrap();
+    assert!(matches!(
+        delivery.receive(1, MESSAGE),
+        Err(Error::UnsupportedVersion(2))
+    ));
+    assert!(matches!(
+        Delivery::open(Store::open(&path, KEY).unwrap(), BINDING, true),
+        Err(Error::UnsupportedVersion(2))
+    ));
+    assert_eq!(raw.read().unwrap().unwrap(), (revision, future));
+
+    let mut trailing = good;
+    trailing.push(0);
+    let revision = raw.commit(revision, &trailing).unwrap();
+    assert!(matches!(
+        delivery.checkpoint(),
+        Err(Error::InvalidCheckpoint)
+    ));
+    let mut invalid = Checkpoint::empty(BINDING);
+    invalid.next_sequence = 2; // A sequence was allocated with no outbox entry.
+    let malformed = format::encode(&invalid).unwrap();
+    let revision = raw.commit(revision, &malformed).unwrap();
+    assert!(matches!(
+        delivery.checkpoint(),
+        Err(Error::InvalidCheckpoint)
+    ));
+    assert_eq!(raw.read().unwrap().unwrap(), (revision, malformed.to_vec()));
+}
+
+#[test]
+fn full_checkpoint_fits_and_decoding_enforces_collection_bounds() {
+    let (_directory, path) = database();
+    let mut checkpoint = Checkpoint::empty(BINDING);
+    let full_body = vec![127; MAX_BODY_BYTES];
+    checkpoint.draft = Some(Body::new(&full_body).unwrap());
+    checkpoint.acknowledged_through = REPLAY_WINDOW as u64;
+    checkpoint.submitted_through = checkpoint.acknowledged_through;
+    for sequence in 1..=checkpoint.acknowledged_through {
+        checkpoint.receipts.push(Receipt {
+            sequence,
+            attempt: ATTEMPT,
+            body_digest: [0; 32],
+            cleared_draft: false,
+        });
+    }
+    checkpoint.next_sequence = checkpoint.acknowledged_through + MAX_PENDING as u64 + 1;
+    for sequence in checkpoint.acknowledged_through + 1..checkpoint.next_sequence {
+        checkpoint.pending.push(Outgoing {
+            sequence,
+            attempt: ATTEMPT,
+            body: Body::new(&full_body).unwrap(),
+            cleared_draft: false,
+        });
+    }
+    checkpoint.inbound_through = REPLAY_WINDOW as u64;
+    for sequence in 1..=checkpoint.inbound_through {
+        checkpoint.inbound_replay.push(Incoming {
+            sequence,
+            body: Body::new(&full_body).unwrap(),
+        });
+    }
+    let mut raw = Store::open(&path, KEY).unwrap();
+    let revision = raw
+        .commit(0, &format::encode(&checkpoint).unwrap())
+        .unwrap();
+    let full = open(&path, false).checkpoint().unwrap();
+    assert_eq!(full.pending.len(), MAX_PENDING);
+    assert_eq!(full.inbound_replay.len(), REPLAY_WINDOW);
+    assert_eq!(full.draft.unwrap().as_bytes(), full_body);
+
+    checkpoint.pending.push(Outgoing {
+        sequence: checkpoint.next_sequence,
+        attempt: ATTEMPT,
+        body: Body::new(MESSAGE).unwrap(),
+        cleared_draft: false,
+    });
+    checkpoint.next_sequence += 1;
+    raw.commit(revision, &format::encode(&checkpoint).unwrap())
+        .unwrap();
+    assert!(matches!(
+        Delivery::open(Store::open(&path, KEY).unwrap(), BINDING, true),
+        Err(Error::InvalidCheckpoint)
+    ));
+}
+
+#[test]
+fn interrupted_enqueue_preserves_draft_and_sequence_then_retries_once() {
+    let (_directory, path) = database();
+    let mut delivery = open(&path, true);
+    let revision = delivery.checkpoint().unwrap().revision;
+    delivery.set_draft(revision, Some(MESSAGE)).unwrap();
+    let revision = delivery.checkpoint().unwrap().revision;
+    drop(delivery);
+
+    interrupt_update(&path, "enqueue");
+    let old = open(&path, false).checkpoint().unwrap();
+    assert_eq!(old.revision, revision);
+    assert_eq!(old.next_sequence, 1);
+    assert!(old.pending.is_empty());
+    assert_eq!(old.draft.unwrap().as_bytes(), MESSAGE);
+    assert!(child_update(&path, "enqueue").status().unwrap().success());
+
+    let mut delivery = open(&path, false);
+    let committed = delivery.checkpoint().unwrap();
+    assert_eq!(committed.revision, revision + 1);
+    assert_eq!(committed.next_sequence, 2);
+    assert_eq!(committed.pending.len(), 1);
+    assert!(committed.draft.is_none());
+    assert_eq!(
+        delivery.enqueue(1, ATTEMPT, MESSAGE, true).unwrap(),
+        OutboundStatus::Queued
+    );
+    assert_eq!(delivery.checkpoint().unwrap().revision, committed.revision);
+}
+
+#[test]
+fn interrupted_ack_keeps_submitted_message_retryable_until_receipt_commits() {
+    let (_directory, path) = database();
+    let mut delivery = open(&path, true);
+    delivery.enqueue(1, ATTEMPT, MESSAGE, false).unwrap();
+    delivery.mark_submitted(1).unwrap();
+    let revision = delivery.checkpoint().unwrap().revision;
+    drop(delivery);
+
+    interrupt_update(&path, "ack");
+    let old = open(&path, false).checkpoint().unwrap();
+    assert_eq!(old.revision, revision);
+    assert_eq!(old.submitted_through, 1);
+    assert_eq!(old.acknowledged_through, 0);
+    assert_eq!(old.pending[0].body.as_bytes(), MESSAGE);
+    assert!(old.receipts.is_empty());
+    assert!(child_update(&path, "ack").status().unwrap().success());
+
+    let mut reopened = open(&path, false);
+    let checkpoint = reopened.checkpoint().unwrap();
+    assert_eq!(checkpoint.revision, revision + 1);
+    assert_eq!(checkpoint.acknowledged_through, 1);
+    assert!(checkpoint.pending.is_empty());
+    assert_eq!(
+        reopened.enqueue(1, ATTEMPT, MESSAGE, false).unwrap(),
+        OutboundStatus::Acknowledged
+    );
+}
+
+fn interrupt_update(path: &Path, operation: &str) {
+    let mut interrupted = child_update(path, operation)
+        .env("IARSEE_DELIVERY_TEST_PAUSE", "1")
+        .spawn()
+        .unwrap();
+    wait_for_file(&mut interrupted, &path.with_file_name("ready"));
+    let mut reader = rusqlite::Connection::open(path).unwrap();
+    let read_lock = reader.transaction().unwrap();
+    read_lock
+        .query_row("SELECT revision FROM snapshot", [], |row| {
+            row.get::<_, u64>(0)
+        })
+        .unwrap();
+    fs::write(path.with_file_name("go"), b"go").unwrap();
+    // The read lock prevents commit. Wait until SQLite starts its journal so
+    // the child is interrupted during an actual delivery write.
+    wait_for_file(
+        &mut interrupted,
+        &path.with_file_name("conversation.sqlite-journal"),
+    );
+    interrupted.kill().unwrap();
+    assert!(!interrupted.wait().unwrap().success());
+    read_lock.commit().unwrap();
+}
+
+fn wait_for_file(writer: &mut Child, path: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !fs::metadata(path).is_ok_and(|metadata| metadata.len() > 0) {
+        assert!(
+            writer.try_wait().unwrap().is_none(),
+            "writer exited before {path:?}"
+        );
+        assert!(Instant::now() < deadline, "writer never reached {path:?}");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn child_update(path: &Path, operation: &str) -> Command {
+    let mut child = Command::new(std::env::current_exe().unwrap());
+    child
+        .args(["--exact", "tests::update_worker"])
+        .env("IARSEE_DELIVERY_TEST_DATABASE", path)
+        .env("IARSEE_DELIVERY_TEST_OPERATION", operation);
+    child
+}
+
+#[test]
+fn update_worker() {
+    let Some(path) = std::env::var_os("IARSEE_DELIVERY_TEST_DATABASE") else {
+        return;
+    };
+    let path = Path::new(&path);
+    let mut delivery = open(path, false);
+    if std::env::var_os("IARSEE_DELIVERY_TEST_PAUSE").is_some() {
+        fs::write(path.with_file_name("ready"), b"ready").unwrap();
+        let go = path.with_file_name("go");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !go.exists() {
+            assert!(Instant::now() < deadline, "parent never released writer");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+    match std::env::var("IARSEE_DELIVERY_TEST_OPERATION")
+        .unwrap()
+        .as_str()
+    {
+        "enqueue" => assert_eq!(
+            delivery.enqueue(1, ATTEMPT, MESSAGE, true).unwrap(),
+            OutboundStatus::Queued
+        ),
+        "ack" => assert_eq!(
+            delivery.acknowledge(1).unwrap(),
+            OutboundStatus::Acknowledged
+        ),
+        operation => panic!("unknown test operation {operation}"),
+    }
+    // Simulate completion without returning the result to the caller.
+    std::process::exit(0);
+}

@@ -1,0 +1,24 @@
+[package]
+name = "iarsee-delivery"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+iarsee-private-store = { path = "../private-store" }
+postcard = { version = "1", default-features = false, features = ["alloc"] }
+ring = "0.17"
+serde = { version = "1", features = ["derive"] }
+zeroize = "1.9"
+
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+rusqlite = { version = "0.37", features = ["bundled"] }
+tempfile = "3"
+
+[profile.dev]
+debug = 0
+
+[profile.test]
+debug = 0

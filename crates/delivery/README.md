@@ -1,0 +1,50 @@
+# Native delivery checkpoint
+
+`iarsee-delivery` is a standalone native crate for one conversation’s local
+outbox, draft, and inbound replay window. It stores one versioned checkpoint in
+`iarsee-private-store`. Use a **separate database file and a unique, randomly
+generated vault key per conversation**. The caller allocates and protects both
+and passes the opened `Store` to `Delivery::open`. Do not reuse a profile,
+identity, or another conversation’s key. Use blocking workers for this API.
+
+- `Delivery::open(store, binding, create)` binds a pristine store only on
+  explicit creation. `Binding` contains a fixed 32-byte room ID and both exact
+  32-byte pins in local and peer roles. Every read or write verifies that
+  binding. Rotate pins by provisioning a separate store and key. Unknown
+  checkpoint formats are rejected; there is no downgrade or implicit migration.
+- `checkpoint()` returns the committed revision, next outbound sequence,
+  submission and acknowledgment cursors, ordered pending messages, inbound
+  cursor and replay, and draft. Sequences are one-based and belong separately to
+  each direction. `set_draft(revision, ...)` requires the observed revision.
+- `enqueue(sequence, attempt, body, clear_draft)` takes the observed next
+  sequence and a caller-assigned unique 16-byte attempt ID. If `clear_draft` is
+  set, the matching draft is cleared in the same transaction. For an ambiguous
+  result, reopen and retry with the **same sequence, attempt, body, and flag**.
+  A retry returns the existing status; a different attempt or body conflicts.
+  Retain that request identity if the calling app needs to retry across its own
+  restart. An expired receipt cannot confirm that an older attempt matched.
+- `mark_submitted(sequence)` records intent **before** the caller attempts
+  external delivery. It advances in sequence order. Both queued and submitted
+  items remain in `pending` until `acknowledge(sequence)` records a peer ACK.
+  ACKs advance one submitted sequence at a time; repeats are no-ops. After a
+  crash the caller may explicitly retry a submitted item using that item's
+  original sequence and bytes. This crate does not transmit or schedule retries.
+- `receive(sequence, body)` commits the next authenticated inbound message
+  before returning `Accepted`. An exact retry still in the window returns
+  `Duplicate`; conflicting bytes, gaps, and older replays are rejected without
+  advancing the cursor. A caller can read back persisted messages after a crash
+  before deciding whether to acknowledge them or apply UI effects.
+
+The checkpoint holds at most 64 unacknowledged outbound messages, 64 inbound
+messages for replay, 64 acknowledged outbound receipts, and one draft. Messages
+and drafts are limited to 16 KiB each. The outbox rejects new messages when
+full; only replay and receipt windows evict old entries. This is not a permanent
+inbox or an exactly-once delivery guarantee. A storage conflict or ambiguous I/O
+failure must be reconciled against the reopened checkpoint.
+
+Transport, peer authentication, key allocation and recovery, app side effects,
+and conversation lifecycle are caller responsibilities. Provide only events
+already authenticated for the bound room and pins. The checkpoint contains no
+crypto session state. SQLite metadata and checkpoint size may remain visible;
+authenticated older databases can still be restored. Message bodies are
+plaintext in application memory.
