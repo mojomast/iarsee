@@ -6,8 +6,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
 pub const VERSION: u8 = 1;
+/// Normal events in flight per sender, plus one reserved slot for Leave.
 pub const WINDOW: usize = 64;
 pub const MAX_FRAME: usize = 16 * 1024;
+/// Normal events per sender over the room lifetime. Leave may use MAX_EVENTS + 1.
 pub const MAX_EVENTS: u64 = 16_384;
 
 macro_rules! identifier {
@@ -115,13 +117,20 @@ impl Change {
     }
 }
 
+#[derive(PartialEq, Eq)]
+enum State {
+    Open,
+    LeftLocally,
+    LeftRemotely,
+}
+
 /// Exactly one pinned peer. Membership is established outside the data
 /// stream. Leave closes this room permanently; admission needs a new room.
 pub struct Room {
     local: MemberId,
     peer: MemberId,
     creator: bool,
-    closed: bool,
+    state: State,
     sent: u64,
     acked: u64,
     received: u64,
@@ -137,7 +146,7 @@ impl Room {
             local: MemberId(id, local),
             peer: MemberId(id, peer),
             creator,
-            closed: false,
+            state: State::Open,
             sent: 0,
             acked: 0,
             received: 0,
@@ -146,9 +155,10 @@ impl Room {
     }
 
     pub fn members(&self) -> Option<[MemberId; 2]> {
-        (!self.closed).then_some([self.local, self.peer])
+        (self.state == State::Open).then_some([self.local, self.peer])
     }
 
+    /// Includes a pending Leave, so this can reach WINDOW + 1.
     pub fn unacknowledged(&self) -> usize {
         self.pending.len()
     }
@@ -179,34 +189,37 @@ impl Room {
     }
 
     fn queue(&mut self, change: Change) -> Result<(EventId, Vec<u8>), Error> {
-        if self.closed {
+        if self.state != State::Open {
             return Err(Error::Closed);
         }
-        if self.pending.len() >= WINDOW || self.sent >= MAX_EVENTS {
+        let closing = matches!(change, Change::Left);
+        if !closing && (self.pending.len() >= WINDOW || self.sent >= MAX_EVENTS) {
             return Err(Error::Full);
         }
         change.check(self.creator)?;
-        let closing = matches!(change, Change::Left);
         let seq = self.sent + 1;
         let bytes = self.encode(Body::Event { seq, change })?;
         self.pending.push_back(bytes.clone());
         self.sent = seq;
-        self.closed = closing;
+        if closing {
+            self.state = State::LeftLocally;
+        }
         Ok((EventId(self.local, seq), bytes))
     }
 
     /// A receipt means applied by the remote reducer, never read by a person.
-    /// Retrying sends the identical bytes and does not allocate another id.
+    /// Retry the oldest pending event. After leaving, retry Leave itself so
+    /// the peer can repeat its final receipt or request the missing prefix.
     pub fn retry(&self) -> Option<&[u8]> {
-        (!self.closed)
-            .then(|| self.pending.front().map(Vec::as_slice))
-            .flatten()
+        match self.state {
+            State::Open => self.pending.front(),
+            State::LeftLocally => self.pending.back(),
+            State::LeftRemotely => None,
+        }
+        .map(Vec::as_slice)
     }
 
     pub fn receive(&mut self, source: DeviceId, bytes: &[u8]) -> Result<Received, Error> {
-        if self.closed {
-            return Err(Error::Closed);
-        }
         if source != self.peer.1 {
             return Err(Error::Unauthorized);
         }
@@ -219,6 +232,19 @@ impl Room {
         }
         if frame.room != self.peer.0 {
             return Err(Error::Unauthorized);
+        }
+        // Membership ends immediately. Only finish delivery of our own Leave
+        // or replace a lost receipt for the peer's already-applied Leave.
+        match (&self.state, &frame.body) {
+            (State::Open, _) | (State::LeftLocally, Body::Ack(_) | Body::Missing(_)) => {}
+            (
+                State::LeftRemotely,
+                Body::Event {
+                    seq,
+                    change: Change::Left,
+                },
+            ) if *seq == self.received => {}
+            _ => return Err(Error::Closed),
         }
         let mut replies = Vec::new();
         let effect = match frame.body {
@@ -242,12 +268,17 @@ impl Room {
                 Effect::Replay
             }
             Body::Missing(_) => return Err(Error::Incomplete),
-            Body::Event { seq, change } if (1..=MAX_EVENTS).contains(&seq) => {
+            Body::Event { seq, change } => {
+                let closing = matches!(change, Change::Left);
+                let extra = u64::from(closing);
+                if seq == 0 || seq > MAX_EVENTS + extra {
+                    return Err(Error::Invalid);
+                }
                 change.check(!self.creator)?;
                 if seq <= self.received {
                     replies.push(self.encode(Body::Ack(self.received))?);
                     Effect::Duplicate
-                } else if seq > self.received + WINDOW as u64 {
+                } else if seq > self.received + WINDOW as u64 + extra {
                     return Err(Error::Incomplete);
                 } else if seq != self.received + 1 {
                     replies.push(self.encode(Body::Missing(self.received + 1))?);
@@ -255,7 +286,9 @@ impl Room {
                 } else {
                     replies.push(self.encode(Body::Ack(seq))?);
                     self.received = seq;
-                    self.closed = matches!(change, Change::Left);
+                    if closing {
+                        self.state = State::LeftRemotely;
+                    }
                     Effect::Applied(EventId(self.peer, seq), change)
                 }
             }
@@ -341,6 +374,105 @@ mod tests {
         b.receive(A, &a.local(Action::Leave).unwrap().1).unwrap();
         assert!(a.members().is_none() && b.members().is_none());
         assert!(matches!(b.receive(A, &data), Err(Error::Closed)));
+    }
+    #[test]
+    fn leave_at_full_window_replays_in_order_and_recovers_lost_receipts() {
+        let (mut a, mut b) = pair();
+        let mut events: Vec<_> = (0..WINDOW).map(|_| send(&mut a)).collect();
+        let (id, leave) = a.local(Action::Leave).unwrap();
+        assert_eq!(id.1, 65);
+        assert_eq!(a.unacknowledged(), 65);
+        assert!(a.members().is_none());
+        assert!(matches!(a.local(Action::Leave), Err(Error::Closed)));
+        assert!(matches!(a.receive(B, &send(&mut b)), Err(Error::Closed)));
+
+        for (seq, change) in [(65, Change::Text("extra".into())), (66, Change::Left)] {
+            let invalid = a.encode(Body::Event { seq, change }).unwrap();
+            assert!(matches!(b.receive(A, &invalid), Err(Error::Incomplete)));
+        }
+        let gap = b.receive(A, &leave).unwrap();
+        assert!(matches!(gap.effect, Effect::Gap));
+        assert!(b.members().is_some());
+        let replay = a.receive(B, &gap.replies[0]).unwrap();
+        events.push(leave.clone());
+        assert_eq!(replay.replies, events);
+        for event in &replay.replies[..WINDOW] {
+            assert!(matches!(
+                b.receive(A, event).unwrap().effect,
+                Effect::Applied(_, Change::Text(_))
+            ));
+        }
+        let applied = b.receive(A, &leave).unwrap();
+        assert!(matches!(applied.effect, Effect::Applied(got, Change::Left) if got == id));
+        assert!(b.members().is_none());
+        assert_eq!(a.retry(), Some(leave.as_slice()));
+        let repeated = b.receive(A, a.retry().unwrap()).unwrap();
+        assert!(matches!(repeated.effect, Effect::Duplicate));
+        assert_eq!(repeated.replies, applied.replies);
+        let ack = &repeated.replies[0];
+        assert!(matches!(
+            a.receive(B, ack).unwrap().effect,
+            Effect::Acknowledged(ids) if ids == (1..=65)
+        ));
+        assert_eq!(a.unacknowledged(), 0);
+        assert!(a.retry().is_none());
+        assert!(matches!(
+            a.receive(B, ack).unwrap().effect,
+            Effect::Duplicate
+        ));
+    }
+    #[test]
+    fn only_leave_can_follow_the_lifetime_limit() {
+        let (mut a, mut b) = pair();
+        for _ in 0..16_384 {
+            let received = b.receive(A, &send(&mut a)).unwrap();
+            a.receive(B, &received.replies[0]).unwrap();
+        }
+        assert_eq!(a.unacknowledged(), 0);
+        assert!(matches!(
+            a.local(Action::Message("extra".into())),
+            Err(Error::Full)
+        ));
+        for (seq, change) in [
+            (16_385, Change::Text("extra".into())),
+            (16_386, Change::Left),
+        ] {
+            let invalid = a.encode(Body::Event { seq, change }).unwrap();
+            assert!(matches!(b.receive(A, &invalid), Err(Error::Invalid)));
+        }
+        let (id, leave) = a.local(Action::Leave).unwrap();
+        assert_eq!(id.1, 16_385);
+        let applied = b.receive(A, &leave).unwrap();
+        assert!(matches!(applied.effect, Effect::Applied(got, Change::Left) if got == id));
+        assert!(matches!(
+            a.receive(B, &applied.replies[0]).unwrap().effect,
+            Effect::Acknowledged(ids) if ids == (16_385..=16_385)
+        ));
+        assert_eq!(a.unacknowledged(), 0);
+    }
+    #[test]
+    fn leave_at_both_limits_survives_partial_acknowledgement() {
+        let (mut a, mut b) = pair();
+        let prefix = MAX_EVENTS - WINDOW as u64;
+        for _ in 0..prefix {
+            let received = b.receive(A, &send(&mut a)).unwrap();
+            a.receive(B, &received.replies[0]).unwrap();
+        }
+        let pending: Vec<_> = (0..WINDOW).map(|_| send(&mut a)).collect();
+        let (_, leave) = a.local(Action::Leave).unwrap();
+        assert_eq!(a.unacknowledged(), WINDOW + 1);
+        for event in pending {
+            let received = b.receive(A, &event).unwrap();
+            a.receive(B, &received.replies[0]).unwrap();
+        }
+        assert_eq!(a.unacknowledged(), 1);
+        assert_eq!(a.retry(), Some(leave.as_slice()));
+        let received = b.receive(A, &leave).unwrap();
+        assert!(matches!(
+            a.receive(B, &received.replies[0]).unwrap().effect,
+            Effect::Acknowledged(ids) if ids == (MAX_EVENTS + 1..=MAX_EVENTS + 1)
+        ));
+        assert!(a.retry().is_none());
     }
     #[test]
     fn bounds_and_invalid_receipts_do_not_advance_state() {
