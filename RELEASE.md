@@ -2,7 +2,13 @@
 
 The integration branch adds a four-choice welcome panel, private direct
 LAN rooms, an independent device identity and two consent-based room apps.
-It also includes the Tailcat preview, including resumable transfers and
+If a connection breaks while both clients are open, the same two devices can
+[reconnect](GUIDE.md#reconnect-after-an-interruption) with a fresh invitation.
+The interrupted chat and draft stay read-only. Each new session needs fresh
+app approvals. You can also save separate encrypted chat and draft copies
+for offline review. Desktop delivery queues still end on exit.
+
+The Tailcat preview includes resumable transfers and
 paired definitions. See [setup](GUIDE.md#private-lan-rooms) and the
 [release gates](docs/independence.md). MLS groups, workspace portability
 and Studio experiments have separate test instructions. No public

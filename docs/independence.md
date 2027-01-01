@@ -42,6 +42,11 @@ advance an integration gate. Each worker owns its listed paths only.
 | C2 review | `297b6ff`, read only | native service and UI → interruption and receipt semantics | COMPLETE | distinguish partial writes and absent receipts; disclose 128-line eviction |
 | C2 endings | `297b6ff`, `team-end-reasons`, `crates/native/{src/lib.rs,tests/rooms.rs}` | authenticated Leave vs interruption → typed termination | VERIFIED `71199d7` (worker `92cb341`), 12 native tests | measure silent timeout and partial writes |
 | C2 fixture | `20f09c4`, coordinator, `target/team-pair` only | desktop and debug-only interruption → two pages, separate deletion and one missing receipt | VERIFIED loopback `a728240` | keep stdout, test vault and fault injection isolated |
+| C3 reconnect | `8541c9b`, `team-repair`, `crates/native/src` | authenticated interruption → both devices review a fresh invitation for the same chat | VERIFIED `32f8005` (worker `12644ae`) | exact pins, bounded wait, cancellation, empty app grants |
+| C3 regression | `8541c9b`, `team-pair-qa`, `crates/native/tests/retry.rs` | reconnect API → negative cases on loopback | VERIFIED `9b7bfe1` (worker `7c3331c`) | six public API tests, plus coordinator role swap and consent in `46735fb` |
+| C3 delivery | `8541c9b`, `team-tls-replay`, `crates/delivery` dev dependencies, tests and README | direct TLS + encrypted queues → lost receipt across restart | VERIFIED `b5e1a89` (worker `acd75d4`), 25 tests | distinct stores, fresh invitation and no duplicate |
+| C3 queue | `b5e1a89`, `team-queue`, `crates/delivery` API, tests and README | reviewed front item → committed intent before write | VERIFIED `e7e2fe0` (worker `9d6ea15`), 29 tests | reject stale revisions and mismatched attempts |
+| C3 desktop | `8541c9b`, coordinator, `src/ui/rooms*`, native retry budget, tests, documentation and `target/team-pair` | reconnect API → explicit host and guest flows, previous chat read-only | VERIFIED `46735fb`, `4f07ba6`, fixture `6e32817` | preserve drafts on cancellation; never resend or regrant |
 
 Checkpoint order: **A** two encrypted headless clients, **B** two LAN
 desktops, **C** protected restart and catch-up, **D** group without
@@ -53,7 +58,8 @@ See [roadmap](../PLAN.md) and [existing platform procedure](../PORTING.md).
 
 **HOLD.** A passed on Windows loopback. B requires two physical desktops
 with external connectivity independently blocked. C supports manual device
-restore, one explicit local draft and a separate chat copy via the
+restore, manual reconnect while both clients remain open, one explicit
+local draft and a separate chat copy via the
 [checkpoint library](../crates/delivery/README.md). Unsaved text, the live
 outbox and app grants still end at exit. A restored valid old database
 cannot be detected reliably; keep live ratchet state out of this store.
@@ -145,6 +151,33 @@ and macOS results. No signed Independence installer or public release.
   the same revision: the consent payload changed in `ae6d37b`. Never mix
   results from the earlier portable preview with a corrected build.
 
+- `4f07ba60a82a72884d268b01d8469e02f762cb6e`: Windows offline locked
+  formatting, strict Clippy, 183 desktop tests and 109 standalone tests
+  across nine manifests passed. The reconnect handshake checks the full
+  prior session digest inside fresh pinned TLS. Each device allows five
+  explicit starts in ten minutes, including cancelled starts. No listener
+  or dial starts during review. The devices can swap roles. Reconnecting
+  replaces any older read-only chat and starts with an empty composer and
+  no grants. Explicit Leave, a protocol error on a live chat or a local
+  traffic limit ends eligibility.
+- Paired debug fixture `6e32817b3b2e18adab752d38fcdc44cebf94c802`
+  passed both Windows loopback runs against desktop `4f07ba6`. The guest
+  received a synthetic message and closed before its receipt. After
+  cancelling setup once, the host and guest exchanged a fresh invitation
+  and new messages in both directions. The previous chat still showed
+  just one missing receipt on the host and the unsent draft on the guest.
+  The other run repeated board consent, drawing, draft recovery and
+  independent two-page chat recovery. Only this isolated worktree uses
+  a simulated vault, private test pipes and the synthetic interruption.
+- The [TLS catch-up test](../crates/delivery/tests/tls_catch_up.rs) simulates
+  review of a stable conversation identifier and keeps both keys and device
+  exports in memory while reopening both encrypted stores. The recipient
+  commits before the lost receipt, then detects the retried message without
+  another write. The sender checks the reviewed revision, sequence and
+  attempt against one authenticated snapshot. A first submission checks
+  the revision again on commit. Preparation does not reserve a message or
+  make a network write atomic. Desktop chat still lacks durable delivery.
+
 ## Follow-up decisions
 
 - The [GPUI root](https://docs.rs/crate/gpui-base/1.2.0/source/src/root.rs)
@@ -156,7 +189,7 @@ and macOS results. No signed Independence installer or public release.
   running in [blocking tasks](https://docs.rs/tokio/latest/tokio/task/fn.spawn_blocking.html).
 - Next: agree a persistent conversation ID independently of invitations,
   persist text before transmission and authenticated acceptance before
-  acknowledgement, then test bounded, explicitly initiated reconnect.
+  acknowledgement, then test explicit catch-up after process restart.
   Retry text using its own sequences. Never replay the room event stream:
   it also carries app permissions and Leave. A fresh session requires new
   app approvals. Include timeout, changed pins and stale completion tests.

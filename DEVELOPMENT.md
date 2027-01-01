@@ -76,7 +76,9 @@ when changing either path.
 
 Run `python -B scripts/check_independence.py --offline --target-dir crates/native/target`
 for the nine standalone manifests after populating the Cargo cache. The
-desktop tests use an injected vault. The operator-assisted Windows
+two real-time native timeout checks run separately with
+`cargo test --offline --locked -j1 --manifest-path crates/native/Cargo.toml --test rooms -- --ignored --nocapture`.
+Allow at least 25 seconds. The desktop tests use an injected vault. The operator-assisted Windows
 `scripts/rooms_smoke.py` checks IRC isolation on loopback. Use temporary
 identities there: deleting its temporary directories cannot remove OS credentials.
 

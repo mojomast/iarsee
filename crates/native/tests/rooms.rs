@@ -15,7 +15,11 @@ use tokio::{
 };
 
 async fn next(s: &mut Service) -> Event {
-    timeout(Duration::from_secs(10), async {
+    next_before(s, Duration::from_secs(10)).await
+}
+
+async fn next_before(s: &mut Service, deadline: Duration) -> Event {
+    timeout(deadline, async {
         loop {
             if let Some(e) = s.poll() {
                 return e;
@@ -87,6 +91,53 @@ async fn direct_guest() -> (Service, Channel) {
     channel.flush().await.unwrap();
     assert!(matches!(next(&mut host).await, Event::Connected(_)));
     (host, channel)
+}
+
+#[tokio::test]
+#[ignore = "wall-clock loopback check: allow 25 seconds for a stalled frame"]
+async fn stalled_partial_frame_preserves_the_interrupted_pair() {
+    let (mut host, mut guest) = direct_guest().await;
+    let original = host.session_binding().unwrap();
+    let start = Instant::now();
+    guest.write_u32(32).await.unwrap();
+    guest.write_all(&[1, 2]).await.unwrap();
+    guest.flush().await.unwrap();
+    let end = next_before(&mut host, Duration::from_secs(35)).await;
+    let elapsed = start.elapsed();
+    assert!(matches!(end, Event::Ended(EndReason::Interrupted)));
+    assert!(elapsed >= Duration::from_secs(23));
+    assert!(host.interrupted_binding() == Some(original));
+    assert_eq!(host.retry_attempts_left(), 5);
+    assert!(host.session_binding().is_none() && host.poll().is_none());
+    eprintln!("stalled frame to interruption: {elapsed:?}");
+    drop(guest);
+}
+
+#[tokio::test]
+#[ignore = "wall-clock loopback check: allow four heartbeat intervals"]
+async fn missing_receipt_times_out_even_with_peer_heartbeats() {
+    let (mut host, mut guest) = direct_guest().await;
+    let original = host.session_binding().unwrap();
+    let start = Instant::now();
+    let id = host.send("unconfirmed").unwrap();
+    assert!(matches!(next(&mut host).await, Event::Submitted(i) if i == id));
+    let pulse = async {
+        loop {
+            guest.write_u32(0).await.unwrap();
+            guest.flush().await.unwrap();
+            sleep(Duration::from_secs(3)).await;
+        }
+    };
+    let end = tokio::select! {
+        event = next_before(&mut host, Duration::from_secs(30)) => event,
+        _ = pulse => unreachable!(),
+    };
+    let elapsed = start.elapsed();
+    assert!(matches!(end, Event::Ended(EndReason::Interrupted)));
+    assert!(elapsed >= Duration::from_secs(18));
+    assert!(host.interrupted_binding() == Some(original));
+    assert!(host.poll().is_none());
+    eprintln!("missing receipt to interruption: {elapsed:?}");
 }
 
 #[tokio::test]
