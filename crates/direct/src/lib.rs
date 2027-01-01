@@ -1,5 +1,6 @@
 //! Manual, mutually authenticated TLS connections for private IPv4 networks.
 //! Cards and invitations must be exchanged over an authenticated channel.
+pub mod reconnect;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use ring::rand::SecureRandom;
 use rustls::{
