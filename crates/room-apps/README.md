@@ -22,19 +22,47 @@ palette. Slots avoid unbounded collections and arrival-order capacity decisions.
    independently of the payload. Grant generation must be durable, never
    reused, and advanced on revocation and regrant.
 3. Create `Event` with `VERSION`, the exact scope, current generation, a
-   nonzero logical counter and actor, and a package-matching `Action`. Persist
-   counters; advance past observed counters before issuing a causally later
-   write. Send an explicitly encoded bounded event inside the existing
-   authenticated encrypted room transport. This crate defines Rust types, not
-   a byte-level wire format. Before decoding, cap the frame; reject unknown
-   versions, oversized strings, and malformed values. Do not deserialize
-   arbitrary executable packages.
+   logical counter in `1..u64::MAX` and actor, and a package-matching `Action`.
+   Persist counters; advance past observed counters before issuing a causally
+   later write, using checked arithmetic. `u64::MAX` is rejected and exhaustion
+   needs a host-defined migration.
+   Encode **only the action** with `encode_action(&action) -> Result<Vec<u8>,
+   CodecError>` and carry it in the authenticated encrypted room envelope.
+   `decode_action(&bytes) -> Result<Action, CodecError>` accepts at most
+   `MAX_ACTION_BYTES` (69) and rejects malformed or noncanonical input.
+   The host supplies version, scope, generation, actor and counter from its
+   independently authenticated envelope; none are included in action bytes.
+   Cap the envelope before allocation. Do not deserialize executable packages.
 4. On every action, retry, and asynchronous response, look up the **current**
    grant and call `apply(&event, authenticated_actor, &grant)`. An inactive
    grant or stale generation fails, including replay after regrant. Revocation
    does not undo already accepted writes. Read via `pixel` or `item`; persist
    and restore accepted events plus trustworthy authorization history or
-   implement a separately authenticated snapshot format.
+   implement a separately authenticated snapshot format. For example:
+
+```rust
+use iarsee_room_apps::{decode_action, Event, Grant, Id, RoomApp, Scope, Stamp, VERSION};
+
+fn receive(app: &mut RoomApp, scope: Scope, actor: Id, counter: u64,
+           generation: u64, grant: &Grant, bytes: &[u8]) -> Result<(), &'static str> {
+    let action = decode_action(bytes).map_err(|_| "bad action")?;
+    let event = Event { version: VERSION, scope, generation, stamp: Stamp { counter, actor }, action };
+    app.apply(&event, actor, grant).map_err(|_| "not accepted")
+}
+```
+
+All parameters other than `bytes` above must come from the host's authenticated
+envelope and authorization lookup, not from the action payload.
+
+## Action encoding v1
+
+All fields are single bytes. Pixel: `[1, 0, x, y, color]`. Checklist:
+`[1, 1, slot, done, length, UTF-8 label bytes...]`; `done` is exactly 0 or 1,
+`length` is 0–64, and empty labels require `done = 0`. Exact length is
+required, with no trailing bytes. Coordinates, palette and slot must be in
+range. Labels reject Unicode control characters and bidi formatting controls
+U+061C, U+200E–U+200F, U+202A–U+202E, and U+2066–U+206F, including on direct
+`apply`. This is not a general Unicode spoofing or text-sanitization guarantee.
 
 The host must decide a consistent authorization policy for offline delivery.
 Convergence holds only when replicas apply the same set of valid events; if
@@ -49,16 +77,17 @@ Each cell/slot retains the maximum `(counter, actor, value)` in lexicographic
 order. This is deterministic, commutative and idempotent even for duplicate,
 reordered or equivocated events, provided the same authorized set is applied.
 It is not wall-clock last-write-wins or a full causal CRDT; a hostile actor can
-choose a huge counter, and counter exhaustion requires a new instance or a
+choose a huge counter (up to `u64::MAX - 1`), and counter exhaustion requires a new instance or a
 host-defined migration. Equal stamps use the value as a deterministic
 tie-break. Losing values are not retained. Bounds apply to state, not host
 queues, event history, decoding allocations, CPU rate or number of instances;
 the host must limit those separately. No membership, signatures, encryption,
-wire codec, durable storage, UI, networking, or access control backend is
+envelope codec, durable storage, UI, networking, or access control backend is
 provided. Scoped pseudonyms are still linkable within an instance.
 
 Run from this directory: `cargo test -j 1` and
-`cargo run -j 1 --example simulator`. Build standalone; it has no dependencies.
+`cargo run -j 1 --example simulator` (three participants, disconnect and
+rejoin). Build standalone; it has no dependencies.
 
 ## Design research
 
