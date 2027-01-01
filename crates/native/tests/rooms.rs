@@ -1,4 +1,6 @@
-use iarsee_native::{Event, Panel, Service, Snapshot};
+use iarsee_direct::fingerprint;
+use iarsee_native::{Event, Panel, Service, SessionBinding, Snapshot, display_pin, inspect_card};
+use sha2::{Digest, Sha256};
 use std::{
     io::{BufRead, BufReader, Write},
     process::{Command, Stdio},
@@ -32,17 +34,96 @@ async fn cancel_then_pair_reject_wrong_recipient_and_end() {
     assert!(a.host("bad\nname", "127.0.0.1", &card).is_err());
     a.host("a", "127.0.0.1", &card).unwrap();
     a.leave();
+    assert!(a.session_binding().is_none());
     a.host("a", "127.0.0.1", &card).unwrap();
     let Event::Invitation(inv) = next(&mut a).await else {
         panic!("expected invitation")
     };
     assert!(other.join("wrong", &inv).is_err());
+    assert!(other.session_binding().is_none());
     b.join("b", &inv).unwrap();
     assert!(matches!(next(&mut a).await,Event::Connected(n) if n=="b"));
     assert!(matches!(next(&mut b).await,Event::Connected(n) if n=="a"));
     a.leave();
     assert!(matches!(next(&mut b).await, Event::Ended(reason) if reason.contains("left the room")));
     assert!(b.poll().is_none());
+}
+
+#[tokio::test]
+async fn device_pin_tracks_manual_restore_without_starting_a_session() {
+    let rt = Handle::current();
+    let original = Service::new(&rt);
+    let saved = original.save_device().unwrap();
+    let pin = fingerprint(&original.card().unwrap()).unwrap();
+    let mut service = Service::new(&rt);
+    let temporary = service.device_pin().unwrap();
+    assert!(temporary != pin);
+    assert!(display_pin(temporary) == service.fingerprint());
+    service.restore_device(&saved).unwrap();
+    assert!(service.device_pin() == Some(pin));
+    assert!(display_pin(pin) == service.fingerprint());
+    assert!(display_pin(pin) == inspect_card(&service.card().unwrap()).unwrap());
+    assert!(service.session_binding().is_none());
+    assert!(service.poll().is_none());
+}
+
+#[tokio::test]
+async fn binding_follows_polled_connection_and_changes_with_each_invitation() {
+    let rt = Handle::current();
+    let initial_tasks = rt.metrics().num_alive_tasks();
+    let (mut host, mut guest) = (Service::new(&rt), Service::new(&rt));
+    for service in [&mut host, &mut guest] {
+        assert!(service.session_binding().is_none());
+        assert!(service.poll().is_none());
+    }
+    assert_eq!(rt.metrics().num_alive_tasks(), initial_tasks);
+    let card = guest.card().unwrap();
+    let host_pin = fingerprint(&host.card().unwrap()).unwrap();
+    let guest_pin = fingerprint(&card).unwrap();
+    let mut previous = None;
+    for host_leaves in [true, false] {
+        host.host("host", "127.0.0.1", &card).unwrap();
+        let Event::Invitation(invite) = next(&mut host).await else {
+            panic!("missing invitation");
+        };
+        assert!(host.session_binding().is_none());
+        guest.join("guest", &invite).unwrap();
+        assert!(guest.session_binding().is_none());
+        let room: [u8; 32] = Sha256::digest(invite.as_bytes()).into();
+        assert!(previous != Some(room));
+        previous = Some(room);
+
+        assert!(matches!(next(&mut host).await, Event::Connected(_)));
+        let expected = SessionBinding {
+            room,
+            local_pin: host_pin,
+            peer_pin: guest_pin,
+        };
+        assert!(host.session_binding() == Some(expected));
+
+        // A receipt proves the guest worker has queued Connected before we poll it.
+        let id = host.send("hello").unwrap();
+        assert!(matches!(next(&mut host).await, Event::Submitted(i) if i == id));
+        assert!(matches!(next(&mut host).await, Event::Acknowledged(i) if i == id));
+        assert!(guest.session_binding().is_none());
+        assert!(matches!(next(&mut guest).await, Event::Connected(_)));
+        let reversed = SessionBinding {
+            room,
+            local_pin: guest_pin,
+            peer_pin: host_pin,
+        };
+        assert!(guest.session_binding() == Some(reversed));
+        assert!(matches!(next(&mut guest).await, Event::Text(t) if t == "hello"));
+        let (leaving, remaining) = if host_leaves {
+            (&mut host, &mut guest)
+        } else {
+            (&mut guest, &mut host)
+        };
+        leaving.leave();
+        assert!(leaving.session_binding().is_none());
+        assert!(matches!(next(remaining).await, Event::Ended(_)));
+        assert!(remaining.session_binding().is_none());
+    }
 }
 
 // Only the test binaries exchange synthetic public setup data via private

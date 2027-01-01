@@ -7,7 +7,12 @@ pub use apps::{Panel, Snapshot};
 use iarsee_direct::{Device, Host, fingerprint, inspect, join};
 use iarsee_room_core::{Action, Change, DeviceId, Effect, MAX_FRAME, Room, RoomId, printable};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, net::Ipv4Addr, time::Duration};
+use std::{
+    collections::BTreeMap,
+    net::Ipv4Addr,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     runtime::Handle,
@@ -33,6 +38,16 @@ pub enum Event {
     Ended(String),
 }
 
+/// Identifies one authenticated session. A fresh invitation changes `room`
+/// even for the same devices. This conveys no lasting trust or stable reconnect ID.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct SessionBinding {
+    /// Full SHA-256 digest of the reviewed invitation.
+    pub room: [u8; 32],
+    pub local_pin: [u8; 32],
+    pub peer_pin: [u8; 32],
+}
+
 struct Session {
     task: JoinHandle<()>,
     events: mpsc::Receiver<Event>,
@@ -46,6 +61,7 @@ struct Session {
     displayed: [Option<[u8; 16]>; 2],
     next: u64,
     connected: bool,
+    binding: Arc<OnceLock<SessionBinding>>,
 }
 
 impl Drop for Session {
@@ -67,7 +83,15 @@ enum Start {
     Join(String),
 }
 
-fn display(pin: [u8; 32]) -> String {
+struct Setup {
+    device: Device,
+    remote: [u8; 32],
+    start: Start,
+    name: String,
+}
+
+/// Formats a full device fingerprint for comparison during room review.
+pub fn display_pin(pin: [u8; 32]) -> String {
     pin.as_chunks::<4>()
         .0
         .iter()
@@ -77,11 +101,13 @@ fn display(pin: [u8; 32]) -> String {
 }
 
 pub fn inspect_card(card: &str) -> Result<String, String> {
-    fingerprint(card).map(display).map_err(|e| e.to_string())
+    fingerprint(card)
+        .map(display_pin)
+        .map_err(|e| e.to_string())
 }
 pub fn inspect_invite(invite: &str) -> Result<String, String> {
     inspect(invite)
-        .map(|(address, host, _)| format!("{address} · {}", display(host)))
+        .map(|(address, host, _)| format!("{address} · {}", display_pin(host)))
         .map_err(|e| e.to_string())
 }
 
@@ -112,11 +138,24 @@ impl Service {
             .map(Device::card)
             .ok_or_else(|| UNAVAILABLE.into())
     }
+    /// Public fingerprint of the current temporary or manually restored device.
+    pub fn device_pin(&self) -> Option<[u8; 32]> {
+        self.device.as_ref().map(Device::fingerprint)
+    }
     pub fn fingerprint(&self) -> String {
-        self.device
-            .as_ref()
-            .map(|d| display(d.fingerprint()))
+        self.device_pin()
+            .map(display_pin)
             .unwrap_or_else(|| UNAVAILABLE.into())
+    }
+    /// Available after [`Self::poll`] returns [`Event::Connected`] until
+    /// [`Self::leave`] or polling [`Event::Ended`]. Performs no I/O.
+    pub fn session_binding(&self) -> Option<SessionBinding> {
+        self.session
+            .as_ref()
+            .filter(|s| s.connected)?
+            .binding
+            .get()
+            .copied()
     }
     pub fn host(&mut self, name: &str, ip: &str, card: &str) -> Result<(), String> {
         let remote = fingerprint(card).map_err(|e| e.to_string())?;
@@ -125,7 +164,7 @@ impl Service {
     }
     pub fn join(&mut self, name: &str, invite: &str) -> Result<(), String> {
         let (_, remote, guest) = inspect(invite).map_err(|e| e.to_string())?;
-        if self.device.as_ref().map(Device::fingerprint) != Some(guest) {
+        if self.device_pin() != Some(guest) {
             return Err("This invitation is for another device.".into());
         }
         self.start(name, remote, Start::Join(invite.into()))
@@ -143,7 +182,6 @@ impl Service {
         if device.fingerprint() == remote {
             return Err("Choose a different device.".into());
         }
-        let name = name.to_owned();
         let (commands, edits) = mpsc::channel(32);
         // One outstanding approval and one cancellation per built-in app.
         let (controls, priority) = mpsc::channel(4);
@@ -152,8 +190,16 @@ impl Service {
         let (tx, events) = mpsc::channel(128);
         let gate = Gate::default();
         let worker_gate = gate.clone();
+        let setup = Setup {
+            device,
+            remote,
+            start,
+            name: name.to_owned(),
+        };
+        let binding = Arc::new(OnceLock::new());
+        let worker_binding = binding.clone();
         let task = self.runtime.spawn(async move {
-            let result = connect(device, remote, start, name, rx, &tx, worker_gate).await;
+            let result = connect(setup, rx, &tx, worker_gate, &worker_binding).await;
             let reason = result
                 .err()
                 .unwrap_or_else(|| "Your guest or host left the room.".into());
@@ -172,6 +218,7 @@ impl Service {
             displayed: [None; 2],
             next: 1,
             connected: false,
+            binding,
         });
         Ok(())
     }
@@ -242,14 +289,18 @@ impl Commands {
 }
 type Events = mpsc::Sender<Event>;
 async fn connect(
-    device: Device,
-    remote: [u8; 32],
-    start: Start,
-    name: String,
+    setup: Setup,
     commands: Commands,
     events: &Events,
     gate: Gate,
+    binding: &OnceLock<SessionBinding>,
 ) -> Result<(), String> {
+    let Setup {
+        device,
+        remote,
+        start,
+        name,
+    } = setup;
     let (mut channel, invite, creator) = match start {
         Start::Create(ip, card) => {
             let host = Host::bind(&device, ip, &card)
@@ -272,10 +323,11 @@ async fn connect(
         ),
     };
     // Bind the transcript to the exact reviewed one-time invitation.
-    let id = RoomId(Sha256::digest(invite.as_bytes())[..16].try_into().unwrap());
+    let digest: [u8; 32] = Sha256::digest(invite.as_bytes()).into();
+    let id = RoomId(digest[..16].try_into().unwrap());
+    let local_pin = device.fingerprint();
     let source = DeviceId(remote);
-    let room =
-        Room::open(id, DeviceId(device.fingerprint()), source, creator).map_err(|_| INVALID)?;
+    let room = Room::open(id, DeviceId(local_pin), source, creator).map_err(|_| INVALID)?;
     let mut hello = Vec::from(id.0);
     hello.extend_from_slice(name.as_bytes());
     write(&mut channel, &hello).await?;
@@ -287,10 +339,17 @@ async fn connect(
         .and_then(|bytes| std::str::from_utf8(bytes).ok())
         .filter(|s| printable(s, 64))
         .ok_or(INVALID)?;
+    binding
+        .set(SessionBinding {
+            room: digest,
+            local_pin,
+            peer_pin: remote,
+        })
+        .map_err(|_| INVALID)?;
     events
         .try_send(Event::Connected(name.to_owned()))
         .map_err(|_| LIMIT)?;
-    let apps = Apps::new(id, device.fingerprint(), remote, creator, gate);
+    let apps = Apps::new(id, local_pin, remote, creator, gate);
     run(channel, room, source, commands, events, apps)
         .await
         .map_err(String::from)
