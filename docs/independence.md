@@ -72,6 +72,15 @@ and macOS results. No signed Independence installer or public release.
   moved setup review to the footer. An earlier instrumented two-window
   fixture stopped during keyboard navigation before pairing. A full
   desktop chat and app exchange remains unverified.
+- `b3456b9dd613ee8741f19376dee2337de28557ed`: fixed shared dialog
+  scrolling and added `python -B smoke.py --portable target/iarsee-windows-dev.zip --check-scroll`.
+  The packaged Windows test passed at 840 × 560 logical pixels (125%),
+  including wheel and Page Up/Down, with the Settings bottom actions
+  visible and the header and footer fixed. Checked Plugins scrolling
+  separately from the shorter panels. All 175 desktop tests, formatting,
+  strict Clippy and portable verification passed. Development ZIP:
+  139 files, 29,536,659 bytes, SHA-256
+  `b86be2fd1505cc6d76402f7e397d547ccd122e19663c795fb027060550308785`.
 - Rebuild after code changes. Each end of a test connection must use
   the same revision: the consent payload changed in `ae6d37b`. Never mix
   results from the earlier portable preview with a corrected build.
