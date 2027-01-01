@@ -55,3 +55,32 @@ already authenticated for the bound room and pins. The checkpoint contains no
 crypto session state. SQLite metadata and checkpoint size may remain visible;
 authenticated older databases can still be restored. Message bodies are
 plaintext in application memory.
+
+## Two-client catch-up test
+
+Run `cargo test --offline --locked -j1 --test catch_up` in this crate.
+[`tests/catch_up.rs`](tests/catch_up.rs) gives each client its own temporary
+database and test key. It models crashes **between commits** by dropping both
+clients and reopening both stores. At each restart the caller checks the two
+stored bindings against a stable synthetic room ID and independently supplied
+device pins, with local and peer roles reversed on the other client. Only then
+does the caller explicitly resume and retry pending sequences with their
+original bytes. All handoffs and ACKs are local calls.
+
+- A restart after enqueue or submission preserves the work. If the receiver
+  committed before the ACK was lost, retry returns `Duplicate` without a
+  second write. A committed ACK removes that sequence from subsequent retries.
+  Both directions finish with empty outboxes and one ordered copy of each
+  message in the receiver’s replay window.
+- A changed peer or room, conflicting bytes, and gaps in messages or ACKs
+  leave the checkpoints unchanged. Even if all 64 ACKs are lost, the full
+  outbox still fits the peer’s replay window. After catch-up, the next message
+  displaces the oldest replay entry; retrying that entry returns `ReplayExpired`.
+
+The native `SessionBinding.room` identifies one invitation and changes with a
+fresh invitation, even for the same devices. Production resumption still needs
+a stable conversation ID, explicit review, fresh peer authentication, vault
+integration and authenticated transport for messages and ACKs. The test uses
+no network and establishes no exactly-once UI or app effects. Resuming delivery
+grants no app permissions: the host must check current consent, scope and grant
+generation before applying any app action, including a retry.
