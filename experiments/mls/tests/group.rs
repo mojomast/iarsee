@@ -1,3 +1,10 @@
+//! In-memory fixture: preverified device pins and a single trusted sequencer.
+//! Only serialized Commits with inline membership changes are logged for replay.
+//! There is no application history replay, durable storage, rollback protection,
+//! transport, group role policy, or procedure for replacing a verified pin.
+//! A bad Commit selected by the sequencer would stall this fixture; it does not
+//! model consensus, a malicious relay, or recovery from invalid selections.
+
 use openmls::prelude::tls_codec::Deserialize as _;
 use openmls::prelude::*;
 use openmls_basic_credential::SignatureKeyPair;
@@ -53,7 +60,7 @@ impl Device {
         package
     }
 
-    fn join(&self, wire: &[u8]) -> MlsGroup {
+    fn join(&self, wire: &[u8], pins: &[&CredentialWithKey]) -> MlsGroup {
         let MlsMessageBodyIn::Welcome(welcome) =
             MlsMessageIn::tls_deserialize_exact(wire).unwrap().extract()
         else {
@@ -62,10 +69,14 @@ impl Device {
         let config = MlsGroupJoinConfig::builder()
             .use_ratchet_tree_extension(true)
             .build();
-        StagedWelcome::new_from_welcome(&self.provider, &config, welcome, None)
-            .unwrap()
-            .into_group(&self.provider)
-            .unwrap()
+        let staged =
+            StagedWelcome::new_from_welcome(&self.provider, &config, welcome, None).unwrap();
+        assert!(staged.members().all(|member| is_pinned(
+            pins,
+            &member.credential,
+            &member.signature_key
+        )));
+        staged.into_group(&self.provider).unwrap()
     }
 
     fn send(&self, group: &mut MlsGroup, text: &[u8]) -> Vec<u8> {
@@ -81,22 +92,112 @@ impl Device {
             panic!("expected encrypted application message");
         };
         let processed = group.process_message(&self.provider, message).unwrap();
-        assert_eq!(processed.credential(), &sender.credential.credential);
+        assert!(pinned_sender(group, &processed, &[&sender.credential]));
         let ProcessedMessageContent::ApplicationMessage(message) = processed.into_content() else {
             panic!("expected application payload");
         };
         assert_eq!(message.into_bytes(), text);
     }
 
-    fn apply_commit(&self, group: &mut MlsGroup, wire: &[u8], sender: &Self) {
-        let processed = group
-            .process_message(&self.provider, protocol_message(wire))
-            .unwrap();
-        assert_eq!(processed.credential(), &sender.credential.credential);
+    fn apply_commit(
+        &self,
+        group: &mut MlsGroup,
+        wire: &[u8],
+        pins: &[&CredentialWithKey],
+    ) -> Result<(), CommitRejection> {
+        let message = protocol_message(wire);
+        if message.group_id() != group.group_id() || message.epoch() != group.epoch() {
+            return Err(CommitRejection::WrongGroupOrEpoch);
+        }
+        let processed = group.process_message(&self.provider, message).unwrap();
+        if !pinned_sender(group, &processed, pins) {
+            return Err(CommitRejection::UnpinnedSender);
+        }
+        let sender_credential = processed.credential().clone();
         let ProcessedMessageContent::StagedCommitMessage(commit) = processed.into_content() else {
             panic!("expected staged Commit");
         };
+        // This fixture handles inline adds/removes and self-updates. It has no
+        // policy for accepting separately proposed updates or changing pins.
+        assert!(commit.update_proposals().next().is_none());
+        if let Some(leaf) = commit.update_path_leaf_node()
+            && (leaf.credential() != &sender_credential
+                || !is_pinned(pins, leaf.credential(), leaf.signature_key().as_slice()))
+        {
+            return Err(CommitRejection::UnpinnedLeaf);
+        }
+        for add in commit.add_proposals() {
+            let leaf = add.add_proposal().key_package().leaf_node();
+            if !is_pinned(pins, leaf.credential(), leaf.signature_key().as_slice()) {
+                return Err(CommitRejection::UnpinnedLeaf);
+            }
+        }
         group.merge_staged_commit(&self.provider, *commit).unwrap();
+        Ok(())
+    }
+}
+
+// Pins model device bindings verified independently of the MLS messages. This
+// fixture has exactly one pinned signing key per BasicCredential.
+fn is_pinned(pins: &[&CredentialWithKey], credential: &Credential, key: &[u8]) -> bool {
+    pins.iter()
+        .any(|pin| &pin.credential == credential && pin.signature_key.as_slice() == key)
+}
+
+fn pinned_sender(
+    group: &MlsGroup,
+    processed: &ProcessedMessage,
+    pins: &[&CredentialWithKey],
+) -> bool {
+    let Sender::Member(index) = processed.sender() else {
+        return false;
+    };
+    group.member_at(*index).is_some_and(|member| {
+        &member.credential == processed.credential()
+            && is_pinned(pins, &member.credential, &member.signature_key)
+    })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CommitRejection {
+    WrongGroupOrEpoch,
+    UnpinnedSender,
+    UnpinnedLeaf,
+}
+
+// One trusted, in-process sequencer for one group: first submission for the
+// next open epoch wins. Clients still validate the selected bytes through MLS.
+struct CommitLog {
+    group_id: GroupId,
+    first_epoch: u64,
+    commits: Vec<Vec<u8>>,
+}
+
+impl CommitLog {
+    fn new(group: &MlsGroup) -> Self {
+        Self {
+            group_id: group.group_id().clone(),
+            first_epoch: group.epoch().as_u64(),
+            commits: Vec::new(),
+        }
+    }
+
+    fn accept(&mut self, wire: &[u8]) -> bool {
+        let message = protocol_message(wire);
+        if message.content_type() != ContentType::Commit
+            || message.group_id() != &self.group_id
+            || message.epoch().as_u64() != self.first_epoch + self.commits.len() as u64
+        {
+            return false;
+        }
+        self.commits.push(wire.to_vec());
+        true
+    }
+
+    fn next(&self, group: &MlsGroup) -> Option<&[u8]> {
+        assert_eq!(group.group_id(), &self.group_id);
+        let offset = group.epoch().as_u64().checked_sub(self.first_epoch)?;
+        self.commits.get(offset as usize).map(Vec::as_slice)
     }
 }
 
@@ -107,12 +208,12 @@ fn protocol_message(wire: &[u8]) -> ProtocolMessage {
         .unwrap()
 }
 
-#[test]
-fn three_devices_exchange_and_change_membership_with_creator_offline() {
-    let alice = Device::new("alice");
-    let bob = Device::new("bob");
-    let carol = Device::new("carol");
-    let dana = Device::new("dana");
+fn three_member_group(
+    alice: &Device,
+    bob: &Device,
+    carol: &Device,
+) -> (MlsGroup, MlsGroup, MlsGroup) {
+    let pins = [&alice.credential, &bob.credential, &carol.credential];
     let config = MlsGroupCreateConfig::builder()
         .ciphersuite(SUITE)
         .use_ratchet_tree_extension(true)
@@ -129,24 +230,42 @@ fn three_devices_exchange_and_change_membership_with_creator_offline() {
         .add_members(
             &alice.provider,
             &alice.signer,
-            &[bob.key_package_for(&alice), carol.key_package_for(&alice)],
+            &[bob.key_package_for(alice), carol.key_package_for(alice)],
         )
         .unwrap();
     alice_group.merge_pending_commit(&alice.provider).unwrap();
     let welcome = welcome.to_bytes().unwrap();
-    let mut bob_group = bob.join(&welcome);
-    let mut carol_group = carol.join(&welcome);
+    let bob_group = bob.join(&welcome, &pins);
+    let carol_group = carol.join(&welcome, &pins);
     assert_eq!(bob_group.epoch(), alice_group.epoch());
     assert_eq!(carol_group.epoch(), alice_group.epoch());
     assert_eq!(bob_group.members().count(), 3);
+    (alice_group, bob_group, carol_group)
+}
+
+#[test]
+fn offline_creator_replays_ordered_commits_and_rejoins_the_exchange() {
+    let alice = Device::new("alice");
+    let bob = Device::new("bob");
+    let carol = Device::new("carol");
+    let dana = Device::new("dana");
+    let pins = [
+        &alice.credential,
+        &bob.credential,
+        &carol.credential,
+        &dana.credential,
+    ];
+    let (mut alice_group, mut bob_group, mut carol_group) =
+        three_member_group(&alice, &bob, &carol);
+    let offline_epoch = alice_group.epoch();
+    let mut log = CommitLog::new(&alice_group);
 
     let initial = b"three-member epoch";
     let wire = bob.send(&mut bob_group, initial);
     alice.receive(&mut alice_group, &wire, &bob, initial);
     carol.receive(&mut carol_group, &wire, &bob, initial);
 
-    // Alice remains a member, but has no involvement in what follows.
-    drop((alice_group, alice));
+    // Alice remains a member but keeps her pre-offline group state untouched.
     let offline = b"the creator is offline";
     let wire = carol.send(&mut carol_group, offline);
     bob.receive(&mut bob_group, &wire, &carol, offline);
@@ -154,9 +273,28 @@ fn three_devices_exchange_and_change_membership_with_creator_offline() {
     let (commit, welcome, _) = bob_group
         .add_members(&bob.provider, &bob.signer, &[dana.key_package_for(&bob)])
         .unwrap();
+    let add = commit.to_bytes().unwrap();
+    let competing = carol_group
+        .self_update(
+            &carol.provider,
+            &carol.signer,
+            LeafNodeParameters::default(),
+        )
+        .unwrap();
+    let competing = competing.commit().to_bytes().unwrap();
+    assert_eq!(protocol_message(&competing).epoch(), offline_epoch);
+    assert!(log.accept(&add));
+    assert!(!log.accept(&competing));
+    assert!(!log.accept(&add));
+    carol_group
+        .clear_pending_commit(carol.provider.storage())
+        .unwrap();
     bob_group.merge_pending_commit(&bob.provider).unwrap();
-    carol.apply_commit(&mut carol_group, &commit.to_bytes().unwrap(), &bob);
-    let mut dana_group = dana.join(&welcome.to_bytes().unwrap());
+    let selected = log.next(&carol_group).unwrap();
+    carol
+        .apply_commit(&mut carol_group, selected, &pins)
+        .unwrap();
+    let mut dana_group = dana.join(&welcome.to_bytes().unwrap(), &pins);
     assert_eq!(bob_group.members().count(), 4);
     assert_eq!(carol_group.epoch(), bob_group.epoch());
     assert_eq!(dana_group.epoch(), bob_group.epoch());
@@ -179,10 +317,13 @@ fn three_devices_exchange_and_change_membership_with_creator_offline() {
             &[dana_group.own_leaf_index()],
         )
         .unwrap();
+    let remove = commit.to_bytes().unwrap();
+    assert!(log.accept(&remove));
     carol_group.merge_pending_commit(&carol.provider).unwrap();
-    let commit = commit.to_bytes().unwrap();
-    bob.apply_commit(&mut bob_group, &commit, &carol);
-    dana.apply_commit(&mut dana_group, &commit, &carol);
+    let selected = log.next(&bob_group).unwrap();
+    assert_eq!(log.next(&dana_group), Some(selected));
+    bob.apply_commit(&mut bob_group, selected, &pins).unwrap();
+    dana.apply_commit(&mut dana_group, selected, &pins).unwrap();
     assert_eq!(bob_group.members().count(), 3);
     assert_eq!(carol_group.epoch(), bob_group.epoch());
     assert!(!dana_group.is_active());
@@ -195,4 +336,87 @@ fn three_devices_exchange_and_change_membership_with_creator_offline() {
             .process_message(&dana.provider, protocol_message(&wire))
             .is_err()
     );
+
+    assert_eq!(alice_group.epoch(), offline_epoch);
+    assert_eq!(
+        alice.apply_commit(&mut alice_group, &remove, &pins),
+        Err(CommitRejection::WrongGroupOrEpoch)
+    );
+    assert!(
+        alice_group
+            .process_message(&alice.provider, protocol_message(&wire))
+            .is_err()
+    );
+    while let Some(commit) = log.next(&alice_group) {
+        alice.apply_commit(&mut alice_group, commit, &pins).unwrap();
+    }
+    assert_eq!(alice_group.epoch().as_u64(), offline_epoch.as_u64() + 2);
+    let roster = alice_group.members().collect::<Vec<_>>();
+    for peer_group in [&bob_group, &carol_group] {
+        assert_eq!(alice_group.epoch(), peer_group.epoch());
+        assert!(
+            alice_group.epoch_authenticator().as_slice()
+                == peer_group.epoch_authenticator().as_slice()
+        );
+        assert_eq!(roster, peer_group.members().collect::<Vec<_>>());
+    }
+    assert_eq!(
+        alice.apply_commit(&mut alice_group, &add, &pins),
+        Err(CommitRejection::WrongGroupOrEpoch)
+    );
+    alice.receive(&mut alice_group, &wire, &bob, removed);
+
+    let resumed = b"alice caught up";
+    let wire = alice.send(&mut alice_group, resumed);
+    bob.receive(&mut bob_group, &wire, &alice, resumed);
+    carol.receive(&mut carol_group, &wire, &alice, resumed);
+    let reply = b"all three are back";
+    let wire = carol.send(&mut carol_group, reply);
+    alice.receive(&mut alice_group, &wire, &carol, reply);
+    bob.receive(&mut bob_group, &wire, &carol, reply);
+    let confirmed = b"bob confirms";
+    let wire = bob.send(&mut bob_group, confirmed);
+    alice.receive(&mut alice_group, &wire, &bob, confirmed);
+    carol.receive(&mut carol_group, &wire, &bob, confirmed);
+}
+
+#[test]
+fn valid_mls_commit_does_not_authorize_an_unpinned_signing_key() {
+    let alice = Device::new("alice");
+    let bob = Device::new("bob");
+    let carol = Device::new("carol");
+    let new_bob = Device::new("bob");
+    let (mut alice_group, mut bob_group, mut carol_group) =
+        three_member_group(&alice, &bob, &carol);
+    let before = bob_group.epoch();
+    let change = bob_group
+        .self_update_with_new_signer(
+            &bob.provider,
+            &bob.signer,
+            NewSignerBundle {
+                signer: &new_bob.signer,
+                credential_with_key: new_bob.credential.clone(),
+            },
+            LeafNodeParameters::default(),
+        )
+        .unwrap()
+        .commit()
+        .to_bytes()
+        .unwrap();
+
+    // OpenMLS staged the authentic Commit, but Alice still pins Bob's old key.
+    let old_pins = [&alice.credential, &bob.credential, &carol.credential];
+    assert_eq!(
+        alice.apply_commit(&mut alice_group, &change, &old_pins),
+        Err(CommitRejection::UnpinnedLeaf)
+    );
+    // Carol has independently re-paired. The signing key of the old leaf is
+    // stale even though the proposed replacement matches her current pin.
+    let new_pins = [&alice.credential, &new_bob.credential, &carol.credential];
+    assert_eq!(
+        carol.apply_commit(&mut carol_group, &change, &new_pins),
+        Err(CommitRejection::UnpinnedSender)
+    );
+    assert_eq!(alice_group.epoch(), before);
+    assert_eq!(carol_group.epoch(), before);
 }
