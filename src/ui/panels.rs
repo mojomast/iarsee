@@ -13,6 +13,36 @@ impl Iarsee {
             let network = &self.ws.links[key.0].session.name;
             matches(&format!("{name} {network}")).then(|| (name.clone(), Choice::Switch(key)))
         });
+        let entry_points = [
+            (
+                "Create room",
+                "/room create host invite private LAN",
+                Choice::Room(rooms::Action::Create),
+            ),
+            (
+                "Join room",
+                "/room join invitation private LAN",
+                Choice::Room(rooms::Action::Join),
+            ),
+            (
+                "LAN rooms",
+                "/rooms native private chat",
+                Choice::Room(rooms::Action::Home),
+            ),
+            (
+                "Connect to IRC",
+                "/connect /server network",
+                Choice::Open(Overlay::Connect),
+            ),
+            (
+                "Explore the Lab",
+                "/demo offline iarsee lab",
+                Choice::Run("/demo".into()),
+            ),
+        ]
+        .into_iter()
+        .filter(|(title, keywords, _)| matches(&format!("{title} {keywords}")))
+        .map(|(title, _, choice)| (title.into(), choice));
         let tools = [
             (
                 "Getting started",
@@ -24,7 +54,6 @@ impl Iarsee {
                 "/channel /bans topic modes",
                 Overlay::Channel,
             ),
-            ("Connect to a server", "/connect /server", Overlay::Connect),
             ("Saved profiles", "/profiles networks", Overlay::Profiles),
             ("Join a channel", "/join /j", Overlay::Join),
             ("Channel browser", "/list directory", Overlay::Directory),
@@ -83,7 +112,6 @@ impl Iarsee {
             ("Search mentions", "/mentions"),
             ("Next buffer", "/next"),
             ("Previous buffer", "/prev"),
-            ("Open iarsee Lab", "/demo"),
             ("Show IRC help", "/help"),
             ("Reload theme", "/reload"),
             ("Disconnect", "/disconnect"),
@@ -110,6 +138,7 @@ impl Iarsee {
             return buffers
                 .take(3)
                 .chain(apps.take(2))
+                .chain(entry_points.take(2))
                 .chain(tools)
                 .take(8)
                 .collect();
@@ -193,6 +222,7 @@ impl Iarsee {
 
         exact
             .into_iter()
+            .chain(entry_points)
             .chain(apps)
             .chain(self.ws.profiles.iter().enumerate().filter_map(|(i, p)| {
                 let label = format!("{} · {}", p.address(), p.nick);
@@ -246,6 +276,7 @@ impl Iarsee {
                                 | Overlay::Links
                                 | Overlay::Unread
                                 | Overlay::Shortcuts
+                                | Overlay::Rooms
                         )
                     )
                 {
@@ -323,7 +354,11 @@ impl Iarsee {
                             .gap_2()
                             .flex_none()
                             .child(self.panel_key("Esc"))
-                            .child(self.panel_note("Close")),
+                            .child(self.panel_note(if self.overlay == Some(Overlay::Rooms) {
+                                self.room_close_label()
+                            } else {
+                                "Close"
+                            })),
                     )
                     .child(footer),
             )
@@ -340,12 +375,12 @@ impl Iarsee {
             Overlay::Welcome => (
                 Glyph::Mark,"Welcome to iarsee", format!("{}  /  {}",crate::VERSION,crate::CODENAME),
                 col().gap_2()
-                    .child(self.panel_note("Start in the offline Lab. You can try the apps here before joining a real server."))
+                    .child(self.panel_note("Start a private LAN room, connect to an IRC network, or try iarsee offline."))
                     .children([
-                        ("01","Explore #lounge","Practice chat, /me waves and nickname menus.",Choice::Run("/demo".into())),
-                        ("02","Try a channel app","Make a quiz or dock a live signal monitor.",Choice::Open(Overlay::Demos)),
-                        ("03","Join a network","Set up TLS, a nickname and an optional saved login.",Choice::Open(Overlay::Connect)),
-                        ("04","Make it yours","Change the pixel fonts, animation and effects.",Choice::Open(Overlay::Appearance)),
+                        ("01","Create room","Invite one verified guest on your LAN.",Choice::Room(rooms::Action::Create)),
+                        ("02","Join room","Share your public device card and preview a host’s invitation.",Choice::Room(rooms::Action::Join)),
+                        ("03","Connect to IRC","Set up TLS, a nickname and an optional saved login.",Choice::Open(Overlay::Connect)),
+                        ("04","Explore the Lab","Try chat and apps in the offline #lounge.",Choice::Run("/demo".into())),
                     ].into_iter().map(|(number,title,hint,action)|self.tap(title,action,cx)
                         .p_3().gap_3().bg(rgb(self.ws.theme.bg))
                         .child(self.display(number,self.ws.theme.accent,16.))
@@ -353,6 +388,10 @@ impl Iarsee {
                         .child(self.icon(Glyph::ChevronRight,13.,self.ws.theme.secondary))))
                     .into_any_element(),
                 self.panel_action("What's new",Choice::Open(Overlay::About),true,cx).into_any_element()
+            ),
+            Overlay::Rooms => (
+                Glyph::MessagesSquare,"LAN rooms","Private chat for two devices".into(),
+                self.room_panel(cx).into_any_element(), self.room_footer(cx)
             ),
             Overlay::Channel => (
                 Glyph::Hash,"Channel manager",buffer.clone(),self.channel_panel(cx).into_any_element(),
@@ -699,6 +738,7 @@ impl Iarsee {
                 Choice::Invoke(..) => (Glyph::Puzzle, "Local app".into()),
                 Choice::LoadProfile(_) => (Glyph::Radio, "Profile".into()),
                 Choice::Draft(_) => (Glyph::ArrowUp, "Compose".into()),
+                Choice::Room(_) => (Glyph::MessagesSquare, "LAN room".into()),
                 Choice::Open(p) => (
                     match p {
                         Overlay::Connect => Glyph::Radio,

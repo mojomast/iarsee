@@ -1,0 +1,315 @@
+//! Private rooms have a dedicated queue, channel and event sink. This crate
+//! has no dependency on the desktop, Lab, IRC, log store or plugin workers.
+#![forbid(unsafe_code)]
+use iarsee_direct::{Device, Host, fingerprint, inspect, join};
+use iarsee_room_core::{Action, Change, DeviceId, Effect, MAX_FRAME, Room, RoomId, printable};
+use sha2::{Digest, Sha256};
+use std::{collections::BTreeMap, net::Ipv4Addr, time::Duration};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    runtime::Handle,
+    sync::mpsc,
+    task::JoinHandle,
+    time::{Instant, timeout},
+};
+
+const LOST: &str = "Connection lost. Unacknowledged messages may not have arrived.";
+const INVALID: &str = "Room data was invalid or incompatible. Session closed.";
+const BUSY: &str = "Room queue full. Wait for delivery before sending more.";
+const UNAVAILABLE: &str = "Cannot create a local device. No connection was made.";
+const IO_LIMIT: Duration = Duration::from_secs(10);
+
+pub enum Event {
+    Invitation(String),
+    Connected(String),
+    Text(String),
+    Submitted(u64),
+    Acknowledged(u64),
+    Ended(String),
+}
+
+struct Session {
+    task: JoinHandle<()>,
+    events: mpsc::Receiver<Event>,
+    commands: mpsc::Sender<(u64, String)>,
+    next: u64,
+    connected: bool,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+pub struct Service {
+    runtime: Handle,
+    device: Option<Device>,
+    session: Option<Session>,
+}
+
+enum Start {
+    Create(Ipv4Addr, String),
+    Join(String),
+}
+
+fn display(pin: [u8; 32]) -> String {
+    pin.chunks_exact(4)
+        .map(|chunk| format!("{:08X}", u32::from_be_bytes(chunk.try_into().unwrap())))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+pub fn inspect_card(card: &str) -> Result<String, String> {
+    fingerprint(card).map(display).map_err(|e| e.to_string())
+}
+pub fn inspect_invite(invite: &str) -> Result<String, String> {
+    inspect(invite)
+        .map(|(address, host, _)| format!("{address} · {}", display(host)))
+        .map_err(|e| e.to_string())
+}
+
+impl Service {
+    pub fn new(runtime: &Handle) -> Self {
+        Self {
+            runtime: runtime.clone(),
+            device: Device::generate().ok(),
+            session: None,
+        }
+    }
+    pub fn card(&self) -> Result<String, String> {
+        self.device
+            .as_ref()
+            .map(Device::card)
+            .ok_or_else(|| UNAVAILABLE.into())
+    }
+    pub fn fingerprint(&self) -> String {
+        self.device
+            .as_ref()
+            .map(|d| display(d.fingerprint()))
+            .unwrap_or_else(|| UNAVAILABLE.into())
+    }
+    pub fn host(&mut self, name: &str, ip: &str, card: &str) -> Result<(), String> {
+        let remote = fingerprint(card).map_err(|e| e.to_string())?;
+        let address = ip.parse().map_err(|_| "Choose a local IPv4 address.")?;
+        self.start(name, remote, Start::Create(address, card.into()))
+    }
+    pub fn join(&mut self, name: &str, invite: &str) -> Result<(), String> {
+        let (_, remote, guest) = inspect(invite).map_err(|e| e.to_string())?;
+        if self.device.as_ref().map(Device::fingerprint) != Some(guest) {
+            return Err("This invitation is for another device.".into());
+        }
+        self.start(name, remote, Start::Join(invite.into()))
+    }
+    fn start(&mut self, name: &str, remote: [u8; 32], start: Start) -> Result<(), String> {
+        if self.session.is_some() {
+            return Err("Leave the current room first.".into());
+        }
+        if !printable(name, 64) {
+            return Err(
+                "Use a display name of 1–64 UTF-8 bytes without control characters.".into(),
+            );
+        }
+        let device = self.device.clone().ok_or(UNAVAILABLE)?;
+        if device.fingerprint() == remote {
+            return Err("Choose a different device.".into());
+        }
+        let name = name.to_owned();
+        let (commands, rx) = mpsc::channel(32);
+        let (tx, events) = mpsc::channel(128);
+        let task = self.runtime.spawn(async move {
+            let result = connect(device, remote, start, name, rx, &tx).await;
+            let reason = result
+                .err()
+                .unwrap_or_else(|| "Your guest or host left the room.".into());
+            let _ = tx.send(Event::Ended(reason)).await;
+        });
+        self.session = Some(Session {
+            task,
+            events,
+            commands,
+            next: 1,
+            connected: false,
+        });
+        Ok(())
+    }
+    pub fn send(&mut self, text: &str) -> Result<u64, String> {
+        if !printable(text, 4096) {
+            return Err("Send 1–4096 UTF-8 bytes without control characters.".into());
+        }
+        let s = self.session.as_mut().filter(|s| s.connected).ok_or(LOST)?;
+        let id = s.next;
+        s.commands.try_send((id, text.into())).map_err(|_| BUSY)?;
+        s.next += 1;
+        Ok(id)
+    }
+    pub fn leave(&mut self) {
+        self.session = None;
+    }
+    pub fn poll(&mut self) -> Option<Event> {
+        let s = self.session.as_mut()?;
+        let event = match s.events.try_recv() {
+            Ok(event) => event,
+            Err(mpsc::error::TryRecvError::Empty) => return None,
+            Err(mpsc::error::TryRecvError::Disconnected) => Event::Ended(LOST.into()),
+        };
+        match event {
+            Event::Connected(_) => s.connected = true,
+            Event::Ended(_) => self.leave(),
+            _ => {}
+        }
+        Some(event)
+    }
+}
+
+type Commands = mpsc::Receiver<(u64, String)>;
+type Events = mpsc::Sender<Event>;
+async fn connect(
+    device: Device,
+    remote: [u8; 32],
+    start: Start,
+    name: String,
+    commands: Commands,
+    events: &Events,
+) -> Result<(), String> {
+    let (mut channel, invite, creator) = match start {
+        Start::Create(ip, card) => {
+            let host = Host::bind(&device, ip, &card)
+                .await
+                .map_err(|e| e.to_string())?;
+            let invite = host.invitation();
+            events
+                .try_send(Event::Invitation(invite.clone()))
+                .map_err(|_| BUSY)?;
+            (
+                host.accept().await.map_err(|e| e.to_string())?,
+                invite,
+                true,
+            )
+        }
+        Start::Join(invite) => (
+            join(&device, &invite).await.map_err(|e| e.to_string())?,
+            invite,
+            false,
+        ),
+    };
+    // Bind the transcript to the exact reviewed one-time invitation.
+    let id = RoomId(Sha256::digest(invite.as_bytes())[..16].try_into().unwrap());
+    let source = DeviceId(remote);
+    let room =
+        Room::open(id, DeviceId(device.fingerprint()), source, creator).map_err(|_| INVALID)?;
+    let mut hello = Vec::from(id.0);
+    hello.extend_from_slice(name.as_bytes());
+    write(&mut channel, &hello).await?;
+    let peer = timeout(IO_LIMIT, read(&mut channel))
+        .await
+        .map_err(|_| LOST)??;
+    let name = peer
+        .strip_prefix(&id.0)
+        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        .filter(|s| printable(s, 64))
+        .ok_or(INVALID)?;
+    events
+        .try_send(Event::Connected(name.to_owned()))
+        .map_err(|_| BUSY)?;
+    run(channel, room, source, commands, events)
+        .await
+        .map_err(String::from)
+}
+
+async fn write(w: &mut (impl AsyncWrite + Unpin), frame: &[u8]) -> Result<(), &'static str> {
+    timeout(IO_LIMIT, async {
+        w.write_u32(frame.len() as u32).await?;
+        w.write_all(frame).await?;
+        w.flush().await
+    })
+    .await
+    .map_err(|_| LOST)?
+    .map_err(|_| LOST)
+}
+
+async fn read(r: &mut (impl AsyncRead + Unpin)) -> Result<Vec<u8>, &'static str> {
+    let n = r.read_u32().await.map_err(|_| LOST)? as usize;
+    if n > MAX_FRAME {
+        return Err(INVALID);
+    }
+    let mut bytes = vec![0; n];
+    r.read_exact(&mut bytes).await.map_err(|_| LOST)?;
+    Ok(bytes)
+}
+
+async fn run(
+    channel: iarsee_direct::Channel,
+    mut room: Room,
+    source: DeviceId,
+    mut commands: Commands,
+    events: &Events,
+) -> Result<(), &'static str> {
+    let (mut reader, mut writer) = tokio::io::split(channel);
+    let mut pending = BTreeMap::new();
+    let mut beat = tokio::time::interval(Duration::from_secs(5));
+    beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut last = Instant::now();
+    let mut budget = 256;
+    let mut attempts = 0;
+    loop {
+        // Preserve a partially read header/body across command and timer ticks.
+        let frame = timeout(Duration::from_secs(25), read(&mut reader));
+        tokio::pin!(frame);
+        let data = loop {
+            tokio::select! {
+                value=&mut frame=>break value.map_err(|_|LOST)??,
+                cmd=commands.recv(), if room.unacknowledged()<iarsee_room_core::WINDOW=>{
+                    let Some((id,text))=cmd else {return Ok(());};
+                    let (sent,bytes)=room.local(Action::Message(text)).map_err(|_|BUSY)?;
+                    write(&mut writer,&bytes).await?;
+                    pending.insert(sent.1,id);
+                    events.try_send(Event::Submitted(id)).map_err(|_|BUSY)?;
+                }
+                _=beat.tick()=>{
+                    if attempts>=3{return Err(LOST);}
+                    if let Some(bytes)=room.retry(){
+                        attempts+=1;
+                        write(&mut writer,bytes).await?;
+                    }else{
+                        write(&mut writer,&[]).await?;
+                    }
+                }
+            }
+        };
+        if last.elapsed() >= Duration::from_secs(1) {
+            budget = 256;
+            last = Instant::now();
+        }
+        if budget == 0 {
+            return Err(BUSY);
+        }
+        budget -= 1;
+        if data.is_empty() {
+            continue;
+        }
+        let update = room.receive(source, &data).map_err(|_| INVALID)?;
+        match update.effect {
+            Effect::Applied(_, Change::Text(text)) => {
+                events.try_send(Event::Text(text)).map_err(|_| BUSY)?
+            }
+            Effect::Applied(_, Change::Left) => return Ok(()),
+            Effect::Applied(_, _) => return Err(INVALID),
+            Effect::Acknowledged(ids) => {
+                attempts = 0;
+                for seq in ids {
+                    if let Some(id) = pending.remove(&seq) {
+                        events.try_send(Event::Acknowledged(id)).map_err(|_| BUSY)?;
+                    }
+                }
+            }
+            // Direct TLS is ordered. A gap here indicates a protocol failure;
+            // retransmission windows are for transports that can reorder.
+            Effect::Replay | Effect::Gap => return Err("Incomplete synchronization. Pair again."),
+            Effect::Duplicate => {}
+        }
+        for reply in update.replies {
+            write(&mut writer, &reply).await?;
+        }
+    }
+}

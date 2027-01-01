@@ -24,9 +24,10 @@ mod ui;
 mod workspace;
 
 use gpui_kit::{component::TitleBar, *};
+use iarsee_native as native;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const CODENAME: &str = "Ritz";
+const CODENAME: &str = "Independence";
 
 fn spawn_main_window(handle: tokio::runtime::Handle, cx: &mut App) {
     let bounds = ui::layout::startup_bounds(cx)

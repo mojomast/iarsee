@@ -1,0 +1,11 @@
+[package]
+name = "iarsee-native"
+version = "0.2.0"
+publish = false
+edition = "2024"
+
+[dependencies]
+iarsee-room-core = { path = "../room-core" }
+iarsee-direct = { path = "../direct" }
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt", "macros", "io-util", "time", "sync"] }

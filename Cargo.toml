@@ -1,12 +1,13 @@
 [package]
 name = "iarsee"
-version = "0.1.4"
-description = "Desktop IRC client with pixel typography and channel apps for WebAssembly and native code"
+version = "0.2.0"
+description = "Private LAN rooms and desktop IRC with pixel typography and programmable apps"
 repository = "https://github.com/mojomast/iarsee"
 edition = "2024"
 publish = false
 
 [dependencies]
+iarsee-native = { path = "crates/native" }
 iarsee-sdk = { path = "sdk" }
 gpui-kit = "=1.2.0"
 fontdue = "0.9"

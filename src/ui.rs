@@ -30,6 +30,7 @@ mod directory;
 mod friends;
 mod links;
 mod navigation;
+mod rooms;
 use navigation::whois_target;
 pub(crate) mod layout;
 mod script_studio;
@@ -102,6 +103,7 @@ enum Overlay {
     Plugins,
     Catalog,
     Peers,
+    Rooms,
     Directory,
     Friends,
     Studio,
@@ -135,6 +137,7 @@ enum Choice {
     PopApp,
     PopChat,
     Peer(contacts::Action),
+    Room(rooms::Action),
     Directory(directory::Action),
     Friend(friends::Action),
     Studio(script_studio::Action),
@@ -198,6 +201,7 @@ pub struct Iarsee {
     links: links::Links,
     catalog: catalog::Catalog,
     contacts: contacts::Contacts,
+    rooms: rooms::Rooms,
     art_frame: u64,
     art_visible: bool,
     reel: about::Reel,
@@ -329,7 +333,13 @@ impl Iarsee {
             })
             .detach();
         }
-        composer.update(cx, |s, cx| s.focus(window, cx));
+        let welcome = !crate::platform::database_path().exists();
+        let panel_focus = cx.focus_handle();
+        if welcome {
+            window.focus(&panel_focus, cx);
+        } else {
+            composer.update(cx, |s, cx| s.focus(window, cx));
+        }
         cx.spawn_in(window, async move |weak, cx| {
             let watcher = theme::watch();
             let mut reload_at = None;
@@ -397,6 +407,7 @@ impl Iarsee {
                             cx.notify();
                         }
                         this.poll_contacts(window, cx);
+                        this.poll_rooms(window, cx);
                         this.poll_friends(window, cx);
                         if this.applied_theme != Some(this.ws.theme_revision) {
                             this.desktop_restore(cx);
@@ -440,6 +451,7 @@ impl Iarsee {
         .detach();
         Self {
             contacts: contacts::Contacts::new(&runtime, window, cx),
+            rooms: rooms::Rooms::new(&runtime, window, cx),
             runtime: runtime.clone(),
             directory: directory::Directory::new(window, cx),
             friends: friends::Friends::new(window, cx),
@@ -469,8 +481,8 @@ impl Iarsee {
             floating: None,
             tls: true,
             forget: None,
-            overlay: None,
-            panel_focus: cx.focus_handle(),
+            overlay: welcome.then_some(Overlay::Welcome),
+            panel_focus,
             menu: None,
             choice: 0,
             drafts: HashMap::new(),
@@ -586,6 +598,7 @@ impl Iarsee {
             Some(Overlay::Directory) => self.ws.channel.directory.clear(),
             Some(Overlay::Friends) => self.friends.hide(window, cx),
             Some(Overlay::Peers) => self.contacts.hide(window, cx),
+            Some(Overlay::Rooms) => self.rooms.hide(window, cx),
             Some(Overlay::Connect) => self.clear_password(window, cx),
             Some(Overlay::Links) => self.links.cancel(),
             _ => {}
@@ -695,6 +708,18 @@ impl Iarsee {
             }
             Choice::Dismiss => {}
             Choice::Peer(action) => self.peer_action(action, window, cx),
+            Choice::Room(action) => {
+                if self.overlay != Some(Overlay::Rooms) {
+                    if !matches!(
+                        action,
+                        rooms::Action::Home | rooms::Action::Create | rooms::Action::Join
+                    ) {
+                        return;
+                    }
+                    self.open(Overlay::Rooms, window, cx);
+                }
+                self.room_action(action, window, cx);
+            }
             Choice::Directory(action) => self.directory_action(action, window, cx),
             Choice::Friend(action) => self.friend_action(action, window, cx),
             Choice::Studio(action) => self.studio_action(action, window, cx),
@@ -984,7 +1009,15 @@ impl Iarsee {
                     _ => None,
                 };
                 let app = app_command(&input);
-                let result = if let Some(page) = contacts::Page::command(&lower) {
+                let result = if let Some(action) = match lower.as_str() {
+                    "/rooms" | "/room" => Some(rooms::Action::Home),
+                    "/room create" => Some(rooms::Action::Create),
+                    "/room join" => Some(rooms::Action::Join),
+                    _ => None,
+                } {
+                    self.act(Choice::Room(action), window, cx);
+                    Ok(())
+                } else if let Some(page) = contacts::Page::command(&lower) {
                     self.open(Overlay::Peers, window, cx);
                     self.peer_action(contacts::Action::Page(page), window, cx);
                     Ok(())

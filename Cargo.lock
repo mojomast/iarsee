@@ -3853,7 +3853,7 @@ dependencies = [
 
 [[package]]
 name = "iarsee"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3863,6 +3863,7 @@ dependencies = [
  "fontdue",
  "gpui-kit",
  "hex",
+ "iarsee-native",
  "iarsee-sdk",
  "image",
  "libc",
@@ -3888,6 +3889,39 @@ dependencies = [
  "webpki-roots",
  "windows-sys 0.61.2",
  "zeroize",
+]
+
+[[package]]
+name = "iarsee-direct"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "rcgen",
+ "ring",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-rustls",
+ "zeroize",
+]
+
+[[package]]
+name = "iarsee-native"
+version = "0.2.0"
+dependencies = [
+ "iarsee-direct",
+ "iarsee-room-core",
+ "sha2 0.10.9",
+ "tokio",
+]
+
+[[package]]
+name = "iarsee-room-core"
+version = "0.2.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
