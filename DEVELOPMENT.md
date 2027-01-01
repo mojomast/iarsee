@@ -54,6 +54,7 @@ Paths are relative to the [source tree](https://github.com/mojomast/iarsee).
 | Local routines | `src/automation.rs`, `src/workspace.rs` | Bound work per event, reject history and self echoes, revoke on leave. |
 | Detached windows | `src/ui/chat_window.rs` | Check connection identity and destination before sending. |
 | Contacts | `src/ui/contacts.rs`, `src/peers.rs`, `src/peers/{identity,session,transfer}.rs` | Invitation expiry, vault failures, transfer consent, recovery and no-overwrite saves. |
+| Private LAN rooms | `crates/native`, `crates/delivery`, `src/peers/identity/rooms`, `src/ui/rooms` | [Integration ledger](docs/independence.md), interrupted delivery, protected copies and fresh bilateral app consent. |
 | Paired apps | `src/peers/play.rs`, `src/plugins/peer.rs`, `src/ui/contacts/apps.rs` | [Definition format](demos/ready-board/README.md), exact-byte matching, round grants, offline previews and loopback tests. |
 | Desktop ports | `src/platform.rs`, `src/credentials.rs`, `src/plugins/launcher.rs` | [Native checklist](PORTING.md), [Linux](LINUX.md), [macOS](MACOS.md) and [worker supervision](UNIX-WORKERS.md). |
 
@@ -70,6 +71,34 @@ A selectable label underneath supplies hit testing. A line that needs
 wrapping, formatting or a different script goes through the native shaper
 as a unit. Test mixed scripts, long URLs, selected text and Windows scaling
 when changing either path.
+
+### LAN room recovery checks
+
+Run `python -B scripts/check_independence.py --offline --target-dir crates/native/target`
+for the nine standalone manifests after populating the Cargo cache. The
+desktop tests use an injected vault. The operator-assisted Windows
+`scripts/rooms_smoke.py` checks IRC isolation on loopback. Use temporary
+identities there: deleting its temporary directories cannot remove OS credentials.
+
+For real vault checks use disposable OS accounts and profiles, synthetic
+messages and a separate test LAN with internet blocked. Use matching builds
+and record the platform, build hash and outcome without credentials or chat text.
+
+1. Follow [the LAN walkthrough](GUIDE.md#private-lan-rooms). Save one
+   identity, exchange ten distinct messages and save a chat and an unsent
+   draft. Send another message. Confirm a second save cannot replace either copy.
+2. Exit both clients and disconnect the test LAN. Start the first client.
+   Deny vault access and confirm there is no plaintext fallback. Restore access,
+   restore the device and cancel fingerprint review once before revealing.
+   Verify the saved senders, receipt labels and both pages. The last message
+   and draft should be absent from saved chat. Verify the separate draft.
+3. Confirm deletion of one copy. Restart and verify the other copy remains
+   readable. Inspect the test profile, SQLite journals and IRC history for
+   synthetic plaintext. Repeat in the opposite deletion order.
+4. Reconnect the test LAN, pair afresh and interrupt delivery. Compare abrupt
+   loss with an explicit Leave. Check that review never sends, and that a
+   newly paired session starts with no app permissions. Dispose of the test
+   accounts, credentials and profiles together.
 
 ### Extension boundaries
 

@@ -221,17 +221,19 @@ def main():
                 lines = fixture.received()
                 if not any(line.upper().startswith(b"JOIN ") and CHANNEL.encode() in line.lower() for line in lines):
                     raise RuntimeError("local IRC fixture did not receive a JOIN for the test channel")
-                confirm("Open Rooms in both owned instances. On guest choose Join room and copy its public "
+                confirm("Open Rooms in both owned instances. Use temporary identities throughout; do not "
+                        "save or restore an identity. On guest choose Join room and copy its public "
                         "device card; paste it into host Create room. Use display names Host and Guest, "
                         "host address exactly 127.0.0.1. Compare full fingerprints. Create and copy the "
                         "invitation on host, paste on guest; verify its preview is 127.0.0.1 and compare "
-                        "the host fingerprint before joining. Confirm both show Connected.")
+                        "the host fingerprint before joining. Confirm both show the direct TLS chat.")
                 confirm(f"Send this exact synthetic text in HOST Rooms: {marker_a}\n"
                         "Confirm GUEST Rooms visibly displays the exact text and host shows delivery.")
                 confirm(f"Send this exact synthetic text in GUEST Rooms: {marker_b}\n"
                         "Confirm HOST Rooms visibly displays the exact text and guest shows delivery.")
                 scan_profiles(profiles, (marker_a, marker_b))
-                confirm("Leave Rooms on both instances. Inspect the host's local IRC channel and other "
+                confirm("Choose Leave room on host. On guest verify the peer left, then discard the live "
+                        "chat and draft. Inspect the host's local IRC channel and other "
                         "visible IRC views: neither synthetic text is displayed there. Confirm both rooms "
                         "were left and the texts are absent from IRC.")
                 for process in processes:
