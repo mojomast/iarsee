@@ -52,7 +52,7 @@ impl Iarsee {
                         .child(div().child(rooms.service.fingerprint()))
                         .child(note("Save stores this device key locally. Restore it manually after restarting. You can use a temporary device if storage is unavailable."))
                         .child(note("Room identity is separate from Contacts. Messages and shared app contents are never saved."))
-                        .when(rooms.identity.busy().is_none(), |device| device.child(
+                        .when(rooms.identity.busy().is_none() && rooms.identity.background_notice().is_none(), |device| device.child(
                             row()
                                 .flex_wrap()
                                 .gap_2()

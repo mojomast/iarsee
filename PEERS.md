@@ -1,5 +1,21 @@
 # Trusted contacts and peer-to-peer transport
 
+## Independence private LAN rooms
+
+Use [the room walkthrough](GUIDE.md#private-lan-rooms) for `/rooms`.
+This two-device preview has its own identity, composer and in-memory
+history. A public device card (`iarsee-device-v1.`) and one-use invitation
+(`iarsee-room-v1.`) establish a direct TLS 1.3 connection after fingerprint
+review. The invitation discloses the host endpoint and device information.
+Only manual private, link-local or loopback IPv4 is supported. There is no
+automatic discovery, relay fallback or native connection to IRC.
+
+Saving the device protects its private key with a separate OS-vault-backed
+store. It does not save peer trust, chats or app contents. A profile backup
+alone is insufficient to restore the device; an older valid snapshot may
+still be accepted. Compare both fingerprints again when pairing.
+The Contacts commands below use different keys, invitations and transports.
+
 ## Tailcat development build
 
 **Use an updated build on both sides.** One-to-one invitations now carry

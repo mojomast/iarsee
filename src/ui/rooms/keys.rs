@@ -69,7 +69,10 @@ impl Rooms {
         use super::Action::*;
         use Target::{Button, Input};
         match self.stage {
-            Stage::Home if self.identity.busy().is_some() => vec![],
+            Stage::Home if self.identity.busy().is_some() => vec![Button(Cancel)],
+            Stage::Home if self.identity.background_notice().is_some() => {
+                vec![Button(Create), Button(Join)]
+            }
             Stage::Home => vec![
                 Button(Create),
                 Button(Join),

@@ -1,6 +1,6 @@
 # Windows desktop independence baseline
 
-Baseline artifact: `target/iarsee-windows-dev.zip` from the parent workspace,
+Baseline artifact: preserved locally as `target/iarsee-tailcat-baseline.zip`,
 identified as Tailcat at commit `b1c48f06e6acc64f7f8739baf714e9c3ee940183`.
 The ZIP is 29,093,036 bytes (27.74 MiB); its 131 entries total 72,175,321
 uncompressed bytes (68.83 MiB). SHA-256:
@@ -29,6 +29,18 @@ The application process was PID 93468; cleanup used its retained process handle.
 These are one-run proxy measurements, not a benchmark distribution or an
 independently isolated offline result.
 
+## Independence preview · d3d4ffc
+
+The first verified Windows development ZIP contained 138 entries,
+29,520,104 bytes compressed and 73,396,030 bytes unpacked. SHA-256:
+`337d95def487a6aba2fcabf4a2a9ad3f037acec29be5213871e2b5c24e58b53d`.
+One fresh-profile `--local-lab` run on the same host measured 0.865 s to a
+responsive window, 10.467 ms first `WM_NULL`, 0.937% of one core over
+10 seconds, 132,280,320 bytes working set and 102,449,152 private bytes.
+The subsequent ten pings ranged from 0.0116 to 0.0887 ms. Networking
+was neither blocked nor monitored. The development archive name is reused;
+identify this measurement by hash. Single trials cannot establish a speedup.
+
 ## Repeatable procedure
 
 Use Windows with Python 3.11+ and an interactive desktop, preferably a disposable
@@ -39,7 +51,7 @@ or a connectivity test. Do not use it on a connected host without such a block.
 From the parent workspace, for the baseline:
 
 ```powershell
-python -B target/team-i/scripts/measure_desktop.py target/iarsee-windows-dev.zip --offline-isolated
+python -B scripts/measure_desktop.py target/iarsee-tailcat-baseline.zip --offline-isolated
 ```
 
 For the integrated build, supply its ZIP instead, keeping the same host, display,

@@ -502,7 +502,18 @@ impl Iarsee {
 
 #[cfg(test)]
 mod tests {
-    use super::{Sharing, Snapshot, Stage};
+    use super::{PRESETS, Panel, Sharing, Snapshot, Stage, first_tool};
+
+    #[test]
+    fn presets_only_select_the_initial_tab() {
+        assert_eq!(
+            PRESETS.map(first_tool),
+            [None, Some(Panel::Board), Some(Panel::List)]
+        );
+        for preset in PRESETS {
+            assert!(preset.template().shared().permission_requests.is_empty());
+        }
+    }
 
     #[test]
     fn shell_reports_only_connection_and_sharing_state() {

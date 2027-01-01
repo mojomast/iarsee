@@ -33,6 +33,25 @@ this. To try two separate profiles on one machine, enter `127.0.0.1`.
    up to 128 chat lines in memory. The device save excludes chats, drafts
    and shared app data. There is no restart recovery or asynchronous delivery.
    Each direction allows 16,384 events and 64 unacknowledged events.
+6. **Hide room** keeps the session and any sharing active. Use `/rooms` to
+   return. **Leave room** clears the transcript and draft. A disconnect
+   clears app state and leaves a read-only transcript and unsent draft
+   until you discard them. “Delivery unconfirmed” means the peer may
+   already have the message.
+
+Classic starts in chat, Creative Studio opens the Pixel Board consent
+screen, and Developer opens Checklist. This is a local starting view.
+Your choice grants no permissions and leaves the other device's layout
+alone. Use Tab or Shift+Tab to move between controls, the arrow keys
+within the palette and board, and Enter or Space to activate a button.
+The checklist reserves 16 additions per device. Either person can
+complete or remove a row. Concurrent changes to one cell or row resolve
+to a single value. Use matching development builds on both ends.
+
+The [workspace file example](crates/workspaces/README.md),
+[offline poll editor](crates/studio/README.md) and
+[sprite transfer example](crates/room-apps/README.md) run separately
+from the desktop. Receiving their data never installs or runs code.
 
 ## Ritz and existing IRC workflows
 
