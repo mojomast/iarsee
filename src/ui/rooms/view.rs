@@ -156,9 +156,9 @@ impl Iarsee {
                     .children(rooms.binding.as_ref().map(|binding| self.original_devices(binding)))
                     .child(note("These messages may already have arrived. Sending them again could create duplicates. No messages will be retried automatically."))
                     .child(note("Newest first · Only the last 128 chat lines are available. Copying text may leave it in clipboard history."))
-                    .children(rooms.lines.iter().rev().filter_map(|line| {
+                    .children(rooms.lines.iter().enumerate().rev().filter_map(|(index, line)| {
                         let delivery = line.unconfirmed()?;
-                        Some(callout().child(note(delivery.label(true)))
+                        Some(callout().id(("unconfirmed-message", index)).child(note(delivery.label(true)))
                             .child(Label::new(line.text.clone()).selectable(true)))
                     }))
             }
@@ -213,14 +213,14 @@ impl Iarsee {
             .child(row().gap_2()
                 .when(page > 0, |row| row.child(self.room_button("Newer", Action::ChatPage(page - 1), false, cx)))
                 .when(page + 1 < pages, |row| row.child(self.room_button("Older", Action::ChatPage(page + 1), false, cx))))
-            .children(lines.iter().rev().skip(page * CHAT_PAGE).take(CHAT_PAGE).map(|line| {
+            .children(lines.iter().enumerate().rev().skip(page * CHAT_PAGE).take(CHAT_PAGE).map(|(index, line)| {
                 let label = match line.source {
                     Source::Peer => "Peer",
                     Source::LocalDelivered => "You · Delivered to device",
                     Source::LocalUnconfirmed => "You · Sent · Delivery unconfirmed",
                     Source::LocalQueued => "You · Submission unconfirmed",
                 };
-                col().flex_none().p_2().gap_1().bg(rgb(t.bg))
+                col().id(("saved-chat-line", index)).flex_none().p_2().gap_1().bg(rgb(t.bg))
                     .child(tag(label, t.secondary))
                     .child(Label::new(line.text.to_string()).selectable(true))
             }))
