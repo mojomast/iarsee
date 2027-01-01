@@ -87,7 +87,48 @@ provided. Scoped pseudonyms are still linkable within an instance.
 
 Run from this directory: `cargo test -j 1` and
 `cargo run -j 1 --example simulator` (three participants, disconnect and
-rejoin). Build standalone; it has no dependencies.
+rejoin). Build standalone; the sprite handoff depends on `sha2`.
+
+## Local Pixel Board to Sprite Viewer
+
+`sprite` adds a separate, local-only consumer. It snapshots exactly 256
+row-major palette indices into an opaque, non-cloneable `PendingSprite`.
+SHA-256 covers a domain tag, transfer ID, both room and instance IDs, both
+app-scoped participant pseudonyms, both grant generations and the bytes. The
+source and destination types fix the packages to Pixel Board and Sprite
+Viewer. Delivery checks the digest, palette bounds and scope, and consumes the
+pending object even on failure. The viewer exposes only individual pixels and
+provenance; it has no resource export, forwarding, or event ingestion API.
+
+1. Create a `sprite::Provenance` with a fresh host-assigned transfer ID,
+   Pixel Board `Scope`, a distinct `ViewerScope` in the same room, and the
+   independently scoped producer and consumer IDs.
+2. Obtain explicit consent from both sides, represented by host-owned active
+   `TransferGrant`s with matching provenance and respectively `Direction::Export`
+   and `Direction::Import`. These are separate from room write grants; a write
+   grant does not authorize export. The host authenticates identities and
+   advances durable, never-reused grant generations on revoke/regrant.
+3. Call `SpriteBroker::prepare(&board, provenance, &export, &import)`. The
+   broker rejects duplicate transfer IDs for its lifetime, retaining at most
+   `MAX_TRANSFERS` (1024) IDs without eviction. At capacity it fails closed.
+4. Immediately before `SpriteViewer::deliver(pending, &export, &import)`,
+   fetch both **current** grants. Synchronize lookup, revocation and delivery
+   under the host's authorization lock or equivalent transaction. Changed
+   generations, revocation, wrong viewer and integrity failures reject without
+   changing the displayed sprite. `examples/sprite.rs` demonstrates the API
+   with synthetic grants; run `cargo run -j 1 --example sprite`.
+
+This is not a security boundary against a malicious host or native Rust caller:
+grant structs are host assertions, and a viewer's visible pixels can be copied
+outside this interface. The checksum detects corruption but is not a MAC or
+signature; it does not authenticate a sender. No external resource decoder or
+network format is provided. The host must control access to the broker and
+viewer, prevent onward forwarding/reconstruction and loops at integration
+boundaries, and ensure a unique transfer ID cannot be reused across brokers or
+process restarts (including failures after preparation). The in-memory broker
+alone does not provide durable or cross-process replay protection. Revocation
+cannot erase pixels already delivered. Never treat displayed pixels as an
+authorized new Pixel Board source.
 
 ## Design research
 

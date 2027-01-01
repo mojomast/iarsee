@@ -1,6 +1,8 @@
 //! Data-only, bounded room applications. See README for the host security contract.
 #![forbid(unsafe_code)]
 
+pub mod sprite;
+
 /// Wire protocol version. The host must reject unknown versions before applying.
 pub const VERSION: u8 = 1;
 pub const BOARD_SIDE: usize = 16;
