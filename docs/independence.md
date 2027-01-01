@@ -36,6 +36,12 @@ advance an integration gate. Each worker owns its listed paths only.
 | C1 binding | `cf17b39`, `team-delivery`, `crates/native/{src/lib.rs,tests/rooms.rs}` | authenticated hello → full session digest and exact device pins | VERIFIED `71a04d6` (worker `558ef1e`), 8 native tests | design a separate stable identifier for resumption |
 | C1 integration | `cf17b39`, coordinator, root manifests, `src/peers/identity*`, `src/ui/rooms*`, docs | both workers → explicit draft save and offline recovery | INTEGRATED `14db18f`, simulated vault and service restart | real vault on disposable profiles; interrupted key deletion |
 | B fixture | `cf17b39` then `14db18f`, coordinator, `target/team-pair` only | isolated debug build → two desktop processes exchanging text and board edits | VERIFIED loopback `aaae854`, draft review `e62cb9e` | private test pipe replaces clipboard; keep fixture out of builds |
+| C2 transcript | `297b6ff`, `team-transcript`, `crates/delivery/src/{lib,transcript}.rs`, transcript tests | authenticated store → immutable, strictly bounded chat copy | VERIFIED `257312d` (worker `8a755be`), queued label `439b1c7` | preserve historical labels and exact device roles |
+| C2 replay | `297b6ff`, `team-catchup`, `crates/delivery/{tests/catch_up.rs,README.md}` | existing delivery API → two independent durable queues | INTEGRATED `5111e46` (worker `32ee5fe`) | simulated handoff only; no native replay |
+| C2 desktop | `297b6ff`, coordinator, `src/peers/identity*`, `src/ui/rooms*`, docs | transcript → separate key, explicit save, offline review and deletion | INTEGRATED `439b1c7`, simulated vault | real vault, crash boundaries and physical LAN |
+| C2 review | `297b6ff`, read only | native service and UI → interruption and receipt semantics | COMPLETE | distinguish partial writes and absent receipts; disclose 128-line eviction |
+| C2 endings | `297b6ff`, `team-end-reasons`, `crates/native/{src/lib.rs,tests/rooms.rs}` | authenticated Leave vs interruption → typed termination | VERIFIED `71199d7` (worker `92cb341`), 12 native tests | measure silent timeout and partial writes |
+| C2 fixture | `20f09c4`, coordinator, `target/team-pair` only | desktop and debug-only interruption → two pages, separate deletion and one missing receipt | VERIFIED loopback `a728240` | keep stdout, test vault and fault injection isolated |
 
 Checkpoint order: **A** two encrypted headless clients, **B** two LAN
 desktops, **C** protected restart and catch-up, **D** group without
@@ -47,8 +53,9 @@ See [roadmap](../PLAN.md) and [existing platform procedure](../PORTING.md).
 
 **HOLD.** A passed on Windows loopback. B requires two physical desktops
 with external connectivity independently blocked. C supports manual device
-restore and one explicit local draft via the [checkpoint library](../crates/delivery/README.md).
-Chat history, unsaved text, outbox and app grants still end at exit. A restored valid old database
+restore, one explicit local draft and a separate chat copy via the
+[checkpoint library](../crates/delivery/README.md). Unsaved text, the live
+outbox and app grants still end at exit. A restored valid old database
 cannot be detected reliably; keep live ratchet state out of this store.
 D uses in-memory providers and a trusted test sequencer. E covers two
 live clients and separate synthetic three-way convergence. F has no
@@ -102,12 +109,30 @@ and macOS results. No signed Independence installer or public release.
   lifetime per participant. It exercises the review controls synthetically;
   humans must still compare fingerprints on separate physical devices.
 - `2d3535b8ea2a43b000e559abdf5a85c0dcd90123`: unsigned development archive
-  `target/iarsee-windows-dev.zip`, 139 files, 29,551,980 bytes, SHA-256
+  preserved as `target/iarsee-2d3535b.zip`, 139 files, 29,551,980 bytes, SHA-256
   `d8ced7edec0fdb85d7d6ad921e2bad4e0a8d75800500c956cf6c7c0396f214f1`.
   Frozen notices, eight Wasm protocols, Maple install, tamper rejection,
   update, caption hit tests and the 840 × 560 Settings/Plugins scroll
   regression passed. Extracted at `target/Independence-D8CED7ED/iarsee-windows-dev/iarsee.exe`,
   SHA-256 `1a4dea5f3a1e21dc22056f805d2968eaafc372bd2548285dd6192b2d6747d87f`.
+- `439b1c7de6049299f3621266105dac25f7d7d6f4`: 182 Windows desktop tests,
+  94 standalone tests across nine manifests, strict Clippy and formatting
+  passed. Native loopback distinguishes peer Leave, dropped connection after
+  submission, protocol error, setup failure and event queue exhaustion.
+  The simulated vault test saves peer text and a separate unsent draft,
+  drops both services and reads both offline after manual identity restore.
+  A separate test reopens both clients' encrypted queues after lost receipts,
+  including all 64 at capacity. It uses synthetic bindings and local calls.
+  The desktop still has no persistent delivery queue or network catch-up.
+- `20f09c4` fixed duplicate GPUI accessibility IDs in selectable chat rows
+  detected by the paired debug build. `a728240` on `independence/paired-desktops`
+  passed both Windows loopback runs. The first exchanged ten messages,
+  verified two board edits, restored the saved device within the host process,
+  deleted the draft, paged through the intact chat in both directions and
+  confirmed chat deletion. In the second, the guest received a final line
+  and the fixture closed the connection before its receipt. The host showed
+  only that line as unconfirmed. Both used synthetic text, private pipes and
+  a simulated vault. See [real-device checks](../DEVELOPMENT.md#lan-room-recovery-checks).
 - Rebuild after code changes. Each end of a test connection must use
   the same revision: the consent payload changed in `ae6d37b`. Never mix
   results from the earlier portable preview with a corrected build.
