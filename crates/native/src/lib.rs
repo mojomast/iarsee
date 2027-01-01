@@ -2,10 +2,12 @@
 //! has no dependency on the desktop, Lab, IRC, log store or plugin workers.
 #![forbid(unsafe_code)]
 mod apps;
+mod retry;
 use apps::{Apps, Command, Gate};
 pub use apps::{Panel, Snapshot};
 use iarsee_direct::{Device, Host, fingerprint, inspect, join};
 use iarsee_room_core::{Action, Change, DeviceId, Effect, MAX_FRAME, Room, RoomId, printable};
+use retry::{Attempt, Interrupted};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
@@ -108,6 +110,13 @@ pub struct Service {
     runtime: Handle,
     device: Option<Device>,
     session: Option<Session>,
+    // Coexists with a session only while a manual retry is pending.
+    interrupted: Option<Interrupted>,
+}
+
+enum Pairing {
+    New,
+    Retry,
 }
 
 enum Start {
@@ -120,6 +129,7 @@ struct Setup {
     remote: [u8; 32],
     start: Start,
     name: String,
+    retry: Option<Attempt>,
 }
 
 /// Formats a full device fingerprint for comparison during room review.
@@ -139,8 +149,16 @@ pub fn inspect_card(card: &str) -> Result<String, String> {
 }
 pub fn inspect_invite(invite: &str) -> Result<String, String> {
     inspect(invite)
-        .map(|(address, host, _)| format!("{address} · {}", display_pin(host)))
+        .map(|(address, host, _)| display_invite(address, host))
         .map_err(|e| e.to_string())
+}
+
+fn display_invite(address: std::net::SocketAddr, host: [u8; 32]) -> String {
+    format!("{address} · {}", display_pin(host))
+}
+
+fn invitation_digest(invite: &str) -> [u8; 32] {
+    Sha256::digest(invite.as_bytes()).into()
 }
 
 impl Service {
@@ -155,6 +173,7 @@ impl Service {
             return Err("Leave the room first.".into());
         }
         self.device = Some(Device::restore(bytes).map_err(|e| e.to_string())?);
+        self.interrupted = None;
         Ok(())
     }
     pub fn new(runtime: &Handle) -> Self {
@@ -162,6 +181,7 @@ impl Service {
             runtime: runtime.clone(),
             device: Device::generate().ok(),
             session: None,
+            interrupted: None,
         }
     }
     pub fn card(&self) -> Result<String, String> {
@@ -190,18 +210,36 @@ impl Service {
             .copied()
     }
     pub fn host(&mut self, name: &str, ip: &str, card: &str) -> Result<(), String> {
+        self.start_host(name, ip, card, Pairing::New)
+    }
+    fn start_host(
+        &mut self,
+        name: &str,
+        ip: &str,
+        card: &str,
+        pairing: Pairing,
+    ) -> Result<(), String> {
         let remote = fingerprint(card).map_err(|e| e.to_string())?;
         let address = ip.parse().map_err(|_| "Choose a local IPv4 address.")?;
-        self.start(name, remote, Start::Create(address, card.into()))
+        self.start(name, remote, Start::Create(address, card.into()), pairing)
     }
     pub fn join(&mut self, name: &str, invite: &str) -> Result<(), String> {
+        self.start_guest(name, invite, Pairing::New)
+    }
+    fn start_guest(&mut self, name: &str, invite: &str, pairing: Pairing) -> Result<(), String> {
         let (_, remote, guest) = inspect(invite).map_err(|e| e.to_string())?;
         if self.device_pin() != Some(guest) {
             return Err("This invitation is for another device.".into());
         }
-        self.start(name, remote, Start::Join(invite.into()))
+        self.start(name, remote, Start::Join(invite.into()), pairing)
     }
-    fn start(&mut self, name: &str, remote: [u8; 32], start: Start) -> Result<(), String> {
+    fn start(
+        &mut self,
+        name: &str,
+        remote: [u8; 32],
+        start: Start,
+        pairing: Pairing,
+    ) -> Result<(), String> {
         if self.session.is_some() {
             return Err("Leave the current room first.".into());
         }
@@ -214,6 +252,13 @@ impl Service {
         if device.fingerprint() == remote {
             return Err("Choose a different device.".into());
         }
+        let retry = match pairing {
+            Pairing::New => {
+                self.interrupted = None;
+                None
+            }
+            Pairing::Retry => Some(self.begin_retry(remote, &start)?),
+        };
         let (commands, edits) = mpsc::channel(32);
         // One outstanding approval and one cancellation per built-in app.
         let (controls, priority) = mpsc::channel(4);
@@ -227,6 +272,7 @@ impl Service {
             remote,
             start,
             name: name.to_owned(),
+            retry,
         };
         let binding = Arc::new(OnceLock::new());
         let worker_binding = binding.clone();
@@ -265,6 +311,7 @@ impl Service {
         Ok(id)
     }
     pub fn leave(&mut self) {
+        self.interrupted = None;
         if let Some(session) = self.session.take()
             && session.connected
         {
@@ -297,8 +344,20 @@ impl Service {
                 s.confirmed = snapshot.confirmed;
                 s.peer_revoked = snapshot.peer_revoked;
             }
-            Event::Connected(_) => s.connected = true,
-            Event::Ended(_) => self.session = None,
+            Event::Connected(_) => {
+                s.connected = true;
+                if let Some(mut prior) = self.interrupted.take() {
+                    prior.finish(true);
+                }
+            }
+            Event::Ended(ref reason) => {
+                if s.connected && *reason == EndReason::Interrupted {
+                    self.interrupted = s.binding.get().copied().and_then(Interrupted::new);
+                } else if let Some(prior) = &mut self.interrupted {
+                    prior.finish(false);
+                }
+                self.session = None;
+            }
             _ => {}
         }
         Some(event)
@@ -327,16 +386,41 @@ async fn connect(
     gate: Gate,
     binding: &OnceLock<SessionBinding>,
 ) -> Result<(), EndReason> {
+    let source = DeviceId(setup.remote);
+    let deadline = setup.retry.as_ref().map(|retry| retry.deadline);
+    let handshake = handshake(setup, events, gate, binding);
+    let (channel, room, apps) = match deadline {
+        Some(end) => tokio::time::timeout_at(end, handshake)
+            .await
+            .map_err(|_| retry::expired())??,
+        None => handshake.await?,
+    };
+    run(channel, room, source, commands, events, apps).await
+}
+
+async fn handshake(
+    setup: Setup,
+    events: &Events,
+    gate: Gate,
+    binding: &OnceLock<SessionBinding>,
+) -> Result<(iarsee_direct::Channel, Room, Apps), EndReason> {
     let Setup {
         device,
         remote,
         start,
         name,
+        retry,
     } = setup;
+    if let Some(attempt) = &retry {
+        attempt.check_deadline()?;
+    }
     let (mut channel, invite, creator) = match start {
         Start::Create(ip, card) => {
             let host = Host::bind(&device, ip, &card).await?;
             let invite = host.invitation();
+            if let Some(attempt) = &retry {
+                attempt.check_host_invite(&invite)?;
+            }
             events
                 .try_send(Event::Invitation(invite.clone()))
                 .map_err(|_| EndReason::Limit)?;
@@ -345,23 +429,30 @@ async fn connect(
         Start::Join(invite) => (join(&device, &invite).await?, invite, false),
     };
     // Bind the transcript to the exact reviewed one-time invitation.
-    let digest: [u8; 32] = Sha256::digest(invite.as_bytes()).into();
+    let digest = invitation_digest(&invite);
     let id = RoomId(digest[..16].try_into().unwrap());
     let local_pin = device.fingerprint();
     let source = DeviceId(remote);
     let room =
         Room::open(id, DeviceId(local_pin), source, creator).map_err(|_| EndReason::Protocol)?;
     let mut hello = Vec::from(id.0);
+    if let Some(attempt) = &retry {
+        attempt.extend_hello(&mut hello);
+    }
+    let prefix_len = hello.len();
     hello.extend_from_slice(name.as_bytes());
     write(&mut channel, &hello).await?;
     let peer = timeout(IO_LIMIT, read(&mut channel))
         .await
         .map_err(|_| EndReason::Interrupted)??;
     let name = peer
-        .strip_prefix(&id.0)
+        .strip_prefix(&hello[..prefix_len])
         .and_then(|bytes| std::str::from_utf8(bytes).ok())
         .filter(|s| printable(s, 64))
         .ok_or(EndReason::Protocol)?;
+    if let Some(attempt) = &retry {
+        attempt.check_deadline()?;
+    }
     binding
         .set(SessionBinding {
             room: digest,
@@ -373,7 +464,7 @@ async fn connect(
         .try_send(Event::Connected(name.to_owned()))
         .map_err(|_| EndReason::Limit)?;
     let apps = Apps::new(id, local_pin, remote, creator, gate);
-    run(channel, room, source, commands, events, apps).await
+    Ok((channel, room, apps))
 }
 
 async fn write(w: &mut (impl AsyncWrite + Unpin), frame: &[u8]) -> Result<(), EndReason> {
