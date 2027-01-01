@@ -15,6 +15,7 @@ const MAX_COUNT: i32 = 10_000;
 #[serde(deny_unknown_fields)]
 pub struct Attribution {
     pub project: String,
+    pub revision: u32,
     pub author: String,
     pub license: String,
     pub source: String,
@@ -22,9 +23,19 @@ pub struct Attribution {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct SourceVersion {
+    pub id: String,
+    pub revision: u32,
+    pub schema_version: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Project {
     pub version: u8,
     pub id: String,
+    pub revision: u32,
+    pub parent: Option<SourceVersion>,
     pub title: String,
     pub accent: String,
     pub lineage: Vec<Attribution>,
@@ -78,8 +89,13 @@ fn identifier(value: &str) -> bool {
 
 impl Project {
     pub fn validate(&self) -> Result<(), String> {
-        if self.version != 1 || !identifier(&self.id) || !text(&self.title) {
+        if self.version != 2 || !identifier(&self.id) || self.revision == 0 || !text(&self.title) {
             return Err("invalid version, identity, or title".into());
+        }
+        if let Some(parent) = &self.parent {
+            if !identifier(&parent.id) || parent.revision == 0 || parent.schema_version != 2 {
+                return Err("invalid immediate source version".into());
+            }
         }
         if self.accent.len() != 7
             || !self.accent.starts_with('#')
@@ -91,9 +107,10 @@ impl Project {
             return Err("attribution lineage required (maximum 16)".into());
         }
         for a in &self.lineage {
-            if ![&a.project, &a.author, &a.license, &a.source]
-                .iter()
-                .all(|s| text(s))
+            if a.revision == 0
+                || ![&a.project, &a.author, &a.license, &a.source]
+                    .iter()
+                    .all(|s| text(s))
             {
                 return Err("invalid attribution".into());
             }
@@ -151,38 +168,58 @@ pub fn check_source(
     accepted_license: &str,
 ) -> Result<(), String> {
     project.validate()?;
-    let origin = &project.lineage[0];
-    if origin.source != expected_source || origin.license != accepted_license {
+    if project != &bundled_project()
+        || expected_source != "bundled:community-poll-v1"
+        || accepted_license != "CC0-1.0"
+    {
         return Err("source or license does not match the reviewed claim".into());
     }
     Ok(())
 }
 
-/// An editor preserves all existing attribution and permits only bounded property edits.
+/// Generates a random identity using the operating system; failure is never downgraded.
+pub fn new_identity() -> Result<String, String> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(|e| format!("secure random unavailable: {e}"))?;
+    use std::fmt::Write as _;
+    let mut id = String::from("remix-");
+    for byte in bytes {
+        write!(&mut id, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    Ok(id)
+}
+
+/// Only the exact bundled starter can be remixed; lineage is preserved.
 pub struct Editor {
     project: Project,
 }
 impl Editor {
     pub fn remix(
         source: &Project,
-        new_id: &str,
         author: &str,
         expected_source: &str,
         accepted_license: &str,
     ) -> Result<Self, String> {
         check_source(source, expected_source, accepted_license)?;
-        if new_id == source.id || !identifier(new_id) || !text(author) || source.lineage.len() >= 16
-        {
-            return Err("new identity, author, or lineage invalid".into());
+        if !text(author) || source.lineage.len() >= 16 {
+            return Err("author or lineage invalid".into());
         }
+        let new_id = new_identity()?;
         let mut project = source.clone();
+        project.parent = Some(SourceVersion {
+            id: source.id.clone(),
+            revision: source.revision,
+            schema_version: source.version,
+        });
         project.lineage.push(Attribution {
-            project: source.id.clone(),
+            project: new_id.clone(),
+            revision: 1,
             author: author.into(),
             license: "Unspecified".into(),
             source: "local remix".into(),
         });
-        project.id = new_id.into();
+        project.id = new_id;
+        project.revision = 1;
         project.validate()?;
         Ok(Self { project })
     }
@@ -355,12 +392,15 @@ pub trait SyntheticBuilder {
 
 pub fn bundled_project() -> Project {
     Project {
-        version: 1,
+        version: 2,
         id: "community-poll".into(),
+        revision: 1,
+        parent: None,
         title: "Community poll".into(),
         accent: "#336699".into(),
         lineage: vec![Attribution {
             project: "community-poll".into(),
+            revision: 1,
             author: "Iarsee Studio contributors".into(),
             license: "CC0-1.0".into(),
             source: "bundled:community-poll-v1".into(),

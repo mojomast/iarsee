@@ -62,6 +62,11 @@ fn edit_preview_demo_export_and_recipient_review() {
         iarsee_studio::bundled_project().lineage[0]
     );
     assert_eq!(project.lineage[1].license, "Unspecified");
+    assert_eq!(project.lineage[1].project, project.id);
+    let parent = project.parent.as_ref().unwrap();
+    assert_eq!(parent.id, "community-poll");
+    assert_eq!(parent.revision, 1);
+    assert_eq!(parent.schema_version, 2);
     fs::write(recipient.join("poll.json"), bytes).unwrap();
     let review = cli(&recipient, &["receive", "poll.json"], "no\n");
     assert!(review.status.success());
@@ -112,4 +117,35 @@ fn recipient_rejects_invalid_package_before_consent() {
     let result = cli(&dir, &["receive", "bad.json"], "yes\n");
     assert!(!result.status.success());
     assert!(!output(&result).contains("Local synthetic run:"));
+}
+
+#[test]
+fn identities_are_distinct_across_interactive_and_scripted_remixes() {
+    let dir = directory();
+    assert!(cli(&dir, &["studio", "one.json"], "yes\nexport\nyes\n")
+        .status
+        .success());
+    assert!(cli(&dir, &["studio", "two.json"], "yes\nexport\nyes\n")
+        .status
+        .success());
+    assert!(cli(&dir, &["remix", "three.json"], "no\n").status.success());
+    assert!(!dir.join("three.json").exists());
+    assert!(cli(&dir, &["remix", "three.json"], "yes\n")
+        .status
+        .success());
+    let ids: Vec<_> = ["one.json", "two.json", "three.json"]
+        .iter()
+        .map(|name| {
+            iarsee_studio::decode(&fs::read(dir.join(name)).unwrap())
+                .unwrap()
+                .id
+        })
+        .collect();
+    assert!(ids
+        .iter()
+        .all(|id| id.starts_with("remix-") && id.len() == 38));
+    assert_ne!(ids[0], ids[1]);
+    assert_ne!(ids[1], ids[2]);
+    assert_ne!(ids[0], ids[2]);
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
 }

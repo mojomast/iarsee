@@ -1,11 +1,53 @@
 use iarsee_studio::{
-    bundled_project, decode, export, Action, Control, Editor, Project, Session, MAX_PACKAGE_BYTES,
+    bundled_project, decode, export, new_identity, Action, Control, Editor, Project, Session,
+    MAX_PACKAGE_BYTES,
 };
 use std::{
     env,
-    fs::File,
+    fs::{self, File},
     io::{self, BufRead, Read, Write},
+    path::Path,
 };
+
+// Publish only complete, synced bytes. A same-directory hard link is atomic and
+// refuses an existing destination; unsupported filesystems fail closed.
+fn publish_with<F>(path: &Path, write: F) -> Result<(), String>
+where
+    F: FnOnce(&mut File) -> io::Result<()>,
+{
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let mut created = None;
+    for _ in 0..8 {
+        let temp = parent.join(format!(".{}.tmp", new_identity()?));
+        match File::options().write(true).create_new(true).open(&temp) {
+            Ok(file) => {
+                created = Some((temp, file));
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("could not create temporary package: {e}")),
+        }
+    }
+    let (temp, mut file) = created.ok_or("could not allocate temporary package")?;
+    let result = write(&mut file).and_then(|()| file.sync_all());
+    drop(file);
+    let result = result.and_then(|()| fs::hard_link(&temp, path));
+    let cleanup = fs::remove_file(&temp);
+    match (result, cleanup) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(e), Ok(())) => Err(format!("package was not published: {e}")),
+        (Ok(()), Err(e)) => Err(format!(
+            "package published, but temporary file cleanup failed: {e}"
+        )),
+        (Err(e), Err(cleanup)) => Err(format!(
+            "package was not published: {e}; temporary file cleanup failed: {cleanup}"
+        )),
+    }
+}
+
+fn publish(path: &Path, data: &[u8]) -> Result<(), String> {
+    publish_with(path, |file| file.write_all(data))
+}
 
 fn prompt(message: &str) -> Result<String, String> {
     print!("{message}");
@@ -70,20 +112,23 @@ fn demo(project: &Project) -> Result<(), String> {
 fn interactive_studio(name: &str) -> Result<(), String> {
     safe_filename(name)?;
     let source = bundled_project();
+    println!("Only the bundled starter is editable; imported packages cannot be remixed.");
     println!("Bundled editable source (declarative data): {source:#?}");
     println!("Source and license are claims in the bundled data, not proof of provenance or publisher trust. Verify license terms before reuse.");
-    if !consent("Accept these source/license claims for this local remix? Type yes: ")? {
+    if !consent("Have you reviewed and accepted these source/license claims for this local remix? Type yes: ")? {
         println!("Cancelled; no package exported.");
         return Ok(());
     }
     let mut editor = Editor::remix(
         &source,
-        "my-poll",
         "Local creator",
         "bundled:community-poll-v1",
         "CC0-1.0",
     )?;
-    println!("New project id: my-poll; attribution author claim: Local creator.");
+    println!(
+        "New project id: {}; attribution author claim: Local creator.",
+        editor.project().id
+    );
     loop {
         match prompt("Choose title, options, preview, demo, export, or quit: ")?.as_str() {
             "title" => {
@@ -114,13 +159,7 @@ fn interactive_studio(name: &str) -> Result<(), String> {
                 if consent("Export inert data as a new file in the current directory? Type yes: ")?
                 {
                     let data = export(editor.project())?;
-                    File::options()
-                        .write(true)
-                        .create_new(true)
-                        .open(name)
-                        .map_err(|e| format!("could not create new package: {e}"))?
-                        .write_all(&data)
-                        .map_err(|e| e.to_string())?;
+                    publish(Path::new(name), &data)?;
                     println!("Inert package exported. Preview and demo state were not included.");
                     return Ok(());
                 }
@@ -165,9 +204,14 @@ fn run() -> Result<(), String> {
         [command, name] if command == "receive" => interactive_receive(name)?,
         [command, path] if command == "remix" => {
             let source = bundled_project();
+            println!("Only the bundled starter is editable; imported packages cannot be remixed.");
+            println!("Bundled source and license claims (unverified): {source:#?}");
+            if !consent("Have you reviewed and accepted these source/license claims? Type yes: ")? {
+                println!("Cancelled; no package exported.");
+                return Ok(());
+            }
             let mut editor = Editor::remix(
                 &source,
-                "my-poll",
                 "Local creator",
                 "bundled:community-poll-v1",
                 "CC0-1.0",
@@ -183,13 +227,7 @@ fn run() -> Result<(), String> {
             })?;
             println!("Isolated preview: {:#?}", preview.view());
             let data = export(editor.project())?;
-            File::options()
-                .write(true)
-                .create_new(true)
-                .open(path)
-                .map_err(|e| e.to_string())?
-                .write_all(&data)
-                .map_err(|e| e.to_string())?;
+            publish(Path::new(path), &data)?;
             println!("Exported inert package to {path}");
         }
         [command, path] if command == "review" => {
@@ -212,5 +250,32 @@ fn main() {
     if let Err(e) = run() {
         eprintln!("{e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn publication_failure_never_exposes_partial_destination() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("cli-tests");
+        fs::create_dir_all(&dir).unwrap();
+        let dir = dir.join(new_identity().unwrap());
+        fs::create_dir(&dir).unwrap();
+        let dest = dir.join("package.json");
+        let error = publish_with(&dest, |file| {
+            file.write_all(b"partial")?;
+            Err(io::Error::other("injected failure"))
+        });
+        assert!(error.is_err());
+        assert!(!dest.exists());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        fs::write(&dest, b"original").unwrap();
+        assert!(publish(&dest, b"replacement").is_err());
+        assert_eq!(fs::read(&dest).unwrap(), b"original");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
     }
 }
