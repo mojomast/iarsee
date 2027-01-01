@@ -53,11 +53,18 @@ impl Interrupted {
         })
     }
 
+    fn remaining_at(&self, now: Instant) -> u32 {
+        if now >= self.guest.deadline().into() {
+            return 0;
+        }
+        LIMITS.max_attempts.saturating_sub(self.attempts)
+    }
+
     fn check(&self, local: Option<[u8; 32]>, peer: [u8; 32]) -> Result<(), String> {
         if local != Some(self.binding.local_pin) || peer != self.binding.peer_pin {
             return Err(WRONG_PAIR.into());
         }
-        if self.attempts >= LIMITS.max_attempts || Instant::now() >= self.guest.deadline().into() {
+        if self.remaining_at(Instant::now()) == 0 {
             return Err(EXPIRED.into());
         }
         Ok(())
@@ -89,6 +96,14 @@ impl Service {
     /// a retry and after failed or cancelled attempts, even if time runs out.
     pub fn interrupted_binding(&self) -> Option<SessionBinding> {
         self.interrupted.as_ref().map(|prior| prior.binding)
+    }
+
+    /// Remaining manual starts, independent of an attempt already in progress.
+    /// Reviews and starts recheck the deadline even if the UI is stale.
+    pub fn retry_attempts_left(&self) -> u32 {
+        self.interrupted
+            .as_ref()
+            .map_or(0, |prior| prior.remaining_at(Instant::now()))
     }
 
     /// Check the proposed guest locally, without consuming an attempt.
@@ -278,17 +293,25 @@ mod tests {
     #[tokio::test]
     async fn cancellation_consumes_invitation_and_shared_budget_before_worker_runs() {
         let (mut a, mut b) = interrupted_pair().await;
+        assert_eq!(a.retry_attempts_left(), LIMITS.max_attempts);
+        let interrupted = a.interrupted.as_ref().unwrap();
+        assert_eq!(
+            interrupted.remaining_at(interrupted.guest.deadline().into()),
+            0
+        );
         let card = b.card().unwrap();
         b.retry_host("b", "127.0.0.1", &a.card().unwrap()).unwrap();
         let invite = invitation(&mut b).await;
         a.retry_join("a", &invite).unwrap();
         a.cancel_retry();
+        assert_eq!(a.retry_attempts_left(), LIMITS.max_attempts - 1);
         assert!(a.review_retry_invite(&invite).is_err());
         assert!(a.retry_join("a", &invite).is_err());
         for _ in 1..LIMITS.max_attempts {
             a.retry_host("a", "127.0.0.1", &card).unwrap();
             a.cancel_retry();
         }
+        assert_eq!(a.retry_attempts_left(), 0);
         assert!(a.retry_host("a", "127.0.0.1", &card).is_err());
         assert!(a.interrupted_binding().is_some());
         a.leave();

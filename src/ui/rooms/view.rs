@@ -198,10 +198,12 @@ impl Iarsee {
                     .when(rooms.can_review_unconfirmed(), |panel| panel.child(button("Review unconfirmed messages", Action::ReviewUnconfirmed, false)))
                     .when(rooms.previous.is_some(), |panel| panel.child(button("Previous chat", Action::PreviousChat, false)))
                     .when(rooms.can_retry(), |panel| panel
-                        .child(note("Reconnect within 10 minutes using the same devices. One person hosts again and the other joins with a fresh invitation. Each device can start up to five attempts, including cancelled connections."))
+                        .child(self.panel_note(format!("Reconnect within 10 minutes using the same devices and a fresh invitation. Attempts left on this device: {}. Cancelled connections count.", rooms.service.retry_attempts_left())))
                         .child(row().gap_2()
                             .child(button("Host again", Action::HostAgain, true))
                             .child(button("Join again", Action::JoinAgain, false))))
+                    .when(matches!(reason, EndReason::Interrupted) && !rooms.can_retry(), |panel| panel
+                        .child(note("Reconnect is no longer available. Save any copies you need before discarding this chat and pairing again.")))
                     .child(self.room_messages(peer, true))
                     .when(rooms.identity.saved(&rooms.service), |panel| panel.child(self.copy_buttons(cx)))
                     .when(!draft.is_empty(), |panel| {

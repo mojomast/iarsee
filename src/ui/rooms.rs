@@ -256,6 +256,7 @@ impl Rooms {
                 ..
             }
         ) && self.binding.is_some()
+            && self.service.retry_attempts_left() > 0
             && self.service.interrupted_binding().map(copies::binding) == self.binding
     }
 
@@ -737,6 +738,21 @@ impl Iarsee {
             .identity
             .poll(&mut rooms.service, &mut rooms.status, current);
         let mut changed = stored;
+        // Retire expired setup controls even when no network event arrives.
+        // Keep the original binding in Rooms for offline review and saving.
+        if matches!(rooms.stage, Stage::Disconnected { .. })
+            && rooms.service.interrupted_binding().is_some()
+            && rooms.service.retry_attempts_left() == 0
+        {
+            rooms.service.leave();
+            if matches!(
+                rooms.keyboard,
+                Some(keys::Target::Button(Action::HostAgain | Action::JoinAgain))
+            ) {
+                rooms.keyboard = None;
+            }
+            changed = true;
+        }
         if stored && current && awaited {
             self.dialog_scroll = ScrollHandle::default();
             if matches!(rooms.stage, Stage::Home) {
