@@ -133,6 +133,14 @@ and macOS results. No signed Independence installer or public release.
   and the fixture closed the connection before its receipt. The host showed
   only that line as unconfirmed. Both used synthetic text, private pipes and
   a simulated vault. See [real-device checks](../DEVELOPMENT.md#lan-room-recovery-checks).
+- `45f73c9683efe5890081952f45b6384991287362` (desktop `20f09c4`):
+  182 desktop tests passed again after the accessibility fix. Unsigned
+  `target/iarsee-windows-dev.zip`, 139 files, 29,574,080 bytes, SHA-256
+  `55309a7985cee91900ffc3105e5fda040c8d29c0e6ce345b51ea35fe25330b39`.
+  Extracted `target/Independence-55309A79/iarsee-windows-dev/iarsee.exe`,
+  SHA-256 `53695afc9ef4f0ee34c0fa4b70b8b2d5a348d3cabea1cb07c4f6e4df8b023a12`.
+  Archive contents, eight Wasm workers, signed plugin installation, rejected
+  changes, update, caption hit tests and 840 × 560 dialog scrolling passed.
 - Rebuild after code changes. Each end of a test connection must use
   the same revision: the consent payload changed in `ae6d37b`. Never mix
   results from the earlier portable preview with a corrected build.
