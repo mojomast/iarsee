@@ -13,6 +13,60 @@ fn database() -> (tempfile::TempDir, PathBuf) {
 }
 
 #[test]
+fn existing_only_never_creates_or_initializes_a_database() {
+    let (directory, path) = database();
+    assert!(Store::open_existing(&path, KEY).is_err());
+    assert!(fs::read_dir(directory.path()).unwrap().next().is_none());
+
+    fs::File::create_new(&path).unwrap();
+    assert!(matches!(
+        Store::open_existing(&path, KEY),
+        Err(Error::UnsupportedFormat)
+    ));
+    assert_eq!(fs::metadata(&path).unwrap().len(), 0);
+
+    Connection::open(&path)
+        .unwrap()
+        .pragma_update(None, "user_version", 0)
+        .unwrap();
+    let pristine = fs::read(&path).unwrap();
+    assert!(!pristine.is_empty());
+    assert!(matches!(
+        Store::open_existing(&path, KEY),
+        Err(Error::UnsupportedFormat)
+    ));
+    assert!(fs::read(&path).unwrap() == pristine);
+
+    let invalid = [0x42; 512];
+    fs::write(&path, invalid).unwrap();
+    assert!(Store::open_existing(&path, KEY).is_err());
+    assert!(fs::read(&path).unwrap() == invalid);
+}
+
+#[test]
+fn existing_only_requires_an_authenticated_snapshot_even_at_revision_zero() {
+    let (_directory, path) = database();
+    drop(Store::open(&path, KEY).unwrap());
+    assert!(matches!(
+        Store::open_existing(&path, WRONG_KEY),
+        Err(Error::AuthenticationFailed)
+    ));
+    let store = Store::open_existing(&path, KEY).unwrap();
+    assert!(store.read().unwrap().is_none());
+    store
+        .connection
+        .execute("DELETE FROM snapshot", [])
+        .unwrap();
+    drop(store);
+    let schema_only = fs::read(&path).unwrap();
+    assert!(matches!(
+        Store::open_existing(&path, KEY),
+        Err(Error::InvalidSnapshot)
+    ));
+    assert!(fs::read(&path).unwrap() == schema_only);
+}
+
+#[test]
 fn round_trip_and_empty_store_key_verification() {
     let (_directory, path) = database();
     let mut store = Store::open(&path, KEY).unwrap();
@@ -273,7 +327,7 @@ fn recovers_from_process_exit_with_hot_ciphertext_only_journal() {
         }
     }
 
-    let mut recovered = Store::open(&path, KEY).unwrap();
+    let mut recovered = Store::open_existing(&path, KEY).unwrap();
     assert_eq!(recovered.read().unwrap(), Some((1, original)));
     assert!(!journal_path.exists());
     assert_eq!(recovered.commit(1, NEW).unwrap(), 2);

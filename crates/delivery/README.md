@@ -9,9 +9,16 @@ identity, or another conversation’s key. Use blocking workers for this API.
 
 - `Delivery::open(store, binding, create)` binds a pristine store only on
   explicit creation. `Binding` contains a fixed 32-byte room ID and both exact
-  32-byte pins in local and peer roles. Every read or write verifies that
+  32-byte pins in local and peer roles. Each bound read or write verifies the
   binding. Rotate pins by provisioning a separate store and key. Unknown
   checkpoint formats are rejected; there is no downgrade or implicit migration.
+- `Delivery::create_with_draft(store, binding, draft)` commits the binding and
+  draft together at revision one. It rejects any occupied store, including
+  one with the same binding.
+- For recovery, use `Store::open_existing(path, key)` and then
+  `Delivery::inspect_binding(&store)`. Inspection validates the full checkpoint
+  without writing and returns only the binding. Independently verify the room
+  and pins before `Delivery::open(store, binding, false)`.
 - `checkpoint()` returns the committed revision, next outbound sequence,
   submission and acknowledgment cursors, ordered pending messages, inbound
   cursor and replay, and draft. Sequences are one-based and belong separately to

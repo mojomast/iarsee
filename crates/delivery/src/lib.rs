@@ -171,6 +171,27 @@ pub struct Delivery {
 }
 
 impl Delivery {
+    /// Commit the binding and initial draft together as revision one. An
+    /// occupied store returns a revision conflict even if the binding matches.
+    pub fn create_with_draft(
+        mut store: Store,
+        binding: Binding,
+        draft: &[u8],
+    ) -> Result<Self, Error> {
+        let mut checkpoint = Checkpoint::empty(binding);
+        checkpoint.draft = Some(Body::new(draft)?);
+        store.commit(0, &format::encode(&checkpoint)?)?;
+        Ok(Self { store, binding })
+    }
+
+    /// Authenticate and validate the entire checkpoint without writing to the
+    /// store. The returned binding is for review; independently verify the pins
+    /// before calling [`Self::open`] with `create = false`.
+    pub fn inspect_binding(store: &Store) -> Result<Binding, Error> {
+        let (_, bytes) = store.read()?.ok_or(Error::NotInitialized)?;
+        Ok(format::decode(&Zeroizing::new(bytes))?.binding)
+    }
+
     /// Use a dedicated store and independent vault key for this conversation.
     /// Only `create = true` binds a pristine store. Existing state must match
     /// all three binding fields, including when creation is requested.

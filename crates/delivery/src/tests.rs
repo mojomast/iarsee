@@ -27,6 +27,97 @@ fn open(path: &Path, create: bool) -> Delivery {
 }
 
 #[test]
+fn initial_draft_is_atomic_and_cannot_replace_an_existing_checkpoint() {
+    let (_directory, path) = database();
+    let store = Store::open(&path, KEY).unwrap();
+    let competing = Store::open_existing(&path, KEY).unwrap();
+    let delivery = Delivery::create_with_draft(store, BINDING, MESSAGE).unwrap();
+    let checkpoint = delivery.checkpoint().unwrap();
+    assert_eq!(checkpoint.revision, 1);
+    assert!(checkpoint.binding == BINDING);
+    assert!(checkpoint.draft.unwrap().as_bytes() == MESSAGE);
+    assert!(checkpoint.pending.is_empty());
+    assert_eq!(checkpoint.next_sequence, 1);
+    drop(delivery);
+
+    let other = Binding {
+        room: [99; 32],
+        ..BINDING
+    };
+    for (store, binding) in [
+        (competing, BINDING),
+        (Store::open_existing(&path, KEY).unwrap(), other),
+    ] {
+        assert!(matches!(
+            Delivery::create_with_draft(store, binding, b"replacement"),
+            Err(Error::Store(iarsee_private_store::Error::Conflict {
+                expected: 0,
+                actual: 1
+            }))
+        ));
+    }
+    let checkpoint = open(&path, false).checkpoint().unwrap();
+    assert_eq!(checkpoint.revision, 1);
+    assert!(checkpoint.draft.unwrap().as_bytes() == MESSAGE);
+}
+
+#[test]
+fn oversized_initial_draft_leaves_revision_zero_available() {
+    let (_directory, path) = database();
+    let store = Store::open(&path, KEY).unwrap();
+    let oversized = vec![1; MAX_BODY_BYTES + 1];
+    assert!(matches!(
+        Delivery::create_with_draft(store, BINDING, &oversized),
+        Err(Error::BodyTooLarge)
+    ));
+    let store = Store::open_existing(&path, KEY).unwrap();
+    assert!(store.read().unwrap().is_none());
+    let largest = &oversized[..MAX_BODY_BYTES];
+    let delivery = Delivery::create_with_draft(store, BINDING, largest).unwrap();
+    assert!(delivery.checkpoint().unwrap().draft.unwrap().as_bytes() == largest);
+}
+
+#[test]
+fn inspection_requires_a_checkpoint_and_leaves_the_store_unchanged() {
+    let (_directory, path) = database();
+    let store = Store::open(&path, KEY).unwrap();
+    assert!(matches!(
+        Delivery::inspect_binding(&store),
+        Err(Error::NotInitialized)
+    ));
+    assert!(store.read().unwrap().is_none());
+    let mut delivery = Delivery::open(store, BINDING, true).unwrap();
+    delivery.set_draft(1, Some(MESSAGE)).unwrap();
+    drop(delivery);
+
+    let store = Store::open_existing(&path, KEY).unwrap();
+    let before = fs::read(&path).unwrap();
+    assert!(Delivery::inspect_binding(&store).unwrap() == BINDING);
+    assert!(fs::read(&path).unwrap() == before);
+    let delivery = Delivery::open(store, BINDING, false).unwrap();
+    let checkpoint = delivery.checkpoint().unwrap();
+    assert_eq!(checkpoint.revision, 2);
+    assert!(checkpoint.draft.unwrap().as_bytes() == MESSAGE);
+}
+
+#[test]
+fn inspection_authenticates_again_after_open() {
+    let (_directory, path) = database();
+    drop(open(&path, true));
+    let store = Store::open_existing(&path, KEY).unwrap();
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute("UPDATE snapshot SET revision = revision + 1", [])
+        .unwrap();
+    assert!(matches!(
+        Delivery::inspect_binding(&store),
+        Err(Error::Store(
+            iarsee_private_store::Error::AuthenticationFailed
+        ))
+    ));
+}
+
+#[test]
 fn binds_once_and_never_replaces_an_existing_checkpoint() {
     let (_directory, path) = database();
     assert!(matches!(
@@ -294,6 +385,10 @@ fn rejects_other_versions_and_invalid_checkpoint_contents_without_resetting() {
     future[4] = 2;
     let revision = raw.commit(revision, &future).unwrap();
     assert!(matches!(
+        Delivery::inspect_binding(&raw),
+        Err(Error::UnsupportedVersion(2))
+    ));
+    assert!(matches!(
         delivery.receive(1, MESSAGE),
         Err(Error::UnsupportedVersion(2))
     ));
@@ -307,6 +402,10 @@ fn rejects_other_versions_and_invalid_checkpoint_contents_without_resetting() {
     trailing.push(0);
     let revision = raw.commit(revision, &trailing).unwrap();
     assert!(matches!(
+        Delivery::inspect_binding(&raw),
+        Err(Error::InvalidCheckpoint)
+    ));
+    assert!(matches!(
         delivery.checkpoint(),
         Err(Error::InvalidCheckpoint)
     ));
@@ -314,6 +413,10 @@ fn rejects_other_versions_and_invalid_checkpoint_contents_without_resetting() {
     invalid.next_sequence = 2; // A sequence was allocated with no outbox entry.
     let malformed = format::encode(&invalid).unwrap();
     let revision = raw.commit(revision, &malformed).unwrap();
+    assert!(matches!(
+        Delivery::inspect_binding(&raw),
+        Err(Error::InvalidCheckpoint)
+    ));
     assert!(matches!(
         delivery.checkpoint(),
         Err(Error::InvalidCheckpoint)

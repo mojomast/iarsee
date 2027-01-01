@@ -110,16 +110,28 @@ impl Store {
     /// Open or initialize a store using the injected vault key. An initialized
     /// empty store also authenticates its key.
     pub fn open(path: &Path, mut key: [u8; 32]) -> Result<Self, Error> {
+        Self::open_inner(path, &mut key, true)
+    }
+
+    /// Open an existing store without creating a file or initializing a schema.
+    /// SQLite may recover a hot journal before the snapshot is authenticated.
+    /// An authenticated revision zero is valid.
+    pub fn open_existing(path: &Path, mut key: [u8; 32]) -> Result<Self, Error> {
+        Self::open_inner(path, &mut key, false)
+    }
+
+    fn open_inner(path: &Path, key: &mut [u8; 32], create: bool) -> Result<Self, Error> {
         let mut vault_key = Zeroizing::new([0; 32]);
-        vault_key.copy_from_slice(&key);
+        vault_key.copy_from_slice(key);
         key.zeroize();
 
         if path.as_os_str().is_empty() || path == Path::new(":memory:") {
             return Err(Error::InvalidPath);
         }
-        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
-            | OpenFlags::SQLITE_OPEN_CREATE
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        if create {
+            flags |= OpenFlags::SQLITE_OPEN_CREATE;
+        }
         let mut connection = Connection::open_with_flags(path, flags)?;
         connection.busy_timeout(Duration::from_secs(2))?;
         // Reject a foreign WAL database without checkpointing it on close.
@@ -135,7 +147,7 @@ impl Store {
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if check_schema(&tx)? {
             snapshot(&tx, &vault_key)?;
-        } else {
+        } else if create {
             tx.execute(SCHEMA, [])?;
             tx.pragma_update(None, "application_id", APPLICATION_ID)?;
             tx.pragma_update(None, "user_version", FORMAT_VERSION)?;
@@ -143,6 +155,8 @@ impl Store {
                 "INSERT INTO snapshot (id, revision, sealed) VALUES (1, 0, ?1)",
                 [seal(&vault_key, 0, &[])?.as_slice()],
             )?;
+        } else {
+            return Err(Error::UnsupportedFormat);
         }
         tx.commit()?;
         Ok(Self {
