@@ -101,6 +101,13 @@ and macOS results. No signed Independence installer or public release.
   a process-local map for the OS vault. The GUI run stays in one process
   lifetime per participant. It exercises the review controls synthetically;
   humans must still compare fingerprints on separate physical devices.
+- `2d3535b8ea2a43b000e559abdf5a85c0dcd90123`: unsigned development archive
+  `target/iarsee-windows-dev.zip`, 139 files, 29,551,980 bytes, SHA-256
+  `d8ced7edec0fdb85d7d6ad921e2bad4e0a8d75800500c956cf6c7c0396f214f1`.
+  Frozen notices, eight Wasm protocols, Maple install, tamper rejection,
+  update, caption hit tests and the 840 × 560 Settings/Plugins scroll
+  regression passed. Extracted at `target/Independence-D8CED7ED/iarsee-windows-dev/iarsee.exe`,
+  SHA-256 `1a4dea5f3a1e21dc22056f805d2968eaafc372bd2548285dd6192b2d6747d87f`.
 - Rebuild after code changes. Each end of a test connection must use
   the same revision: the consent payload changed in `ae6d37b`. Never mix
   results from the earlier portable preview with a corrected build.
