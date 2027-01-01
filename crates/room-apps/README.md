@@ -89,6 +89,51 @@ Run from this directory: `cargo test -j 1` and
 `cargo run -j 1 --example simulator` (three participants, disconnect and
 rejoin). Build standalone; the sprite handoff depends on `sha2`.
 
+## Repeatable release microbenchmark
+
+From the worktree root, run:
+
+```powershell
+$env:CARGO_PROFILE_RELEASE_DEBUG='0'
+cargo run --release --locked --manifest-path crates/room-apps/Cargo.toml -j 1 --example bench
+```
+
+The benchmark performs 100,000 in-process constructions and drops per app,
+100,000 authorized writes to one register, and 500 catch-up rounds. In each
+round three initially disconnected participants independently apply 64 edits;
+the timed catch-up delivers each participant's other 128 edits in reverse order
+plus one duplicate (387 calls total). It verifies all three states are equal
+after the timed region. Events and grants are prepared beforehand; offline
+edits, setup, equality checks, transport and synchronization are not timed.
+The apply test uses a winning write each time; checklist labels in this
+workload are about 21 bytes. Times are aggregate averages, not percentiles.
+
+Example single run on Windows 10.0.26300 x86-64, Intel Core i7-14650HX,
+Rust 1.100.1, release profile:
+
+| App | Construction and drop | Apply | Catch-up round | Per delivery |
+| --- | ---: | ---: | ---: | ---: |
+| Pixel Board | 326.3 ns | 12.8 ns | 6.1 µs | 15.9 ns |
+| Checklist | 326.4 ns | 59.7 ns | 36.5 µs | 94.4 ns |
+
+These are synthetic, single-process timings and fluctuate with allocator,
+CPU scheduling, optimization and hardware. Construction is not process or
+client startup. Grant lookup, persistence, cryptography, UI, network and actual
+offline waiting are excluded; no full-client latency or memory claim is implied.
+
+The benchmark also reports a **layout estimate**, not measured allocation or
+a strict allocator bound. On that build it prints 120 inline bytes plus 16,640
+bytes for the two allocated vectors per `RoomApp`, giving approximately 16,760
+bytes for a board. Assuming each of 32 populated checklist labels allocates
+exactly its maximum 64-byte content, it estimates 18,808 bytes for a checklist.
+Both vectors exist in either package. The estimate mirrors private register
+layouts using `size_of`, which Rust does not guarantee to match private layout;
+it also assumes exact vector and string capacities. Allocator rounding and
+metadata, temporary clones, event/grant storage, replay queues, broker/viewer
+state, stack, executable and other host memory are excluded. The model limits
+label *length*, not allocator overhead or external queues; use an allocator
+profiler for real memory and separately bound the host's buffered data.
+
 ## Local Pixel Board to Sprite Viewer
 
 `sprite` adds a separate, local-only consumer. It snapshots exactly 256
