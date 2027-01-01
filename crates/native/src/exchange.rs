@@ -1,0 +1,504 @@
+//! Manual, one-shot text delivery over a fresh mutually authenticated channel.
+//!
+//! Provision the same stable conversation ID and mirrored device pins on both
+//! sides independently of the invitation. Each attempt needs a fresh review.
+//! Cancellation closes the network path; a local commit may still finish.
+
+use super::{IO_LIMIT, Service, display_invite, display_pin, write};
+use iarsee_delivery::{Attempt, Binding, Checkpoint, Delivery, InboundStatus, Outgoing};
+use iarsee_direct::{Device, Host, fingerprint, inspect};
+use iarsee_room_core::printable;
+use std::{fs::File, net::Ipv4Addr, time::Duration};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    sync::oneshot,
+    task::spawn_blocking,
+    time::timeout,
+};
+use zeroize::Zeroizing;
+
+const TOTAL: Duration = Duration::from_secs(160);
+const MAX_TEXT: usize = 4096;
+const PINS: &str = "The devices do not match this conversation.";
+const STALE: &str = "Review the protected conversation again.";
+const STORE: &str = "Could not read or update protected delivery.";
+const INVALID: &str = "Invalid or incompatible text exchange.";
+const STOPPED: &str = "Text exchange interrupted. Check delivery before trying again.";
+
+/// A single authorized attempt. No draft or message body is retained at review.
+pub struct Exchange {
+    device: Device,
+    review: Review,
+    store: Leased,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Report {
+    /// The peer's exact ACK was committed locally.
+    pub sent: bool,
+    /// A new incoming text was committed.
+    pub received: bool,
+    /// A retained incoming text was acknowledged again without a second copy.
+    pub duplicate: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Review {
+    binding: Binding,
+    revision: u64,
+    front: Option<(u64, Attempt)>,
+}
+
+impl Review {
+    fn new(state: &Checkpoint, send_front: bool) -> Result<Self, String> {
+        let front = if send_front {
+            let item = state.pending.first().ok_or("No text is queued.")?;
+            check_text(item.body.as_bytes())?;
+            Some((item.sequence, item.attempt))
+        } else {
+            None
+        };
+        Ok(Self {
+            binding: state.binding,
+            revision: state.revision,
+            front,
+        })
+    }
+
+    fn check(self, delivery: &Delivery) -> Result<(), String> {
+        let current = delivery.checkpoint().map_err(|_| STORE)?;
+        if Self::new(&current, self.front.is_some())? != self {
+            return Err(STALE.into());
+        }
+        Ok(())
+    }
+}
+
+// Always move the delivery handle and its caller-held exclusive lease together.
+// A detached blocking operation can finish locally but never owns the channel.
+struct Leased {
+    delivery: Delivery,
+    _lease: File,
+}
+
+impl Leased {
+    async fn apply<T: Send + 'static>(
+        mut self,
+        operation: impl FnOnce(&mut Delivery) -> Result<T, String> + Send + 'static,
+    ) -> Result<(Self, T), String> {
+        let worker = spawn_blocking(move || {
+            let value = operation(&mut self.delivery)?;
+            Ok((self, value))
+        });
+        timeout(IO_LIMIT, worker)
+            .await
+            .map_err(|_| STOPPED)?
+            .map_err(|_| STORE)?
+    }
+}
+
+impl Exchange {
+    /// Capture an offline identity and the caller's review without opening or
+    /// reading storage. The caller supplies an already acquired exclusive lease.
+    pub fn new(
+        service: &Service,
+        delivery: Delivery,
+        lease: File,
+        reviewed: &Checkpoint,
+        send_front: bool,
+    ) -> Result<Self, String> {
+        if service.session.is_some() {
+            return Err("Leave the current room first.".into());
+        }
+        let device = service.device.clone().ok_or(super::UNAVAILABLE)?;
+        let binding = reviewed.binding;
+        if binding.local_pin != device.fingerprint() || binding.peer_pin == binding.local_pin {
+            return Err(PINS.into());
+        }
+        Ok(Self {
+            device,
+            review: Review::new(reviewed, send_front)?,
+            store: Leased {
+                delivery,
+                _lease: lease,
+            },
+        })
+    }
+
+    pub fn review_card(&self, card: &str) -> Result<String, String> {
+        let peer = fingerprint(card).map_err(|_| PINS)?;
+        if peer != self.review.binding.peer_pin {
+            return Err(PINS.into());
+        }
+        Ok(display_pin(peer))
+    }
+
+    pub fn review_invite(&self, invite: &str) -> Result<String, String> {
+        let (address, host, guest) =
+            inspect(invite).map_err(|_| "Invalid or expired invitation.")?;
+        let binding = self.review.binding;
+        if (host, guest) != (binding.peer_pin, binding.local_pin) {
+            return Err(PINS.into());
+        }
+        Ok(display_invite(address, host))
+    }
+
+    pub async fn host(
+        self,
+        ip: Ipv4Addr,
+        card: String,
+        invitation: oneshot::Sender<String>,
+    ) -> Result<Report, String> {
+        timeout(TOTAL, async move {
+            self.review_card(&card)?;
+            let review = self.review;
+            let (store, ()) = self.store.apply(move |db| review.check(db)).await?;
+            let host = Host::bind(&self.device, ip, &card)
+                .await
+                .map_err(|_| STOPPED)?;
+            invitation.send(host.invitation()).map_err(|_| STOPPED)?;
+            // Direct bounds both accept and TLS by the invitation's 120 s deadline.
+            let channel = host.accept().await.map_err(|_| STOPPED)?;
+            transfer(channel, true, review, store).await
+        })
+        .await
+        .map_err(|_| STOPPED)?
+    }
+
+    pub async fn join(self, invite: String) -> Result<Report, String> {
+        timeout(TOTAL, async move {
+            self.review_invite(&invite)?;
+            let review = self.review;
+            let (store, ()) = self.store.apply(move |db| review.check(db)).await?;
+            let channel = timeout(IO_LIMIT, iarsee_direct::join(&self.device, &invite))
+                .await
+                .map_err(|_| STOPPED)?
+                .map_err(|_| STOPPED)?;
+            transfer(channel, false, review, store).await
+        })
+        .await
+        .map_err(|_| STOPPED)?
+    }
+}
+
+fn check_text(body: &[u8]) -> Result<(), String> {
+    if std::str::from_utf8(body).is_ok_and(|s| printable(s, MAX_TEXT)) {
+        Ok(())
+    } else {
+        Err("Use 1–4096 printable UTF-8 bytes for protected text.".into())
+    }
+}
+
+// First four bytes exceed the maximum ordinary room frame length. Check the
+// opposite role and version before disclosing even the stable conversation ID.
+const HOST: &[u8; 13] = b"IARSEE-TEXT\x01H";
+const GUEST: &[u8; 13] = b"IARSEE-TEXT\x01G";
+
+async fn confirm(
+    io: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    host: bool,
+    room: [u8; 32],
+) -> Result<(), String> {
+    let (ours, theirs) = if host { (HOST, GUEST) } else { (GUEST, HOST) };
+    timeout(IO_LIMIT, async {
+        io.write_all(ours).await.map_err(|_| STOPPED)?;
+        io.flush().await.map_err(|_| STOPPED)?;
+        let mut marker = [0; HOST.len()];
+        io.read_exact(&mut marker).await.map_err(|_| STOPPED)?;
+        if &marker != theirs {
+            return Err(INVALID.into());
+        }
+        io.write_all(&room).await.map_err(|_| STOPPED)?;
+        io.flush().await.map_err(|_| STOPPED)?;
+        let mut remote = [0; 32];
+        io.read_exact(&mut remote).await.map_err(|_| STOPPED)?;
+        if remote != room {
+            return Err("The conversation IDs do not match.".into());
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| STOPPED)?
+}
+
+// After confirmation, each direction has one length-prefixed offer ("-" or
+// "T" + big-endian sequence + text) and, only for text, one "A" + sequence.
+const HEADER: usize = 1 + size_of::<u64>();
+
+async fn frame(
+    io: &mut (impl AsyncRead + Unpin),
+    limit: usize,
+) -> Result<Zeroizing<Vec<u8>>, String> {
+    timeout(IO_LIMIT, async {
+        let len = io.read_u32().await.map_err(|_| STOPPED)? as usize;
+        if !(1..=limit).contains(&len) {
+            return Err(INVALID.into());
+        }
+        let mut bytes = Zeroizing::new(vec![0; len]);
+        io.read_exact(&mut bytes).await.map_err(|_| STOPPED)?;
+        Ok(bytes)
+    })
+    .await
+    .map_err(|_| STOPPED)?
+}
+
+async fn offer(io: &mut (impl AsyncWrite + Unpin), item: Option<Outgoing>) -> Result<(), String> {
+    let Some(item) = item else {
+        return write(io, b"-").await.map_err(|_| STOPPED.into());
+    };
+    let body = item.body.as_bytes();
+    check_text(body)?;
+    let mut bytes = Zeroizing::new(Vec::with_capacity(HEADER + body.len()));
+    bytes.push(b'T');
+    bytes.extend_from_slice(&item.sequence.to_be_bytes());
+    bytes.extend_from_slice(body);
+    write(io, &bytes).await.map_err(|_| STOPPED.into())
+}
+
+fn ack(sequence: u64) -> [u8; HEADER] {
+    let mut bytes = [b'A'; HEADER];
+    bytes[1..].copy_from_slice(&sequence.to_be_bytes());
+    bytes
+}
+
+async fn transfer(
+    mut io: impl AsyncRead + AsyncWrite + Unpin,
+    host: bool,
+    review: Review,
+    store: Leased,
+) -> Result<Report, String> {
+    confirm(&mut io, host, review.binding.room).await?;
+    // Both sides prepare before either applies incoming data: a receive could
+    // otherwise invalidate the reviewed revision of the local outbox.
+    let (mut store, item) = store
+        .apply(move |db| match review.front {
+            Some((sequence, attempt)) => db
+                .prepare_front(review.revision, sequence, attempt)
+                .map(Some)
+                .map_err(|_| STALE.into()),
+            None => review.check(db).map(|()| None),
+        })
+        .await?;
+    offer(&mut io, item).await?;
+
+    let incoming = frame(&mut io, HEADER + MAX_TEXT).await?;
+    let mut status = None;
+    if incoming.as_slice() != b"-" {
+        if incoming.len() <= HEADER || incoming[0] != b'T' {
+            return Err(INVALID.into());
+        }
+        let sequence = u64::from_be_bytes(incoming[1..HEADER].try_into().map_err(|_| INVALID)?);
+        check_text(&incoming[HEADER..])?;
+        (store, status) = store
+            .apply(move |db| {
+                db.receive(sequence, &incoming[HEADER..])
+                    .map(Some)
+                    .map_err(|_| STORE.into())
+            })
+            .await?;
+        write(&mut io, &ack(sequence)).await.map_err(|_| STOPPED)?;
+    }
+    if let Some((sequence, _)) = review.front {
+        if frame(&mut io, HEADER).await?.as_slice() != ack(sequence) {
+            return Err(INVALID.into());
+        }
+        store
+            .apply(move |db| db.acknowledge(sequence).map_err(|_| STORE.into()))
+            .await?;
+    }
+    Ok(Report {
+        sent: review.front.is_some(),
+        received: status == Some(InboundStatus::Accepted),
+        duplicate: status == Some(InboundStatus::Duplicate),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iarsee_private_store::Store;
+    use tempfile::{TempDir, tempdir_in};
+    use tokio::io::{DuplexStream, duplex};
+
+    const BINDING: Binding = Binding {
+        room: [1; 32],
+        local_pin: [2; 32],
+        peer_pin: [3; 32],
+    };
+
+    fn open(dir: &TempDir) -> Leased {
+        let db = Store::open(&dir.path().join("texts.sqlite"), [4; 32]).unwrap();
+        let lease = File::create(dir.path().join("lease")).unwrap();
+        lease.try_lock().unwrap();
+        Leased {
+            delivery: Delivery::open(db, BINDING, true).unwrap(),
+            _lease: lease,
+        }
+    }
+
+    type Transfer = tokio::task::JoinHandle<Result<Report, String>>;
+
+    fn start(store: Leased, send: bool) -> (Transfer, DuplexStream) {
+        let review = Review::new(&store.delivery.checkpoint().unwrap(), send).unwrap();
+        let (local, peer) = duplex(8192);
+        (tokio::spawn(transfer(local, true, review, store)), peer)
+    }
+
+    fn text(seq: u64, body: &[u8]) -> Vec<u8> {
+        [b"T".as_slice(), &seq.to_be_bytes(), body].concat()
+    }
+
+    #[tokio::test]
+    async fn wrong_protocol_or_id_never_prepares_or_offers_text() {
+        let dir = tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut store = open(&dir);
+        store
+            .delivery
+            .enqueue(1, [5; 16], b"queued", false)
+            .unwrap();
+        drop(store);
+        for marker in [HOST, b"IARSEE-TEXT\x02G", GUEST] {
+            let (task, mut peer) = start(open(&dir), true);
+            peer.write_all(marker).await.unwrap();
+            if marker == GUEST {
+                peer.write_all(&[9; 32]).await.unwrap();
+            }
+            assert!(task.await.unwrap().is_err());
+            let mut reply = Vec::new();
+            peer.read_to_end(&mut reply).await.unwrap();
+            let mut expected = HOST.to_vec();
+            if marker == GUEST {
+                expected.extend_from_slice(&BINDING.room);
+            }
+            assert_eq!(reply, expected);
+            let state = open(&dir).delivery.checkpoint().unwrap();
+            assert_eq!(state.submitted_through, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_or_rejected_input_gets_no_ack() {
+        let dir = tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut store = open(&dir);
+        store.delivery.receive(1, b"original").unwrap();
+        let revision = store.delivery.checkpoint().unwrap().revision;
+        drop(store);
+        for bad in [
+            vec![],
+            b"--".to_vec(),
+            ack(1).to_vec(),
+            text(1, b"conflict"),
+            text(3, b"gap"),
+            text(2, b""),
+            text(2, b"\xff"),
+            text(2, b"hidden\nline"),
+            text(2, &[b'x'; MAX_TEXT + 1]),
+        ] {
+            let (task, mut peer) = start(open(&dir), false);
+            confirm(&mut peer, false, BINDING.room).await.unwrap();
+            assert_eq!(frame(&mut peer, 1).await.unwrap().as_slice(), b"-");
+            write(&mut peer, &bad).await.unwrap();
+            assert!(task.await.unwrap().is_err());
+            assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+            assert_eq!(open(&dir).delivery.checkpoint().unwrap().revision, revision);
+        }
+    }
+
+    #[tokio::test]
+    async fn lost_or_wrong_ack_keeps_original_submission_for_explicit_retry() {
+        let dir = tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut store = open(&dir);
+        store.delivery.enqueue(1, [5; 16], b"sent", false).unwrap();
+        store.delivery.enqueue(2, [6; 16], b"later", false).unwrap();
+        drop(store);
+        for reply in [None, Some(ack(2)), Some(ack(1))] {
+            let (task, mut peer) = start(open(&dir), true);
+            confirm(&mut peer, false, BINDING.room).await.unwrap();
+            let offered = frame(&mut peer, HEADER + MAX_TEXT).await.unwrap();
+            assert_eq!(offered.as_slice(), text(1, b"sent"));
+            write(&mut peer, &text(1, b"incoming")).await.unwrap();
+            assert_eq!(frame(&mut peer, HEADER).await.unwrap().as_slice(), ack(1));
+            if let Some(bytes) = reply {
+                write(&mut peer, &bytes).await.unwrap();
+            }
+            drop(peer);
+            let result = task.await.unwrap();
+            let state = open(&dir).delivery.checkpoint().unwrap();
+            assert_eq!(state.inbound_replay.len(), 1);
+            assert_eq!(state.submitted_through, 1);
+            if reply == Some(ack(1)) {
+                let report = result.unwrap();
+                assert!(report.sent && report.duplicate && !report.received);
+                assert_eq!(state.pending[0].sequence, 2);
+            } else {
+                assert!(result.is_err());
+                assert_eq!(state.acknowledged_through, 0);
+                assert_eq!(state.pending[0].attempt, [5; 16]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelling_during_confirmation_closes_tls_without_submission() {
+        let service = Service::new(&tokio::runtime::Handle::current());
+        let guest = Device::generate().unwrap();
+        let binding = Binding {
+            local_pin: service.device_pin().unwrap(),
+            peer_pin: guest.fingerprint(),
+            ..BINDING
+        };
+        let dir = tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let path = dir.path().join("texts.sqlite");
+        let mut db = Delivery::open(Store::open(&path, [4; 32]).unwrap(), binding, true).unwrap();
+        db.enqueue(1, [5; 16], b"queued", false).unwrap();
+        let state = db.checkpoint().unwrap();
+        let lease = tempfile::tempfile_in(dir.path()).unwrap();
+        lease.try_lock().unwrap();
+        let exchange = Exchange::new(&service, db, lease, &state, true).unwrap();
+        let (tx, rx) = oneshot::channel();
+        let host = tokio::spawn(exchange.host(Ipv4Addr::LOCALHOST, guest.card(), tx));
+        timeout(IO_LIMIT, async {
+            let mut peer = iarsee_direct::join(&guest, &rx.await.unwrap())
+                .await
+                .unwrap();
+            let mut marker = [0; HOST.len()];
+            peer.read_exact(&mut marker).await.unwrap();
+            assert_eq!(&marker, HOST);
+            host.abort();
+            assert!(host.await.unwrap_err().is_cancelled());
+            assert!(matches!(peer.read(&mut [0]).await, Ok(0) | Err(_)));
+        })
+        .await
+        .unwrap();
+        let db = Store::open_existing(&path, [4; 32]).unwrap();
+        let reopened = Delivery::open(db, binding, false).unwrap();
+        assert_eq!(reopened.checkpoint().unwrap().revision, state.revision);
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_blocked_operation_leaves_its_lease_with_the_worker() {
+        let dir = tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let store = open(&dir);
+        let (started, ready) = oneshot::channel();
+        let (resume, wait) = oneshot::channel();
+        let task = tokio::spawn(store.apply(move |_| {
+            started.send(()).unwrap();
+            wait.blocking_recv().unwrap();
+            Ok(())
+        }));
+        ready.await.unwrap();
+        task.abort();
+        assert!(task.await.is_err());
+        let other = File::open(dir.path().join("lease")).unwrap();
+        assert!(matches!(
+            other.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        resume.send(()).unwrap();
+        timeout(IO_LIMIT, spawn_blocking(move || other.lock()))
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+}

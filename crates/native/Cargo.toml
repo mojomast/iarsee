@@ -9,5 +9,10 @@ iarsee-room-core = { path = "../room-core" }
 iarsee-room-apps = { path = "../room-apps" }
 zeroize = "1"
 iarsee-direct = { path = "../direct" }
+iarsee-delivery = { path = "../delivery" }
 sha2 = "0.10"
 tokio = { version = "1", features = ["rt", "macros", "io-util", "time", "sync"] }
+
+[dev-dependencies]
+iarsee-private-store = { path = "../private-store" }
+tempfile = "3"

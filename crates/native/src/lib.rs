@@ -2,6 +2,7 @@
 //! has no dependency on the desktop, Lab, IRC, log store or plugin workers.
 #![forbid(unsafe_code)]
 mod apps;
+pub mod exchange;
 mod retry;
 #[cfg(test)]
 mod retry_tests;
