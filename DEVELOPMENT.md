@@ -53,7 +53,8 @@ Paths are relative to the [source tree](https://github.com/mojomast/iarsee).
 | Signed browser | `src/ui/catalog.rs`, `src/plugins/packages.rs` | Verify the key independently and recheck the reviewed bytes at install. |
 | Local routines | `src/automation.rs`, `src/workspace.rs` | Bound work per event, reject history and self echoes, revoke on leave. |
 | Detached windows | `src/ui/chat_window.rs` | Check connection identity and destination before sending. |
-| Contacts | `src/ui/contacts.rs`, `src/peers.rs`, `src/peers/session.rs` | Invitation expiry, identity checks, transfer consent and revocation. |
+| Contacts | `src/ui/contacts.rs`, `src/peers.rs`, `src/peers/{identity,session,transfer}.rs` | Invitation expiry, vault failures, transfer consent, recovery and no-overwrite saves. |
+| Paired apps | `src/peers/play.rs`, `src/plugins/peer.rs`, `src/ui/contacts/apps.rs` | [Definition format](demos/ready-board/README.md), exact-byte matching, round grants, offline previews and loopback tests. |
 | Desktop ports | `src/platform.rs`, `src/credentials.rs`, `src/plugins/launcher.rs` | [Native checklist](PORTING.md), [Linux](LINUX.md), [macOS](MACOS.md) and [worker supervision](UNIX-WORKERS.md). |
 
 ### Rendering method

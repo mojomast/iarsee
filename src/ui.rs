@@ -667,7 +667,7 @@ impl Iarsee {
         } else if panel == Overlay::Catalog {
             self.open_catalog(window, cx);
         } else if panel == Overlay::Peers {
-            self.contacts.unread = false;
+            self.contacts.open();
         } else if panel == Overlay::Directory {
             self.open_directory(nick, window, cx);
         } else if panel == Overlay::Friends {
@@ -808,7 +808,10 @@ impl Iarsee {
             }
             Choice::Run(cmd) => {
                 self.close(window, cx);
-                if let Some(nick) = whois_target(&cmd) {
+                if let Some(page) = contacts::Page::command(&cmd) {
+                    self.open(Overlay::Peers, window, cx);
+                    self.peer_action(contacts::Action::Page(page), window, cx);
+                } else if let Some(nick) = whois_target(&cmd) {
                     self.show_whois(nick, window, cx);
                 } else if let Err(err) = self.ws.submit(&cmd) {
                     self.ws.alert = err
@@ -981,7 +984,11 @@ impl Iarsee {
                     _ => None,
                 };
                 let app = app_command(&input);
-                let result = if let Some(nick) = whois_target(&input) {
+                let result = if let Some(page) = contacts::Page::command(&lower) {
+                    self.open(Overlay::Peers, window, cx);
+                    self.peer_action(contacts::Action::Page(page), window, cx);
+                    Ok(())
+                } else if let Some(nick) = whois_target(&input) {
                     self.show_whois(nick, window, cx);
                     Ok(())
                 } else if let Some(id) = lower.strip_prefix("/demos ") {

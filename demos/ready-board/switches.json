@@ -1,0 +1,38 @@
+{
+  "format": 1,
+  "id": "switches",
+  "version": 1,
+  "title": "Twin Switches",
+  "kind": "state_machine",
+  "states": [
+    {
+      "lines": ["Light both switches together.", "Amber: OFF   Blue: OFF"],
+      "terminal": false,
+      "choices": [
+        {"label": "Flip amber", "next": 1},
+        {"label": "Flip blue", "next": 2}
+      ]
+    },
+    {
+      "lines": ["One switch is glowing.", "Amber: ON    Blue: OFF"],
+      "terminal": false,
+      "choices": [
+        {"label": "Flip amber", "next": 0},
+        {"label": "Flip blue", "next": 3}
+      ]
+    },
+    {
+      "lines": ["One switch is glowing.", "Amber: OFF   Blue: ON"],
+      "terminal": false,
+      "choices": [
+        {"label": "Flip amber", "next": 3},
+        {"label": "Flip blue", "next": 0}
+      ]
+    },
+    {
+      "lines": ["Amber: ON    Blue: ON", "Together you lit the beacon!"],
+      "terminal": true,
+      "choices": []
+    }
+  ]
+}

@@ -55,7 +55,7 @@ impl Iarsee {
             ),
             (
                 "Trusted contacts",
-                "/peers encrypted Tailcat files",
+                "/peers encrypted Tailcat pairing",
                 Overlay::Peers,
             ),
             (
@@ -74,6 +74,8 @@ impl Iarsee {
         .map(|(title, _, overlay)| (title.into(), Choice::Open(overlay)));
         let actions = [
             ("Look up a nickname", "/whois"),
+            ("Paired apps and games", "/peerapps"),
+            ("File transfers", "/transfers"),
             ("Toggle split view", "/split"),
             ("Toggle member list", "/users"),
             ("Show recent history", "/history"),
@@ -163,6 +165,8 @@ impl Iarsee {
                     "nextunread",
                     "mentions",
                     "peers",
+                    "peerapps",
+                    "transfers",
                     "app",
                     "theme",
                     "plugin",

@@ -22,6 +22,13 @@ launch approval.
 
 ## Choose the smallest grant
 
+The development build also has a separate [paired app format](../demos/ready-board/README.md).
+Open `/peerapps` to preview a local JSON definition, then pair through
+`/peers` for a live round. Both people must approve identical definitions.
+The host exchanges only bounded actions. Plugin package permissions, native
+launch approval and IRC channel access confer no peer access. End a round
+in **Paired apps**; `/plugin reload` only manages the package system.
+
 | Goal | Example | Data the app needs |
 | --- | --- | --- |
 | Keep a personal count | `/app tally A` | Only your local input and button clicks |

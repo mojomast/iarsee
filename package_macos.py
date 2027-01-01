@@ -300,6 +300,8 @@ def copy_tracked_resources(resources_dir: Path) -> None:
     )
     # Required release inputs may not yet be tracked in a development checkout.
     required = (
+        *(f"demos/ready-board/{name}" for name in
+          ("README.md", "gravity.json", "ready.json", "switches.json", "pixel.json")),
         "themes/vermont.json", "themes/ritz.json", "catalog/maple/package.toml",
         "catalog/maple/plugin.toml", "catalog/maple/maple.wat",
         "MACOS.md", "PORTING.md", "UNIX-WORKERS.md", "CHAT-WINDOWS.md",

@@ -27,6 +27,10 @@ def files():
         "themes", "sdk", "demos/duet", "docs/screenshots", "catalog",
     ]).decode().strip("\0").split("\0")
     # Required even when assembling a development ZIP before the first commit.
+    for leaf in ("README.md", "gravity.json", "ready.json", "switches.json", "pixel.json"):
+        name = f"demos/ready-board/{leaf}"
+        if name not in resources:
+            resources.append(name)
     for app in ("quiz", "traffic", "studio", "faq"):
         for leaf in ("plugin.toml", f"{app}.wat"):
             name = f"plugins/{app}/{leaf}"

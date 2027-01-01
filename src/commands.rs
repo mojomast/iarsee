@@ -16,6 +16,8 @@ pub const COMMANDS: &[&str] = &[
     "detach",
     "catalog",
     "peers",
+    "peerapps",
+    "transfers",
     "friends",
     "studio",
     "list",

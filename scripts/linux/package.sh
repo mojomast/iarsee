@@ -62,7 +62,7 @@ PREFIX="$STAGE/$RELEASE_BASE"
 RESOURCES="$PREFIX/share/iarsee"
 mkdir -p \
   "$PREFIX/bin" \
-  "$RESOURCES"/{assets,themes,plugins,sdk/beacon,demos/duet,docs/screenshots,catalog/maple} \
+  "$RESOURCES"/{assets,themes,plugins,sdk/beacon,demos/duet,demos/ready-board,docs/screenshots,catalog/maple} \
   "$PREFIX/share"/{applications,metainfo,icons/hicolor/scalable/apps}
 
 install -m 0755 target/release/iarsee "$PREFIX/bin/iarsee"
@@ -97,6 +97,7 @@ install -m 0644 "$RESOURCES/plugins/beacon/plugin.toml" "$RESOURCES/sdk/beacon/p
 # Duet remains source-only; Go is not required to build the desktop package.
 install -m 0644 demos/duet/{README.md,go.mod,go.sum} demos/duet/*.go "$RESOURCES/demos/duet/"
 stage_native_manifest demos/duet/plugin.toml "$RESOURCES/demos/duet/plugin.toml" duet
+install -m 0644 demos/ready-board/{README.md,gravity.json,ready.json,switches.json,pixel.json} "$RESOURCES/demos/ready-board/"
 
 # Mirror tracked documentation and screenshots, including newly added files.
 python3 - "$RESOURCES" <<'PY'

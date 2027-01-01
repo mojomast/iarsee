@@ -138,11 +138,27 @@ IRC. One chooses **Invite a contact**; the other chooses **Join privately**,
 inspects the invitation and verifies the host key before connecting.
 Invitations expire after two minutes. Clear the clipboard and its history.
 
-**Share a file** offers a local file up to 16 MiB. Enter the full path. The
-recipient chooses **Decline** or supplies a new filename and chooses **Accept
-and save**. Use a filesystem with hard links. Closing the panel keeps a
-session active; choose **End session** to stop it. Sessions last at most
-30 minutes. See [relay privacy and testing limits](PEERS.md).
+In the Tailcat development build, use the same build on both devices.
+To keep a key, open `/friends` → **Trusted devices** → **Save my current
+identity**. Choose **Restore saved identity** after each restart, before
+pairing. The app starts with a temporary key and leaves the vault alone
+until you choose an identity action.
+
+**Share a file** opens `/transfers`. Enter a full local path and choose
+**Queue file** (up to four files, 16 MiB each). The recipient chooses
+**Decline** or supplies a new absolute filename and chooses **Accept and
+save**. Use a filesystem with hard links. Either person can pause; each
+must release their own pause. After an unexpected disconnect, keep iarsee
+open, pair again and re-offer the same file within ten minutes. The recipient
+chooses a fresh destination and **Accept and resume** or **Start over**.
+
+Try `/peerapps` → **Try on this device** to play both roles offline.
+For a live round, pair first. Select an app, review the permissions and
+choose **Allow and invite**. Your contact opens **App invite** and chooses
+**Allow this round** or **Decline app**. **End app** leaves chat connected.
+Closing the panel keeps a live session active; choose **End session** to
+stop it. Sessions last at most 30 minutes. See [relay privacy and testing
+limits](PEERS.md).
 
 ## Aliases, scripts and apps
 

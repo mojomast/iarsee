@@ -61,6 +61,14 @@ In the offline Lab, press **F4** to browse channels. Try `/whois fern` for a nic
 | --- | --- |
 | ![Theme editor in the offline Lab](docs/screenshots/ritz-desktop.png) | ![Ritz title artwork and release reel](docs/screenshots/ritz.png) |
 
+## Tailcat development preview
+
+These changes are on `feature/tailcat`, after the 0.1.4 release. Use this build on **both** devices for one-to-one sessions. Ordinary IRC works independently.
+
+- `/friends` → **Trusted devices** lets you save and manually restore your own key using the system credential store. Fresh temporary keys remain the default.
+- `/transfers` shows queued files and progress. Pause, resume or cancel a transfer. After a connection loss, an identical re-offer can resume an interrupted download for up to ten minutes while iarsee stays open.
+- `/peerapps` lets you try **Orbit Drop**, **Twin Switches**, **Ready Lights** and **Pixel Together** offline. Pair via `/peers` to play together. Both people approve each round. [Write a paired app](demos/ready-board/README.md) · [Pairing and limits](PEERS.md).
+
 ## Also available in Vermont
 
 | [Signed plugin browser](PACKAGES.md) | [Trusted contacts](PEERS.md) |
@@ -137,7 +145,7 @@ Try `/demos quiz` in **#lounge**. Choose **Ask**, review the question and send i
 
 **Build an app.** Use [host-rendered widgets](WIDGETS.md), request a 1 KiB snapshot, and try `/plugin reload` or `--watch-plugins` while editing. Rescanning expires all grants. [Signed local installs and updates](PACKAGES.md) pin the publisher key you verify independently.
 
-The Tailcat examples request draft access only. Keep peer invitations out of IRC, including private messages. Beacon tests a local connection. Duet’s public relay and cross-network behavior are still unverified. Read the [trusted-contact design](PEERS.md) before experimenting.
+Beacon and Duet request draft access only. Keep peer invitations out of IRC, including private messages. Beacon tests a local connection. Duet’s public relay and cross-network behavior are still unverified. Read the [trusted-contact design](PEERS.md) before experimenting.
 
 ## How it works
 
