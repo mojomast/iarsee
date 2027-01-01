@@ -22,12 +22,65 @@ pub struct Snapshot {
     pub board_allowed: bool,
     pub list_allowed: bool,
     pub(super) instances: [Option<[u8; 16]>; 2],
+    pub(super) confirmed: [u64; 2],
+    pub(super) peer_revoked: [u64; 2],
+}
+
+impl Snapshot {
+    pub(super) fn current(&self, gate: &Gate) -> bool {
+        self.confirmed
+            .iter()
+            .zip(gate.iter())
+            .all(|(&serial, live)| serial == live.load(Ordering::Acquire))
+    }
+}
+
+// Each device creates rows in its own half of the index space. Both devices
+// may edit any existing row. Reserve queued additions until the UI catches up.
+pub(super) struct ChecklistSlots {
+    parity: usize,
+    instance: Option<[u8; 16]>,
+    occupied: u32,
+    reserved: u32,
+}
+
+impl ChecklistSlots {
+    pub(super) fn new(creator: bool) -> Self {
+        Self {
+            parity: usize::from(!creator),
+            instance: None,
+            occupied: 0,
+            reserved: 0,
+        }
+    }
+
+    pub(super) fn observe(&mut self, snapshot: &Snapshot) {
+        let instance = snapshot.instances[Panel::List as usize];
+        if instance != self.instance {
+            self.reserved = 0;
+            self.instance = instance;
+        }
+        self.occupied = snapshot
+            .list
+            .iter()
+            .flatten()
+            .enumerate()
+            .fold(0, |bits, (i, row)| bits | (u32::from(row.is_some()) << i));
+        self.reserved &= !self.occupied;
+    }
+
+    fn available(&self) -> Option<u8> {
+        (self.parity..sdk::CHECKLIST_SIZE)
+            .step_by(2)
+            .find(|i| (self.occupied | self.reserved) & (1 << i) == 0)
+            .map(|i| i as u8)
+    }
 }
 
 pub(super) type Gate = Arc<[AtomicU64; 2]>;
 pub(super) enum Command {
     Text(u64, String),
-    Allow(Panel, bool, u64),
+    Allow(Panel, bool, u64, u64),
     Edit(Panel, [u8; 16], sdk::Action),
 }
 
@@ -35,15 +88,44 @@ impl Service {
     pub fn allow(&mut self, panel: Panel, enable: bool) -> Result<(), String> {
         let session = self.session.as_mut().filter(|s| s.connected).ok_or(LOST)?;
         let slot = panel as usize;
-        let permit = session.commands.try_reserve().map_err(|_| BUSY)?;
+        if session.requested[slot] == enable {
+            return Ok(());
+        }
+        if enable && session.confirmed[slot] != session.gate[slot].load(Ordering::Acquire) {
+            return Err(BUSY.into());
+        }
+        // A second approval must wait for the previous revoke's snapshot.
+        // Thus a full data queue cannot consume the reserved cancellation slot.
+        let permit = session.controls.try_reserve().map_err(|_| LOST)?;
         // Invalidate queued edits before the worker sees a revoke.
         let serial = session.gate[slot].fetch_add(1, Ordering::AcqRel) + 1;
         session.displayed[slot] = None;
-        permit.send(Command::Allow(panel, enable, serial));
+        session.requested[slot] = enable;
+        permit.send(Command::Allow(
+            panel,
+            enable,
+            serial,
+            session.peer_revoked[slot],
+        ));
         Ok(())
     }
     pub fn paint(&mut self, x: u8, y: u8, color: u8) -> Result<(), String> {
         self.edit(Panel::Board, sdk::Action::Pixel { x, y, color })
+    }
+    pub fn add_item(&mut self, label: &str) -> Result<(), String> {
+        if label.trim().is_empty() {
+            return Err("Enter a checklist item.".into());
+        }
+        let slot = self
+            .session
+            .as_ref()
+            .ok_or(LOST)?
+            .checklist
+            .available()
+            .ok_or("All 16 of your checklist slots are in use. Remove one of your items first.")?;
+        self.item(slot, label, false)?;
+        self.session.as_mut().ok_or(LOST)?.checklist.reserved |= 1 << slot;
+        Ok(())
     }
     pub fn item(&mut self, slot: u8, label: &str, done: bool) -> Result<(), String> {
         if label.len() > sdk::LABEL_BYTES {
@@ -74,6 +156,7 @@ struct Slot {
     package: sdk::Package,
     key: AppId,
     serial: [u64; 2],
+    revoked: [u64; 2],
     allowed: [bool; 2],
     clock: u64,
     model: Option<sdk::RoomApp>,
@@ -84,6 +167,7 @@ impl Slot {
             package,
             key: AppId(Sha256::digest(name.as_bytes()).into()),
             serial: [0; 2],
+            revoked: [0; 2],
             allowed: [false; 2],
             clock: 0,
             model: None,
@@ -94,10 +178,22 @@ impl Slot {
             .as_ref()
             .map(|m| m.scope().instance[..16].try_into().unwrap())
     }
-    fn consent(&mut self, side: usize, enable: bool, room: [u8; 32]) {
+    fn consent(
+        &mut self,
+        side: usize,
+        enable: bool,
+        seen: u64,
+        room: [u8; 32],
+    ) -> Result<(), &'static str> {
+        // The ordered stream counts each side independently. A revoke wins
+        // against every approval issued before that revoke was observed.
+        if seen > self.revoked[1 - side] || (enable && self.allowed[side]) {
+            return Err(INVALID);
+        }
         self.serial[side] += 1;
-        self.allowed[side] = enable;
+        self.allowed[side] = enable && seen == self.revoked[1 - side];
         if !enable {
+            self.revoked[side] = self.serial[side];
             self.allowed = [false; 2];
         }
         self.clock = 0;
@@ -115,6 +211,7 @@ impl Slot {
                 package: self.package,
             })
         });
+        Ok(())
     }
     fn apply(
         &mut self,
@@ -184,13 +281,15 @@ impl Apps {
     pub(super) fn local(&mut self, cmd: Command) -> Result<Option<Operation>, &'static str> {
         let (app, instance, data) = match cmd {
             Command::Text(..) => unreachable!(),
-            Command::Allow(panel, enable, serial) => {
+            Command::Allow(panel, enable, serial, seen) => {
                 let slot = &mut self.slots[panel as usize];
                 if serial != slot.serial[self.local] + 1 {
                     return Err(INVALID);
                 }
-                slot.consent(self.local, enable, self.room);
-                (slot.key, [0; 16], vec![u8::from(enable)])
+                slot.consent(self.local, enable, seen, self.room)?;
+                let mut data = vec![2, u8::from(enable)];
+                data.extend_from_slice(&seen.to_be_bytes());
+                (slot.key, [0; 16], data)
             }
             Command::Edit(panel, id, action) => {
                 let idx = panel as usize;
@@ -222,15 +321,11 @@ impl Apps {
         let slot = &mut self.slots[idx];
         let peer = 1 - self.local;
         if op.instance.0 == [0; 16] {
-            let enable = match op.data.as_slice() {
-                [0] => false,
-                [1] => true,
-                _ => return Err(INVALID),
-            };
-            if enable && slot.allowed[peer] {
+            let [2, flag @ 0..=1, rest @ ..] = op.data.as_slice() else {
                 return Err(INVALID);
-            }
-            slot.consent(peer, enable, self.room);
+            };
+            let seen = u64::from_be_bytes(rest.try_into().map_err(|_| INVALID)?);
+            slot.consent(peer, *flag == 1, seen, self.room)?;
         } else if slot.instance() == Some(op.instance.0)
             && self.gate[idx].load(Ordering::Acquire) == slot.serial[self.local]
         {
@@ -250,6 +345,11 @@ impl Apps {
             board_allowed: board.allowed[self.local],
             list_allowed: list.allowed[self.local],
             instances: [board.instance(), list.instance()],
+            confirmed: self.slots.each_ref().map(|slot| slot.serial[self.local]),
+            peer_revoked: self
+                .slots
+                .each_ref()
+                .map(|slot| slot.revoked[1 - self.local]),
             board: board
                 .model
                 .as_ref()
@@ -263,5 +363,46 @@ impl Apps {
         events
             .try_send(Event::Apps(Box::new(snapshot)))
             .map_err(|_| super::LIMIT)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crossed_revoke_cancels_unobserved_approval_on_both_devices() {
+        let mut a = Apps::new(RoomId([3; 16]), [1; 32], [2; 32], true, Gate::default());
+        let mut b = Apps::new(RoomId([3; 16]), [2; 32], [1; 32], false, Gate::default());
+        let allow = |enabled, serial, seen| Command::Allow(Panel::Board, enabled, serial, seen);
+        b.remote(a.local(allow(true, 1, 0)).unwrap().unwrap())
+            .unwrap();
+        let revoke = a.local(allow(false, 2, 0)).unwrap().unwrap();
+        let crossed = b.local(allow(true, 1, 0)).unwrap().unwrap();
+        let stale = b.slots[0].instance().unwrap();
+        a.remote(crossed).unwrap();
+        b.remote(revoke).unwrap();
+        for client in [&a, &b] {
+            assert_eq!(client.slots[0].allowed, [false; 2]);
+            assert!(client.slots[0].instance().is_none());
+        }
+        b.remote(a.local(allow(true, 3, 0)).unwrap().unwrap())
+            .unwrap();
+        assert!(b.slots[0].instance().is_none());
+        a.remote(b.local(allow(true, 2, 2)).unwrap().unwrap())
+            .unwrap();
+        assert_eq!(a.slots[0].instance(), b.slots[0].instance());
+        assert_ne!(a.slots[0].instance().unwrap(), stale);
+        b.gate[0].store(2, Ordering::Release);
+        let edit = Command::Edit(
+            Panel::Board,
+            stale,
+            sdk::Action::Pixel {
+                x: 1,
+                y: 2,
+                color: 3,
+            },
+        );
+        assert!(b.local(edit).unwrap().is_none());
     }
 }

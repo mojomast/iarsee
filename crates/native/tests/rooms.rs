@@ -163,4 +163,53 @@ async fn encrypted_apps_require_both_grants_and_clear_on_revoke() {
         snapshot(&mut b).await.list.unwrap()[0],
         Some(("first".into(), true))
     );
+    snapshot(&mut a).await;
+    a.add_item("host A").unwrap();
+    a.add_item("host B").unwrap();
+    b.add_item("guest A").unwrap();
+    b.add_item("guest B").unwrap();
+    for device in [&mut a, &mut b] {
+        for _ in 0..3 {
+            snapshot(device).await;
+        }
+        let list = snapshot(device).await.list.unwrap();
+        let labels: Vec<_> = list.iter().flatten().map(|(s, _)| s.as_str()).collect();
+        assert_eq!(labels, ["first", "guest A", "host A", "guest B", "host B"]);
+    }
+}
+
+#[tokio::test]
+async fn revoke_outranks_a_full_edit_queue_and_regrant_starts_blank() {
+    let rt = Handle::current();
+    let (mut a, mut b) = (Service::new(&rt), Service::new(&rt));
+    a.host("a", "127.0.0.1", &b.card().unwrap()).unwrap();
+    let Event::Invitation(inv) = next(&mut a).await else {
+        panic!()
+    };
+    b.join("b", &inv).unwrap();
+    for device in [&mut a, &mut b] {
+        assert!(matches!(next(device).await, Event::Connected(_)));
+    }
+    for turn in 0..2 {
+        a.allow(Panel::Board, true).unwrap();
+        snapshot(&mut a).await;
+        snapshot(&mut b).await;
+        b.allow(Panel::Board, true).unwrap();
+        for device in [&mut a, &mut b] {
+            assert_eq!(snapshot(device).await.board, Some([0; 256]));
+        }
+        if turn == 0 {
+            // This test runtime has one thread: no worker can drain the queue
+            // until the next await.
+            for _ in 0..32 {
+                a.paint(0, 0, 4).unwrap();
+            }
+            assert!(a.paint(0, 0, 5).is_err());
+            a.allow(Panel::Board, false).unwrap();
+            assert!(a.paint(0, 0, 6).is_err());
+            assert!(a.allow(Panel::Board, true).is_err());
+            assert!(snapshot(&mut b).await.board.is_none());
+            assert!(snapshot(&mut a).await.board.is_none());
+        }
+    }
 }

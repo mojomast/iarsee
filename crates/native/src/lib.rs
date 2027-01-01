@@ -37,7 +37,12 @@ struct Session {
     task: JoinHandle<()>,
     events: mpsc::Receiver<Event>,
     commands: mpsc::Sender<Command>,
+    controls: mpsc::Sender<Command>,
     gate: Gate,
+    requested: [bool; 2],
+    confirmed: [u64; 2],
+    peer_revoked: [u64; 2],
+    checklist: apps::ChecklistSlots,
     displayed: [Option<[u8; 16]>; 2],
     next: u64,
     connected: bool,
@@ -139,7 +144,11 @@ impl Service {
             return Err("Choose a different device.".into());
         }
         let name = name.to_owned();
-        let (commands, rx) = mpsc::channel(32);
+        let (commands, edits) = mpsc::channel(32);
+        // One outstanding approval and one cancellation per built-in app.
+        let (controls, priority) = mpsc::channel(4);
+        let rx = Commands { edits, priority };
+        let checklist = apps::ChecklistSlots::new(matches!(start, Start::Create(..)));
         let (tx, events) = mpsc::channel(128);
         let gate = Gate::default();
         let worker_gate = gate.clone();
@@ -154,7 +163,12 @@ impl Service {
             task,
             events,
             commands,
+            controls,
             gate,
+            requested: [false; 2],
+            confirmed: [0; 2],
+            peer_revoked: [0; 2],
+            checklist,
             displayed: [None; 2],
             next: 1,
             connected: false,
@@ -188,13 +202,22 @@ impl Service {
     }
     pub fn poll(&mut self) -> Option<Event> {
         let s = self.session.as_mut()?;
-        let event = match s.events.try_recv() {
-            Ok(event) => event,
-            Err(mpsc::error::TryRecvError::Empty) => return None,
-            Err(mpsc::error::TryRecvError::Disconnected) => Event::Ended(LOST.into()),
+        let event = loop {
+            match s.events.try_recv() {
+                Ok(Event::Apps(snapshot)) if !snapshot.current(&s.gate) => continue,
+                Ok(event) => break event,
+                Err(mpsc::error::TryRecvError::Empty) => return None,
+                Err(mpsc::error::TryRecvError::Disconnected) => break Event::Ended(LOST.into()),
+            }
         };
         match event {
-            Event::Apps(ref snapshot) => s.displayed = snapshot.instances,
+            Event::Apps(ref snapshot) => {
+                s.checklist.observe(snapshot);
+                s.displayed = snapshot.instances;
+                s.requested = [snapshot.board_allowed, snapshot.list_allowed];
+                s.confirmed = snapshot.confirmed;
+                s.peer_revoked = snapshot.peer_revoked;
+            }
             Event::Connected(_) => s.connected = true,
             Event::Ended(_) => self.session = None,
             _ => {}
@@ -203,7 +226,20 @@ impl Service {
     }
 }
 
-type Commands = mpsc::Receiver<Command>;
+struct Commands {
+    priority: mpsc::Receiver<Command>,
+    edits: mpsc::Receiver<Command>,
+}
+
+impl Commands {
+    async fn recv(&mut self) -> Option<Command> {
+        tokio::select! {
+            biased;
+            control = self.priority.recv() => control,
+            edit = self.edits.recv() => edit,
+        }
+    }
+}
 type Events = mpsc::Sender<Event>;
 async fn connect(
     device: Device,
@@ -328,8 +364,8 @@ async fn run(
                             if let Some(op)=apps.local(cmd)? {
                                 let (_,bytes)=room.application(op).map_err(|_|LIMIT)?;
                                 write(&mut writer,&bytes).await?;
+                                apps.notify(events)?;
                             }
-                            apps.notify(events)?;
                         }
                     }
                 }
