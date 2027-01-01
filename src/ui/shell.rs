@@ -842,7 +842,8 @@ impl Render for Iarsee {
             app = app.child(self.dropdown(menu, window.is_fullscreen(), cx));
         }
         if self.overlay.is_some() || self.ws.results.is_some() {
-            let layer = row()
+            let layer = self
+                .room_traversal(row(), cx)
                 .track_focus(&self.panel_focus)
                 .absolute()
                 .inset_0()

@@ -1,12 +1,17 @@
 //! Native LAN rooms have their own inputs and transient state.
 use super::*;
 use crate::native::{Event, Panel, Service, Snapshot, inspect_card, inspect_invite};
+use crate::peers::identity::draft::Request;
+use iarsee_delivery::Binding;
 use iarsee_workspaces::{Application as Tool, BundledTemplate, Panel as WorkspacePanel};
+use identity::Recovery;
 use std::{collections::VecDeque, net::Ipv4Addr};
+use zeroize::Zeroizing;
 
 mod apps;
 mod identity;
 mod keys;
+pub(crate) use keys::bind_room_keys;
 mod view;
 
 const PRESETS: [BundledTemplate; 3] = [
@@ -36,6 +41,11 @@ pub(super) enum Action {
     Join,
     SaveIdentity,
     RestoreIdentity,
+    SaveDraft,
+    RecoverDraft,
+    RevealDraft,
+    DeleteDraft,
+    ConfirmDeleteDraft,
     Preset(BundledTemplate),
     CopyCard,
     ReviewGuest,
@@ -143,6 +153,7 @@ struct RoomLine {
 pub(super) struct Rooms {
     service: Service,
     identity: identity::Identity,
+    binding: Option<Binding>,
     stage: Stage,
     name: Entity<InputState>,
     ip: Entity<InputState>,
@@ -177,6 +188,7 @@ impl Rooms {
         let rooms = Self {
             service: Service::new(runtime),
             identity: identity::Identity::new(runtime),
+            binding: None,
             stage: Stage::Home,
             name: cx.new(|cx| InputState::new(window, cx)),
             ip: cx.new(|cx| InputState::new(window, cx)),
@@ -221,6 +233,8 @@ impl Rooms {
     }
 
     fn reset(&mut self, window: &mut Window, cx: &mut Context<Iarsee>) {
+        self.identity.discard_result();
+        self.binding = None;
         self.preset = BundledTemplate::Classic;
         self.stage = Stage::Home;
         self.lines.clear();
@@ -266,13 +280,48 @@ impl Rooms {
         window: &mut Window,
         cx: &mut Context<Iarsee>,
     ) -> Result<(), String> {
-        if self.identity.busy().is_some() {
+        if matches!(self.stage, Stage::Home) && self.identity.busy().is_some() {
             if action == Action::Cancel {
                 self.identity.discard_result();
             }
             return Ok(());
         }
+        if let Some(recovery) = &self.identity.recovery {
+            match (action, recovery) {
+                (Action::RevealDraft, Recovery::Review(b)) => {
+                    self.identity.draft(&self.service, Request::Reveal(*b))?;
+                }
+                (Action::DeleteDraft, Recovery::Visible(b, text)) => {
+                    self.identity.recovery = Some(Recovery::ConfirmDelete(*b, text.clone()));
+                }
+                (Action::ConfirmDeleteDraft, Recovery::ConfirmDelete(b, text)) => {
+                    self.identity
+                        .draft(&self.service, Request::Delete(*b, text.clone()))?;
+                }
+                (Action::Cancel, _) => self.identity.discard_result(),
+                _ => {}
+            }
+            return Ok(());
+        }
         match (action, &self.stage) {
+            (Action::RecoverDraft, Stage::Home) => {
+                self.identity.draft(&self.service, Request::Inspect)?;
+            }
+            (Action::SaveDraft, Stage::Chat(_) | Stage::Disconnected { .. })
+                if self.apps.tab.is_none() =>
+            {
+                let binding = self.binding.ok_or("No authenticated room is available.")?;
+                let value = self.message.read(cx).value();
+                if !iarsee_room_core::printable(&value, 4096) {
+                    return Err(
+                        "Enter a draft of 1–4096 UTF-8 bytes without control characters.".into(),
+                    );
+                }
+                self.identity.draft(
+                    &self.service,
+                    Request::Save(binding, Zeroizing::new(value.to_string())),
+                )?;
+            }
             (Action::Preset(preset), Stage::Create | Stage::Join) => self.preset = preset,
             (Action::SaveIdentity, Stage::Home) => {
                 self.identity
@@ -439,11 +488,22 @@ impl Iarsee {
         let visible = self.room_visible();
         let rooms = &mut self.rooms;
         let initial_stage = std::mem::discriminant(&rooms.stage);
-        let idle_home_visible = visible && matches!(rooms.stage, Stage::Home);
-        let mut changed =
-            rooms
-                .identity
-                .poll(&mut rooms.service, &mut rooms.status, idle_home_visible);
+        let current = visible
+            && (matches!(rooms.stage, Stage::Home)
+                || (rooms.identity.saving_draft()
+                    && matches!(rooms.stage, Stage::Chat(_) | Stage::Disconnected { .. })));
+        let awaited = rooms.identity.busy().is_some();
+        let stored = rooms
+            .identity
+            .poll(&mut rooms.service, &mut rooms.status, current);
+        let mut changed = stored;
+        if stored && current && awaited {
+            self.dialog_scroll = ScrollHandle::default();
+            if matches!(rooms.stage, Stage::Home) {
+                rooms.keyboard = None;
+                window.focus(&self.panel_focus, cx);
+            }
+        }
         while let Some(event) = rooms.service.poll() {
             match (event, &rooms.stage) {
                 (Event::Invitation(invite), Stage::StartingHost) => {
@@ -451,6 +511,10 @@ impl Iarsee {
                     rooms.keyboard = None;
                 }
                 (Event::Connected(name), Stage::Waiting(_) | Stage::Connecting) => {
+                    rooms.binding = rooms
+                        .service
+                        .session_binding()
+                        .map(crate::peers::identity::draft::binding);
                     rooms.stage = Stage::Chat(name);
                     rooms.apps.tab = first_tool(rooms.preset);
                     rooms.status = None;

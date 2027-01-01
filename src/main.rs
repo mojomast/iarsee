@@ -215,6 +215,7 @@ fn main() {
     });
     app.run(move |cx| {
         init(cx);
+        ui::bind_room_keys(cx);
         #[cfg(target_os = "macos")]
         install_macos_menus(cx);
         cx.text_system()

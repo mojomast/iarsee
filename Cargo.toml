@@ -8,6 +8,8 @@ publish = false
 
 [dependencies]
 iarsee-native = { path = "crates/native" }
+iarsee-delivery = { path = "crates/delivery" }
+iarsee-room-core = { path = "crates/room-core" }
 iarsee-workspaces = { path = "crates/workspaces" }
 iarsee-private-store = { path = "crates/private-store" }
 iarsee-sdk = { path = "sdk" }

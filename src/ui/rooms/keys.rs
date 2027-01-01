@@ -1,5 +1,14 @@
 use super::*;
 
+gpui_kit::actions!(iarsee, [RoomNext, RoomPrevious]);
+
+pub(crate) fn bind_room_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("tab", RoomNext, Some("IarseeRoom")),
+        KeyBinding::new("shift-tab", RoomPrevious, Some("IarseeRoom")),
+    ]);
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Field {
     Name,
@@ -36,6 +45,17 @@ fn grid_step(action: Action, key: &str) -> Option<Action> {
 }
 
 impl Rooms {
+    fn input(&self, field: Field) -> &Entity<InputState> {
+        match field {
+            Field::Name => &self.name,
+            Field::Ip => &self.ip,
+            Field::Card => &self.card,
+            Field::Invite => &self.invite,
+            Field::Message => &self.message,
+            Field::Item => self.apps.label_field(),
+        }
+    }
+
     pub(super) fn subscribe_room_fields(&self, window: &mut Window, cx: &mut Context<Iarsee>) {
         for (field, input) in [
             (Field::Name, &self.name),
@@ -45,7 +65,7 @@ impl Rooms {
             (Field::Message, &self.message),
             (Field::Item, self.apps.label_field()),
         ] {
-            cx.subscribe_in(input, window, move |this, _, event, window, cx| {
+            cx.subscribe_in(input, window, move |this, input, event, window, cx| {
                 if !this.room_visible() {
                     return;
                 }
@@ -64,9 +84,15 @@ impl Rooms {
                     }
                     InputEvent::Focus if this.rooms.focus_order().contains(&target) => {
                         this.rooms.keyboard = Some(target);
+                        this.focused_field = Some(input.entity_id());
                     }
-                    InputEvent::Blur if this.rooms.keyboard == Some(target) => {
-                        this.rooms.keyboard = None;
+                    InputEvent::Blur => {
+                        if this.focused_field == Some(input.entity_id()) {
+                            this.focused_field = None;
+                        }
+                        if this.rooms.keyboard == Some(target) {
+                            this.rooms.keyboard = None;
+                        }
                     }
                     _ => return,
                 }
@@ -84,12 +110,25 @@ impl Rooms {
             Stage::Home if self.identity.background_notice().is_some() => {
                 vec![Button(Create), Button(Join)]
             }
-            Stage::Home => vec![
-                Button(Create),
-                Button(Join),
-                Button(SaveIdentity),
-                Button(RestoreIdentity),
-            ],
+            Stage::Home => match self.identity.recovery {
+                Some(Recovery::Review(_)) => vec![Button(RevealDraft), Button(Cancel)],
+                Some(Recovery::Visible(..)) => vec![Button(DeleteDraft), Button(Cancel)],
+                Some(Recovery::ConfirmDelete(..)) => {
+                    vec![Button(Cancel), Button(ConfirmDeleteDraft)]
+                }
+                None => {
+                    let mut order = vec![
+                        Button(Create),
+                        Button(Join),
+                        Button(SaveIdentity),
+                        Button(RestoreIdentity),
+                    ];
+                    if self.identity.saved(&self.service) {
+                        order.push(Button(RecoverDraft));
+                    }
+                    order
+                }
+            },
             Stage::Create => vec![
                 Button(Preset(PRESETS[0])),
                 Button(Preset(PRESETS[1])),
@@ -122,9 +161,15 @@ impl Rooms {
                     self.apps.append_focus_order(panel, &mut order);
                 } else {
                     order.extend([Input(Field::Message), Button(Send)]);
+                    if self.identity.saved(&self.service) {
+                        order.push(Button(SaveDraft));
+                    }
                 }
                 order.push(Button(Leave));
                 order
+            }
+            Stage::Disconnected { .. } if self.identity.saved(&self.service) => {
+                vec![Button(SaveDraft), Button(Discard)]
             }
             Stage::Disconnected { .. } => vec![Button(Discard)],
         }
@@ -132,6 +177,42 @@ impl Rooms {
 }
 
 impl Iarsee {
+    // GPUI dispatches bound actions before raw key events. Handle the
+    // dialog's traversal here, before Root advances to another text field.
+    pub(in crate::ui) fn room_traversal(&self, layer: Div, cx: &Context<Self>) -> Div {
+        layer.when(self.room_visible() && self.menu.is_none(), |layer| {
+            layer
+                .key_context("IarseeRoom")
+                .on_action(cx.listener(|this, _: &RoomNext, w, cx| this.room_tab(false, w, cx)))
+                .on_action(cx.listener(|this, _: &RoomPrevious, w, cx| this.room_tab(true, w, cx)))
+        })
+    }
+
+    fn room_tab(&mut self, reverse: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let order = self.rooms.focus_order();
+        if order.is_empty() {
+            return;
+        }
+        // Sending replaces the editor (and its focus handle) to drop undo
+        // history. The old editor's blur can arrive after the replacement.
+        let previous = order.iter().position(|target| match *target {
+            Target::Input(field) => self
+                .rooms
+                .input(field)
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window),
+            Target::Button(_) => Some(*target) == self.rooms.keyboard,
+        });
+        let index = match (previous, reverse) {
+            (Some(i), false) => (i + 1) % order.len(),
+            (Some(i), true) => (i + order.len() - 1) % order.len(),
+            (None, true) => order.len() - 1,
+            (None, false) => 0,
+        };
+        self.focus_room_target(Some(order[index]), window, cx);
+    }
+
     fn focus_room_target(
         &mut self,
         target: Option<Target>,
@@ -140,14 +221,7 @@ impl Iarsee {
     ) {
         self.rooms.keyboard = target;
         if let Some(Target::Input(field)) = target {
-            let input = match field {
-                Field::Name => &self.rooms.name,
-                Field::Ip => &self.rooms.ip,
-                Field::Card => &self.rooms.card,
-                Field::Invite => &self.rooms.invite,
-                Field::Message => &self.rooms.message,
-                Field::Item => self.rooms.apps.label_field(),
-            };
+            let input = self.rooms.input(field);
             input.update(cx, |state, cx| state.focus(window, cx));
         } else {
             if let Some(Target::Button(action)) = target {
@@ -195,26 +269,14 @@ impl Iarsee {
         {
             return false;
         }
-        let order = self.rooms.focus_order();
         match key.key.as_str() {
             "tab" => {
-                if let Some(first) = order.first() {
-                    let previous = order
-                        .iter()
-                        .position(|target| Some(*target) == self.rooms.keyboard);
-                    let target = match (previous, key.modifiers.shift) {
-                        (Some(index), false) => order[(index + 1) % order.len()],
-                        (Some(index), true) => order[(index + order.len() - 1) % order.len()],
-                        (None, true) => order.last().copied().unwrap_or(*first),
-                        (None, false) => *first,
-                    };
-                    self.focus_room_target(Some(target), window, cx);
-                }
+                self.room_tab(key.modifiers.shift, window, cx);
                 true
             }
             name if !key.modifiers.shift => {
                 if let Some(target @ Target::Button(action)) = self.rooms.keyboard
-                    && order.contains(&target)
+                    && self.rooms.focus_order().contains(&target)
                 {
                     if matches!(name, "enter" | "space") {
                         self.room_action(action, window, cx);

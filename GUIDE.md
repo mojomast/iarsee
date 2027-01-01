@@ -31,13 +31,23 @@ this. To try two separate profiles on one machine, enter `127.0.0.1`.
 5. Open Pixel Board or Checklist. Both people must allow the same app.
    Each can revoke it. A new grant starts with blank state. Rooms retain
    up to 128 chat lines in memory. The device save excludes chats, drafts
-   and shared app data. There is no restart recovery or asynchronous delivery.
+   and shared app data. Live sessions and delivery queues end on exit.
    Each direction allows 16,384 events and 64 unacknowledged events.
 6. **Hide room** keeps the session and any sharing active. Use `/rooms` to
-   return. **Leave room** clears the transcript and draft. A disconnect
+   return. **Leave room** clears the transcript and live composer. A disconnect
    clears app state and leaves a read-only transcript and unsent draft
    until you discard them. “Delivery unconfirmed” means the peer may
    already have the message.
+7. After saving or restoring your device, **Save encrypted draft copy**
+   keeps one local copy of the current unsent text, up to 4,096 UTF-8 bytes.
+   Wait for confirmation. Editing, sending, disconnecting or leaving keeps
+   that copy unchanged. You can also save the draft after a disconnect.
+8. To read it offline, open `/rooms` outside a session. After restarting,
+   **Restore identity** first. Choose **Recover draft**, compare both original
+   fingerprints with your records and select **Fingerprints match · Show draft**.
+   The text opens read-only. Copying it may leave it in clipboard history.
+   **Delete saved copy…** requires confirmation before another draft can be saved.
+   Closing the view ignores pending results; writes and deletions may still finish.
 
 Classic starts in chat, Creative Studio opens the Pixel Board consent
 screen, and Developer opens Checklist. This is a local starting view.

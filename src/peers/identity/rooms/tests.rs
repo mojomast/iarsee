@@ -2,10 +2,10 @@ use super::*;
 use crate::peers::identity::tests::FakeVault;
 use std::path::PathBuf;
 
-struct TestDirectory(PathBuf);
+pub(super) struct TestDirectory(PathBuf);
 
 impl TestDirectory {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let mut random = [0; 16];
         SystemRandom::new().fill(&mut random).unwrap();
         let suffix = u128::from_ne_bytes(random);
@@ -14,7 +14,7 @@ impl TestDirectory {
         Self(path)
     }
 
-    fn profile(&self) -> Profile {
+    pub(super) fn profile(&self) -> Profile {
         rooms_profile(&self.0).unwrap()
     }
 }

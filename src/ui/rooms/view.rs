@@ -26,6 +26,28 @@ impl Iarsee {
                 .map(|status| self.panel_note(status.clone()).text_color(rgb(t.secondary))),
         );
         match &rooms.stage {
+            Stage::Home if rooms.identity.recovery.is_some() && rooms.identity.busy().is_none() => {
+                let review = rooms.identity.recovery.as_ref().unwrap();
+                let (binding, label, action) = match review {
+                    Recovery::Review(b) => (b, "Fingerprints match · Show draft", Action::RevealDraft),
+                    Recovery::Visible(b, _) => (b, "Delete saved copy…", Action::DeleteDraft),
+                    Recovery::ConfirmDelete(b, _) => (b, "Permanently delete saved copy", Action::ConfirmDeleteDraft),
+                };
+                panel
+                    .child(callout()
+                        .child(tag("YOUR DEVICE", t.accent))
+                        .child(crate::native::display_pin(binding.local_pin))
+                        .child(tag("ORIGINAL PEER", t.accent))
+                        .child(crate::native::display_pin(binding.peer_pin)))
+                    .child(match review {
+                        Recovery::Review(_) => note("Compare both full fingerprints. This opens a local copy without reconnecting or sending anything."),
+                        Recovery::Visible(_, text) => callout()
+                            .child(Label::new(text.to_string()).selectable(true))
+                            .child(note("Copying text may leave it in clipboard history.")),
+                        Recovery::ConfirmDelete(..) => note("Delete this local draft and its vault key? This cannot be undone. Backups may retain copies.").text_color(rgb(t.warning)),
+                    })
+                    .child(button(label, action, false))
+            }
             Stage::Home => panel
                 .children(rooms.identity.busy().or_else(|| rooms.identity.background_notice()).map(|message| {
                     note(message).text_color(rgb(t.warning))
@@ -47,13 +69,14 @@ impl Iarsee {
                         .child(tag("CURRENT DEVICE FINGERPRINT", t.accent))
                         .child(div().child(rooms.service.fingerprint()))
                         .child(note("Save stores this device key locally. Restore it manually after restarting. You can use a temporary device if storage is unavailable."))
-                        .child(note("Room identity is separate from Contacts. Messages and shared app contents are never saved."))
+                        .child(note("Room identity is separate from Contacts. Save or restore it to keep one encrypted draft on this device. Chat history and apps stay in memory."))
                         .when(rooms.identity.busy().is_none() && rooms.identity.background_notice().is_none(), |device| device.child(
                             row()
                                 .flex_wrap()
                                 .gap_2()
                                 .child(button("Save identity", Action::SaveIdentity, false))
-                                .child(button("Restore identity", Action::RestoreIdentity, false)),
+                                .child(button("Restore identity", Action::RestoreIdentity, false))
+                                .when(rooms.identity.saved(&rooms.service), |row| row.child(button("Recover draft", Action::RecoverDraft, false))),
                         )),
                 ),
             Stage::Create => panel
@@ -119,7 +142,7 @@ impl Iarsee {
             Stage::Connecting => panel.child(note("Connecting to the verified host…")),
             Stage::Chat(peer) => panel
                 .child(tag(format!("{}  /  Direct TLS  ·  {peer}",rooms.preset.name()), t.accent).truncate())
-                .child(note("Hiding keeps the connection and app sharing open. Use Return or /rooms to come back. Leave room stops sharing and clears the chat (up to 128 messages in RAM) and draft."))
+                .child(note("Hiding keeps chat and app sharing open. Return with /rooms. Leaving clears the live chat and composer. Saved draft copies stay on this device."))
                 .child(self.room_tabs(cx))
                 .child(match rooms.apps.tab {
                     Some(app) => self.room_app(app, cx),
@@ -132,6 +155,7 @@ impl Iarsee {
                     .when(!reason.is_empty(), |panel| panel.child(self.panel_note(reason.clone())))
                     .child(note("The final chat and draft are held in RAM until you discard them. Unconfirmed messages may or may not have arrived."))
                     .child(self.room_messages(peer, true))
+                    .when(rooms.identity.saved(&rooms.service), |panel| panel.child(self.draft_button(cx)))
                     .when(!draft.is_empty(), |panel| {
                         panel.child(
                             col()
@@ -161,7 +185,23 @@ impl Iarsee {
                 Some("Newest first · Enter to send"),
                 &self.rooms.message,
             ))
-            .child(self.room_button("Send", Action::Send, true, cx))
+            .child(
+                row()
+                    .gap_2()
+                    .child(self.room_button("Send", Action::Send, true, cx))
+                    .when(self.rooms.identity.saved(&self.rooms.service), |row| {
+                        row.child(self.draft_button(cx))
+                    }),
+            )
+    }
+
+    fn draft_button(&self, cx: &Context<Self>) -> impl IntoElement {
+        let label = if self.rooms.identity.busy().is_some() {
+            "Saving draft…"
+        } else {
+            "Save encrypted draft copy"
+        };
+        self.room_button(label, Action::SaveDraft, false, cx)
     }
 
     fn room_messages(&self, peer: &str, disconnected: bool) -> Stateful<Div> {
@@ -207,8 +247,9 @@ impl Iarsee {
 
     pub(in crate::ui) fn room_footer(&self, cx: &Context<Self>) -> AnyElement {
         let (label, action) = match self.rooms.stage {
-            Stage::Home if self.rooms.identity.busy().is_some() => {
-                ("Stop waiting · Keep current device", Action::Cancel)
+            Stage::Home if self.rooms.identity.busy().is_some() => ("Stop waiting", Action::Cancel),
+            Stage::Home if self.rooms.identity.recovery.is_some() => {
+                ("Back to rooms", Action::Cancel)
             }
             Stage::Home => {
                 return self
@@ -218,7 +259,7 @@ impl Iarsee {
             Stage::Create => ("Review guest fingerprint", Action::ReviewGuest),
             Stage::Join => ("Preview invitation", Action::ReviewHost),
             Stage::Chat(_) => ("Leave room", Action::Leave),
-            Stage::Disconnected { .. } => ("Discard chat & draft", Action::Discard),
+            Stage::Disconnected { .. } => ("Discard live chat & draft", Action::Discard),
             _ => ("Cancel setup", Action::Cancel),
         };
         let primary = matches!(action, Action::ReviewGuest | Action::ReviewHost);

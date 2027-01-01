@@ -32,6 +32,7 @@ mod links;
 mod navigation;
 mod rooms;
 use navigation::whois_target;
+pub(crate) use rooms::bind_room_keys;
 pub(crate) mod layout;
 mod script_studio;
 mod widgets;

@@ -8,6 +8,8 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+pub(crate) mod draft;
+
 const SERVICE: &str = "com.mojomast.iarsee.native-rooms.v1";
 const KEY_TAG: &[u8; 32] = b"iarsee-native-rooms-store-key-v1";
 const DATABASE: &str = "native-rooms.sqlite3";
@@ -114,31 +116,25 @@ fn open_store(vault: &impl Vault, profile: &Profile, create: bool) -> Result<Sto
 }
 
 fn new_entry() -> Result<Entry, String> {
+    tagged_entry(KEY_TAG)
+}
+
+fn tagged_entry(tag: &[u8; 32]) -> Result<Entry, String> {
     let mut entry = Zeroizing::new([0; ENTRY_LEN]);
     SystemRandom::new()
         .fill(&mut entry[..32])
         .map_err(|_| "Could not generate the native rooms store key.")?;
-    entry[32..].copy_from_slice(KEY_TAG);
+    entry[32..].copy_from_slice(tag);
     Ok(entry)
 }
 
 fn open_published(path: &Path, entry: &Entry) -> Result<Store, String> {
-    // Store::open can initialize a pristine SQLite file. A published path
-    // must already have a schema, including after SQLite journal recovery.
-    use rusqlite::{Connection, OpenFlags, config::DbConfig};
-    let check = || -> rusqlite::Result<bool> {
-        let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-        connection.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
-        connection.pragma_update(None, "trusted_schema", "OFF")?;
-        connection.pragma_update(None, "synchronous", "EXTRA")?;
-        connection.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema)", [], |row| {
-            row.get(0)
-        })
-    };
-    if !check().map_err(|_| INCONSISTENT)? {
-        return Err(INCONSISTENT.into());
-    }
-    open_with_key(path, entry)
+    let mut key = Zeroizing::new([0; 32]);
+    key.copy_from_slice(&entry[..32]);
+    Store::open_existing(path, *key).map_err(|error| match error {
+        iarsee_private_store::Error::UnsupportedFormat => INCONSISTENT.into(),
+        _ => error.to_string(),
+    })
 }
 
 fn open_with_key(path: &Path, entry: &Entry) -> Result<Store, String> {

@@ -3863,8 +3863,10 @@ dependencies = [
  "fontdue",
  "gpui-kit",
  "hex",
+ "iarsee-delivery",
  "iarsee-native",
  "iarsee-private-store",
+ "iarsee-room-core",
  "iarsee-sdk",
  "iarsee-workspaces",
  "image",
@@ -3890,6 +3892,17 @@ dependencies = [
  "wasmtime",
  "webpki-roots",
  "windows-sys 0.61.2",
+ "zeroize",
+]
+
+[[package]]
+name = "iarsee-delivery"
+version = "0.1.0"
+dependencies = [
+ "iarsee-private-store",
+ "postcard",
+ "ring",
+ "serde",
  "zeroize",
 ]
 
