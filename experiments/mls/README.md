@@ -20,6 +20,11 @@ cargo test --offline --locked -j 1 --manifest-path experiments/mls/Cargo.toml
 
 The fetch step populates Cargo's dependency cache. The test itself uses independent in-memory device providers and passes serialized MLS KeyPackages, Welcomes, Commits, and application ciphertext as byte buffers. Alice starts a three-member group; Bob sends to both peers. With Alice offline, Carol sends to Bob, Bob adds Dana, and Dana sends to both online peers. Carol then removes Dana. The test checks that Dana cannot process an earlier epoch's message on joining or a fresh message after removal, and that the remaining online members still exchange messages. Alice stays on the roster; the test does not verify her reconnect, delayed messages, persistence, or transport.
 
+The expanded test then replays the two missing membership Commits to Alice
+and verifies three-way messaging at the new epoch. An in-memory sequencer
+chooses one Commit per epoch. Device keys are pinned by the fixture.
+Network reconnection, persistent delivery and application history are open.
+
 ## Threat model and integration constraints
 
 - **Delivery:** The relay and IRC infrastructure can observe routing, timing, sizes, and potentially membership; they can suppress, delay, reorder, or partition delivery. MLS provides content confidentiality and authenticates senders under valid device bindings. It does not provide availability or hide traffic patterns. Use authenticated transport even for ciphertext. Queue opaque bounded frames and referenced proposals, agree on one accepted Commit per epoch, and make retries idempotent. Only publish the corresponding Welcome after the Commit wins ordering. Stop sending when the local view is stale or forked; test catch-up and conflict handling. Authenticate app context in the MLS payload or AAD and deduplicate authenticated message IDs to handle insider replay.

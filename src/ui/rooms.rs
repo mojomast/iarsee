@@ -1,19 +1,42 @@
 //! Native LAN rooms have their own inputs and transient state.
 use super::*;
 use crate::native::{Event, Panel, Service, inspect_card, inspect_invite};
+use iarsee_workspaces::{Application as Tool, BundledTemplate, Panel as WorkspacePanel};
 use std::{collections::VecDeque, net::Ipv4Addr};
 
 mod apps;
 mod identity;
+mod keys;
 mod view;
 
-#[derive(Clone, Copy)]
+const PRESETS: [BundledTemplate; 3] = [
+    BundledTemplate::Classic,
+    BundledTemplate::CreativeStudio,
+    BundledTemplate::Developer,
+];
+
+fn first_tool(preset: BundledTemplate) -> Option<Panel> {
+    preset
+        .template()
+        .shared()
+        .layout
+        .primary
+        .iter()
+        .find_map(|entry| match entry {
+            WorkspacePanel::Application(Tool::PixelBoard) => Some(Panel::Board),
+            WorkspacePanel::Application(Tool::Checklist) => Some(Panel::List),
+            _ => None,
+        })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Action {
     Home,
     Create,
     Join,
     SaveIdentity,
     RestoreIdentity,
+    Preset(BundledTemplate),
     CopyCard,
     ReviewGuest,
     ReviewHost,
@@ -31,6 +54,7 @@ pub(super) enum Action {
     ClearItem(u8),
     Cancel,
     Leave,
+    Discard,
 }
 
 enum Stage {
@@ -52,6 +76,10 @@ enum Stage {
     Waiting(String),
     Connecting,
     Chat(String),
+    Disconnected {
+        peer: String,
+        reason: String,
+    },
 }
 
 impl Stage {
@@ -92,6 +120,8 @@ pub(super) struct Rooms {
     apps: apps::Apps,
     lines: VecDeque<RoomLine>,
     status: Option<String>,
+    keyboard: Option<keys::Target>,
+    preset: BundledTemplate,
 }
 
 impl Rooms {
@@ -111,7 +141,7 @@ impl Rooms {
             }
         })
         .detach();
-        Self {
+        let rooms = Self {
             service: Service::new(runtime),
             identity: identity::Identity::new(runtime),
             stage: Stage::Home,
@@ -123,7 +153,11 @@ impl Rooms {
             apps: apps::Apps::new(window, cx),
             lines: VecDeque::new(),
             status: None,
-        }
+            keyboard: None,
+            preset: BundledTemplate::Classic,
+        };
+        rooms.subscribe_room_fields(window, cx);
+        rooms
     }
 
     fn clear_inputs(&mut self, window: &mut Window, cx: &mut Context<Iarsee>) {
@@ -137,6 +171,15 @@ impl Rooms {
 
     pub(super) fn hide(&mut self, window: &mut Window, cx: &mut Context<Iarsee>) {
         self.identity.discard_result();
+        self.keyboard = None;
+        if matches!(self.stage, Stage::Chat(_) | Stage::Disconnected { .. }) {
+            self.apps.tab = None;
+            return;
+        }
+        self.discard(window, cx);
+    }
+
+    fn discard(&mut self, window: &mut Window, cx: &mut Context<Iarsee>) {
         if self.stage.active() {
             self.service.leave();
         }
@@ -144,9 +187,11 @@ impl Rooms {
     }
 
     fn reset(&mut self, window: &mut Window, cx: &mut Context<Iarsee>) {
+        self.preset = BundledTemplate::Classic;
         self.stage = Stage::Home;
         self.lines.clear();
         self.status = None;
+        self.keyboard = None;
         self.apps.reset(window, cx);
         self.clear_inputs(window, cx);
     }
@@ -190,6 +235,7 @@ impl Rooms {
             return Ok(());
         }
         match (action, &self.stage) {
+            (Action::Preset(preset), Stage::Create | Stage::Join) => self.preset = preset,
             (Action::SaveIdentity, Stage::Home) => {
                 self.identity
                     .start(identity::Operation::Save, &self.service)?;
@@ -198,16 +244,19 @@ impl Rooms {
                 self.identity
                     .start(identity::Operation::Restore, &self.service)?;
             }
-            (Action::Home | Action::Create | Action::Join, stage) if !stage.active() => {
+            (Action::Create | Action::Join, Stage::Chat(_)) => {
+                return Err("Leave the current room before starting another.".into());
+            }
+            (Action::Create | Action::Join, Stage::Disconnected { .. }) => {
+                return Err("Discard the disconnected room before starting another.".into());
+            }
+            (Action::Create | Action::Join, Stage::Home) => {
                 self.reset(window, cx);
-                self.stage = match action {
-                    Action::Create => Stage::Create,
-                    Action::Join => Stage::Join,
-                    _ => Stage::Home,
+                self.stage = if action == Action::Create {
+                    Stage::Create
+                } else {
+                    Stage::Join
                 };
-                if !matches!(self.stage, Stage::Home) {
-                    self.name.update(cx, |state, cx| state.focus(window, cx));
-                }
             }
             (Action::CopyCard, Stage::Join) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(self.service.card()?));
@@ -253,10 +302,8 @@ impl Rooms {
             }
             (Action::Edit, Stage::ReviewGuest { .. } | Stage::ReviewHost { .. }) => {
                 self.stage = if matches!(self.stage, Stage::ReviewGuest { .. }) {
-                    self.card.update(cx, |state, cx| state.focus(window, cx));
                     Stage::Create
                 } else {
-                    self.invite.update(cx, |state, cx| state.focus(window, cx));
                     Stage::Join
                 };
             }
@@ -291,14 +338,17 @@ impl Rooms {
                 | Action::ClearItem(_),
                 Stage::Chat(_),
             ) => self.apps.action(action, &mut self.service, window, cx)?,
-            (Action::Cancel, Stage::Home | Stage::Chat(_)) => {}
+            (Action::Cancel, Stage::Home | Stage::Chat(_) | Stage::Disconnected { .. }) => {}
             (Action::Cancel, _) => {
-                self.hide(window, cx);
+                self.discard(window, cx);
                 self.status = Some("Room cancelled.".into());
             }
             (Action::Leave, Stage::Chat(_)) => {
-                self.hide(window, cx);
+                self.discard(window, cx);
                 self.status = Some("You left the room.".into());
+            }
+            (Action::Discard, Stage::Disconnected { .. }) => {
+                self.discard(window, cx);
             }
             _ => {}
         }
@@ -307,26 +357,35 @@ impl Rooms {
 }
 
 impl Iarsee {
+    fn room_visible(&self) -> bool {
+        self.overlay == Some(Overlay::Rooms) && self.ws.results.is_none()
+    }
+
     pub(super) fn room_action(
         &mut self,
         action: Action,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.overlay != Some(Overlay::Rooms) {
+        if !self.room_visible() {
             return;
         }
+        if action == Action::Home {
+            return;
+        }
+        let order_before = self.rooms.focus_order();
         self.rooms.status = None;
         if let Err(error) = self.rooms.action(action, window, cx) {
             self.rooms.status = Some(error);
         }
+        self.update_room_focus(action, &order_before, window, cx);
         cx.notify();
     }
 
     pub(super) fn poll_rooms(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let visible = self.room_visible();
         let rooms = &mut self.rooms;
-        let idle_home_visible =
-            self.overlay == Some(Overlay::Rooms) && matches!(rooms.stage, Stage::Home);
+        let idle_home_visible = visible && matches!(rooms.stage, Stage::Home);
         let mut changed =
             rooms
                 .identity
@@ -335,13 +394,18 @@ impl Iarsee {
             match (event, &rooms.stage) {
                 (Event::Invitation(invite), Stage::StartingHost) => {
                     rooms.stage = Stage::Waiting(invite);
+                    rooms.keyboard = None;
                 }
                 (Event::Connected(name), Stage::Waiting(_) | Stage::Connecting) => {
                     rooms.stage = Stage::Chat(name);
+                    rooms.apps.tab = first_tool(rooms.preset);
                     rooms.status = None;
-                    rooms
-                        .message
-                        .update(cx, |state, cx| state.focus(window, cx));
+                    rooms.keyboard = None;
+                    if visible && rooms.apps.tab.is_none() {
+                        rooms
+                            .message
+                            .update(cx, |state, cx| state.focus(window, cx));
+                    }
                 }
                 (Event::Text(text), Stage::Chat(_)) => rooms.line(LineSource::Peer, text),
                 (Event::Submitted(id), Stage::Chat(_)) => rooms.delivery(id, Delivery::Sent),
@@ -350,6 +414,26 @@ impl Iarsee {
                 }
                 (Event::Apps(snapshot), Stage::Chat(_)) => {
                     rooms.apps.apply(*snapshot, window, cx);
+                    let draft = keys::Target::Input(keys::Field::Item);
+                    if visible
+                        && rooms.keyboard == Some(draft)
+                        && !rooms.focus_order().contains(&draft)
+                    {
+                        rooms.keyboard = None;
+                        window.focus(&self.panel_focus, cx);
+                    }
+                }
+                (Event::Ended(reason), Stage::Chat(peer)) => {
+                    rooms.stage = Stage::Disconnected {
+                        peer: peer.clone(),
+                        reason,
+                    };
+                    rooms.status = None;
+                    rooms.keyboard = None;
+                    rooms.apps.reset(window, cx);
+                    if visible {
+                        window.focus(&self.panel_focus, cx);
+                    }
                 }
                 (Event::Ended(reason), stage) if stage.active() => {
                     rooms.reset(window, cx);

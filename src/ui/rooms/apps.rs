@@ -1,3 +1,4 @@
+use super::keys::{Field, Target};
 use super::*;
 use crate::native::Snapshot;
 
@@ -40,6 +41,25 @@ pub(super) struct Apps {
 }
 
 impl Apps {
+    pub(super) fn label_field(&self) -> &Entity<InputState> {
+        &self.label
+    }
+
+    pub(super) fn append_focus_order(&self, panel: Panel, order: &mut Vec<Target>) {
+        let consent = match panel {
+            Panel::Board => self.board_consent,
+            Panel::List => self.list_consent,
+        };
+        if consent == Consent::Off {
+            order.push(Target::Button(Action::Allow(panel, true)));
+        } else if consent.can_revoke() {
+            order.push(Target::Button(Action::Allow(panel, false)));
+        }
+        if panel == Panel::List && self.contents.list.is_some() {
+            order.extend([Target::Input(Field::Item), Target::Button(Action::AddItem)]);
+        }
+    }
+
     pub(super) fn new(window: &mut Window, cx: &mut Context<Iarsee>) -> Self {
         let label = cx.new(|cx| InputState::new(window, cx));
         cx.subscribe_in(&label, window, |this, _, event, window, cx| {
@@ -194,12 +214,7 @@ impl Iarsee {
             ]
             .into_iter()
             .map(|(label, tab)| {
-                self.panel_action(
-                    label,
-                    Choice::Room(Action::Tab(tab)),
-                    self.rooms.apps.tab == tab,
-                    cx,
-                )
+                self.room_button(label, Action::Tab(tab), self.rooms.apps.tab == tab, cx)
             }),
         )
     }
@@ -227,17 +242,17 @@ impl Iarsee {
             .justify_between()
             .child(self.panel_note(status))
             .when(consent == Consent::Off, |controls| {
-                controls.child(self.panel_action(
+                controls.child(self.room_button(
                     "Allow sharing",
-                    Choice::Room(Action::Allow(panel, true)),
+                    Action::Allow(panel, true),
                     true,
                     cx,
                 ))
             })
             .when(consent.can_revoke(), |controls| {
-                controls.child(self.panel_action(
+                controls.child(self.room_button(
                     "Revoke & clear",
-                    Choice::Room(Action::Allow(panel, false)),
+                    Action::Allow(panel, false),
                     false,
                     cx,
                 ))
@@ -265,30 +280,36 @@ impl Iarsee {
             .p_1()
             .gap(px(1.))
             .bg(rgb(t.border))
-            .children(board.chunks_exact(16).enumerate().map(|(y, pixels)| {
-                row()
-                    .gap(px(1.))
-                    .children(pixels.iter().enumerate().map(|(x, &color)| {
-                        let color = COLORS.get(usize::from(color)).copied().unwrap_or(COLORS[0]);
-                        self.tap(
-                            ("native-room-pixel", y * 16 + x),
-                            Choice::Room(Action::Paint(x as u8, y as u8)),
-                            cx,
-                        )
-                        .size(px(9.))
-                        .flex_none()
-                        .rounded(px(0.))
-                        .bg(rgb(color))
-                    }))
-            }));
-        let palette = col()
-            .gap_1()
-            .child(tag("Palette", t.text))
             .children(
-                COLORS
-                    .chunks_exact(4)
+                board
+                    .as_chunks::<16>()
+                    .0
+                    .iter()
                     .enumerate()
-                    .map(|(row_index, colors)| {
+                    .map(|(y, pixels)| {
+                        row()
+                            .gap(px(1.))
+                            .children(pixels.iter().enumerate().map(|(x, &color)| {
+                                let color =
+                                    COLORS.get(usize::from(color)).copied().unwrap_or(COLORS[0]);
+                                self.tap(
+                                    ("native-room-pixel", y * 16 + x),
+                                    Choice::Room(Action::Paint(x as u8, y as u8)),
+                                    cx,
+                                )
+                                .size(px(9.))
+                                .flex_none()
+                                .rounded(px(0.))
+                                .bg(rgb(color))
+                            }))
+                    }),
+            );
+        let palette =
+            col()
+                .gap_1()
+                .child(tag("Palette", t.text))
+                .children(COLORS.as_chunks::<4>().0.iter().enumerate().map(
+                    |(row_index, colors)| {
                         row()
                             .gap_1()
                             .children(colors.iter().enumerate().map(|(column, &color)| {
@@ -306,9 +327,9 @@ impl Iarsee {
                                 .border_color(rgb(if selected { t.accent } else { t.border }))
                                 .child(div().size_full().bg(rgb(color)))
                             }))
-                    }),
-            )
-            .child(self.panel_note("Click a swatch, then a pixel. The first swatch erases."));
+                    },
+                ))
+                .child(self.panel_note("Click a swatch, then a pixel. The first swatch erases."));
         row()
             .items_start()
             .flex_wrap()
@@ -369,6 +390,6 @@ impl Iarsee {
                 Some("64 bytes max"),
                 &self.rooms.apps.label,
             ))
-            .child(self.panel_action("Add item", Choice::Room(Action::AddItem), true, cx))
+            .child(self.room_button("Add item", Action::AddItem, true, cx))
     }
 }

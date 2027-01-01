@@ -94,7 +94,7 @@ impl Iarsee {
             ),
             (
                 "About iarsee",
-                "/about Ritz version credits changelog",
+                "/about Independence version credits changelog",
                 Overlay::About,
             ),
         ]
@@ -375,14 +375,14 @@ impl Iarsee {
             Overlay::Welcome => (
                 Glyph::Mark,"Welcome to iarsee", format!("{}  /  {}",crate::VERSION,crate::CODENAME),
                 col().gap_2()
-                    .child(self.panel_note("Start a private LAN room, connect to an IRC network, or try iarsee offline."))
+                    .child(self.panel_note("Your conversations. Your applications. Your rules."))
                     .children([
                         ("01","Create room","Invite one verified guest on your LAN.",Choice::Room(rooms::Action::Create)),
                         ("02","Join room","Share your public device card and preview a host’s invitation.",Choice::Room(rooms::Action::Join)),
                         ("03","Connect to IRC","Set up TLS, a nickname and an optional saved login.",Choice::Open(Overlay::Connect)),
                         ("04","Explore the Lab","Try chat and apps in the offline #lounge.",Choice::Run("/demo".into())),
-                    ].into_iter().map(|(number,title,hint,action)|self.tap(title,action,cx)
-                        .p_3().gap_3().bg(rgb(self.ws.theme.bg))
+                    ].into_iter().enumerate().map(|(i,(number,title,hint,action))|self.tap(title,action,cx)
+                        .p_3().gap_3().border_1().border_color(rgb(if self.choice==i{self.ws.theme.accent}else{self.ws.theme.border})).bg(rgb(self.ws.theme.bg))
                         .child(self.display(number,self.ws.theme.accent,16.))
                         .child(col().flex_1().child(tag(title,self.ws.theme.text)).child(self.panel_note(hint)))
                         .child(self.icon(Glyph::ChevronRight,13.,self.ws.theme.secondary))))

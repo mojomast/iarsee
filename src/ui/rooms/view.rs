@@ -4,10 +4,25 @@ impl Iarsee {
     pub(in crate::ui) fn room_panel(&self, cx: &Context<Self>) -> Div {
         let rooms = &self.rooms;
         let t = &self.ws.theme;
-        let button =
-            |label, action, primary| self.panel_action(label, Choice::Room(action), primary, cx);
+        let button = |label, action, primary| self.room_button(label, action, primary, cx);
         let callout = || col().gap_1().p_3().bg(rgb(t.bg));
         let note = |text: &'static str| self.panel_note(text);
+        let templates = || {
+            col()
+                .flex_none()
+                .gap_1()
+                .child(note(
+                    "Your starting view · apps still require both approvals",
+                ))
+                .child(row().flex_wrap().gap_1().children(
+                    PRESETS.map(|p| button(p.name(), Action::Preset(p), rooms.preset == p)),
+                ))
+        };
+        let restore_hint = || {
+            note(
+                "Using a saved device after restarting? Cancel setup and restore it from LAN Rooms before exchanging cards.",
+            )
+        };
         let panel = col().flex_none().gap_3().children(
             rooms
                 .status
@@ -44,12 +59,16 @@ impl Iarsee {
                         }),
                 ),
             Stage::Create => panel
+                .child(templates())
                 .child(note("Ask your guest to share their public device card from Join room. You’ll review their fingerprint before opening a listener."))
+                .child(restore_hint())
                 .child(self.panel_field("Your display name", Some("Shared with your guest"), &rooms.name))
                 .child(self.panel_field("Your LAN IPv4 address", Some("Enter manually; no port"), &rooms.ip))
                 .child(self.panel_field("Guest’s public device card", Some("Paste the entire card"), &rooms.card))
                 .child(button("Review guest fingerprint", Action::ReviewGuest, true)),
             Stage::Join => panel
+                .child(templates())
+                .child(restore_hint())
                 .child(
                     callout()
                         .child(tag("YOUR DEVICE FINGERPRINT", t.accent))
@@ -59,6 +78,7 @@ impl Iarsee {
                 )
                 .child(self.panel_field("Your display name", Some("Shared with your host"), &rooms.name))
                 .child(self.panel_field("Private invitation from host", Some("Masked"), &rooms.invite))
+                .child(note("Use the invitation within 120 seconds of its creation."))
                 .child(button("Preview invitation", Action::ReviewHost, true)),
             Stage::ReviewGuest {
                 ip, fingerprint, ..
@@ -99,71 +119,95 @@ impl Iarsee {
                         .child(div().child(rooms.service.fingerprint()))
                         .child(note("Read this full fingerprint to your guest over a separate trusted channel.")),
                 )
-                .child(note("Waiting for the verified guest. Send the invitation privately. Clipboard history can retain a copy."))
+                .child(note("Waiting for the verified guest. The invitation expires after 120 seconds. Share it privately; clipboard history can retain a copy."))
                 .child(button("Copy invitation", Action::CopyInvite, true)),
             Stage::Connecting => panel.child(note("Connecting to the verified host…")),
             Stage::Chat(peer) => panel
-                .child(tag(format!("Connected to {peer}"), t.accent))
+                .child(tag(format!("{}  /  Direct TLS  ·  {peer}",rooms.preset.name()), t.accent).truncate())
+                .child(note("History stays in RAM (latest 128 messages). Close to hide the room, or leave to clear the chat and draft."))
                 .child(self.room_tabs(cx))
                 .child(match rooms.apps.tab {
                     Some(app) => self.room_app(app, cx),
                     None => self.room_chat(peer, cx),
                 }),
+            Stage::Disconnected { peer, reason } => {
+                let draft = rooms.message.read(cx).value();
+                panel
+                    .child(tag(format!("Disconnected from {peer}"), t.warning))
+                    .when(!reason.is_empty(), |panel| panel.child(self.panel_note(reason.clone())))
+                    .child(note("The final chat and draft are held in RAM until you discard them. Unconfirmed messages may or may not have arrived."))
+                    .child(self.room_messages(peer, true))
+                    .when(!draft.is_empty(), |panel| {
+                        panel.child(
+                            col()
+                                .gap_1()
+                                .child(tag("Unsent draft", t.text))
+                                .child(
+                                    col()
+                                        .id("native-room-disconnected-draft")
+                                        .max_h(px(64.))
+                                        .overflow_y_scroll()
+                                        .bg(rgb(t.bg))
+                                        .p_2()
+                                        .child(draft.to_string()),
+                                ),
+                        )
+                    })
+            }
         }
     }
 
     fn room_chat(&self, peer: &str, cx: &Context<Self>) -> Div {
-        let rooms = &self.rooms;
-        let t = &self.ws.theme;
         col()
             .gap_2()
-            .child(
-                col()
-                    .id("native-room-messages")
-                    .flex_none()
-                    .h(px(178.))
-                    .overflow_y_scroll()
-                    .bg(rgb(t.bg))
-                    .p_2()
-                    .gap_2()
-                    .when(rooms.lines.is_empty(), |messages| {
-                        messages.child(
-                            self.panel_note(
-                                "No messages yet. Chat is cleared when this room ends.",
-                            ),
-                        )
-                    })
-                    .children(rooms.lines.iter().rev().map(|line| {
-                        let (sender, detail) = match &line.source {
-                            LineSource::Peer => (peer, None),
-                            LineSource::Local { delivery, .. } => (
-                                "You",
-                                Some(match delivery {
-                                    Delivery::Queued => "Queued",
-                                    Delivery::Sent => "Sent",
-                                    Delivery::Delivered => "Delivered to device",
-                                }),
-                            ),
-                        };
-                        col()
-                            .flex_none()
-                            .gap_1()
-                            .child(
-                                row()
-                                    .justify_between()
-                                    .gap_2()
-                                    .child(tag(sender.to_owned(), t.secondary).truncate())
-                                    .children(detail.map(|text| self.panel_note(text))),
-                            )
-                            .child(div().child(line.text.clone()))
-                    })),
-            )
+            .child(self.room_messages(peer, false))
             .child(self.panel_field(
                 "Message",
                 Some("Newest first · Enter to send"),
-                &rooms.message,
+                &self.rooms.message,
             ))
-            .child(self.panel_action("Send", Choice::Room(Action::Send), true, cx))
+            .child(self.room_button("Send", Action::Send, true, cx))
+    }
+
+    fn room_messages(&self, peer: &str, disconnected: bool) -> Stateful<Div> {
+        let rooms = &self.rooms;
+        let t = &self.ws.theme;
+        col()
+            .id("native-room-messages")
+            .flex_none()
+            .h(px(178.))
+            .overflow_y_scroll()
+            .bg(rgb(t.bg))
+            .p_2()
+            .gap_2()
+            .when(rooms.lines.is_empty(), |messages| {
+                messages.child(self.panel_note("No messages."))
+            })
+            .children(rooms.lines.iter().rev().map(|line| {
+                let (sender, detail) = match &line.source {
+                    LineSource::Peer => (peer, None),
+                    LineSource::Local { delivery, .. } => (
+                        "You",
+                        Some(match (delivery, disconnected) {
+                            (Delivery::Delivered, _) => "Delivered to device",
+                            (_, true) => "Delivery unconfirmed",
+                            (Delivery::Queued, false) => "Queued",
+                            (Delivery::Sent, false) => "Sent",
+                        }),
+                    ),
+                };
+                col()
+                    .flex_none()
+                    .gap_1()
+                    .child(
+                        row()
+                            .justify_between()
+                            .gap_2()
+                            .child(tag(sender.to_owned(), t.secondary).truncate())
+                            .children(detail.map(|text| self.panel_note(text))),
+                    )
+                    .child(div().child(line.text.clone()))
+            }))
     }
 
     pub(in crate::ui) fn room_footer(&self, cx: &Context<Self>) -> AnyElement {
@@ -174,15 +218,16 @@ impl Iarsee {
                     .into_any_element();
             }
             Stage::Chat(_) => ("Leave room", Action::Leave),
+            Stage::Disconnected { .. } => ("Discard chat & draft", Action::Discard),
             _ => ("Cancel setup", Action::Cancel),
         };
-        self.panel_action(label, Choice::Room(action), false, cx)
+        self.room_button(label, action, false, cx)
             .into_any_element()
     }
 
     pub(in crate::ui) fn room_close_label(&self) -> &'static str {
         match self.rooms.stage {
-            Stage::Chat(_) => "Leave room",
+            Stage::Chat(_) | Stage::Disconnected { .. } => "Hide room",
             Stage::Home => "Close",
             _ => "Cancel setup",
         }

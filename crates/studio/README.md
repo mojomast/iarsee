@@ -2,8 +2,8 @@
 
 Standalone offline prototype for bounded, version 2 declarative projects. The
 editable starting project is the `bundled_project()` data in `src/lib.rs`, not
-an externally downloaded project. Its embedded attribution claims the author
-original author string `Iarsee Studio contributors` (preserved verbatim),
+an externally downloaded project. Its synthetic metadata lists the author
+`iarsee Studio contributors`,
 license `CC0-1.0`, and source identifier
 `bundled:community-poll-v1`. These are metadata claims, not verified evidence of
 authorship, license grant, or publisher identity.

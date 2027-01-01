@@ -2,7 +2,7 @@ name: Independence release candidates
 
 on:
   push:
-    branches: [feature/ritz]
+    branches: [integration/independence]
   workflow_dispatch:
 
 permissions:

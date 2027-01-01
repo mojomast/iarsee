@@ -1095,6 +1095,11 @@ impl Iarsee {
 
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let k = &event.keystroke;
+        if self.room_key(k, window, cx) {
+            cx.stop_propagation();
+            window.prevent_default();
+            return;
+        }
         let key = k.key.as_str();
         let primary = crate::platform::primary_modifier(&k.modifiers);
         if let Some(m) = self.menu
@@ -1142,6 +1147,26 @@ impl Iarsee {
     ) {
         let key = k.key.as_str();
         let action = match (primary, key) {
+            (false, "up" | "down" | "tab")
+                if self.overlay == Some(Overlay::Welcome) && !k.modifiers.control =>
+            {
+                self.choice = (self.choice
+                    + if key == "up" || (key == "tab" && k.modifiers.shift) {
+                        3
+                    } else {
+                        1
+                    })
+                    % 4;
+                Choice::Dismiss
+            }
+            (false, "enter" | "space") if self.overlay == Some(Overlay::Welcome) => {
+                match self.choice {
+                    0 => Choice::Room(rooms::Action::Create),
+                    1 => Choice::Room(rooms::Action::Join),
+                    2 => Choice::Open(Overlay::Connect),
+                    _ => Choice::Run("/demo".into()),
+                }
+            }
             (_, "f10") => Choice::Menu(Menu::Iarsee),
             (_, "f1") => Choice::Open(Overlay::About),
             (true, "k") => Choice::Open(Overlay::Palette),
@@ -1251,6 +1276,16 @@ impl Iarsee {
 #[cfg(test)]
 mod tests {
     use super::app_command;
+
+    #[test]
+    fn room_commands_are_local_and_exact() {
+        use super::{room_command, rooms::Action};
+        assert!(matches!(room_command(" /ROOM join "), Some(Action::Join)));
+        assert!(matches!(room_command("/room create"), Some(Action::Create)));
+        assert!(matches!(room_command("/rooms"), Some(Action::Home)));
+        assert!(room_command("/join #irc").is_none());
+        assert!(room_command("/room join extra").is_none());
+    }
 
     #[test]
     fn local_app_arguments_are_preserved() {

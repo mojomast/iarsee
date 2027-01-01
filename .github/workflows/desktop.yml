@@ -1,8 +1,8 @@
 name: Desktop checks
 on:
   push:
-    branches: [feature/vermont, feature/ritz]
-    paths: ['src/**', 'sdk/**', 'themes/**', 'catalog/**', 'marketplace/**', 'plugins/**', 'assets/**', 'Cargo.*', 'build.rs', 'verify_portable.py', 'portable.py', '.github/workflows/**', 'scripts/linux/**', 'packaging/linux/**', '*_macos.py', 'check_desktop.py']
+    branches: [feature/vermont, feature/ritz, integration/independence]
+    paths: ['src/**', 'crates/**', 'experiments/mls/**', 'sdk/**', 'themes/**', 'catalog/**', 'marketplace/**', 'plugins/**', 'assets/**', 'Cargo.*', 'build.rs', 'verify_portable.py', 'portable.py', '.github/workflows/**', 'scripts/**', 'packaging/linux/**', '*_macos.py', 'check_desktop.py']
   workflow_dispatch:
 
 permissions:

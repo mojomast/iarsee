@@ -291,7 +291,8 @@ async fn run(
 ) -> Result<(), &'static str> {
     let (mut reader, mut writer) = tokio::io::split(channel);
     let mut pending = BTreeMap::new();
-    let mut beat = tokio::time::interval(Duration::from_secs(5));
+    let period = Duration::from_secs(5);
+    let mut beat = tokio::time::interval_at(Instant::now() + period, period);
     beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last = Instant::now();
     let mut budget = 256;
@@ -306,6 +307,9 @@ async fn run(
                 _=events.closed()=>{
                     if let Ok((_,bytes))=room.local(Action::Leave) {
                         write(&mut writer,&bytes).await?;
+                        // Keep the socket alive while the peer consumes Leave.
+                        // An immediate close with unread data can reset TCP.
+                        let _=timeout(Duration::from_millis(750),&mut frame).await;
                         let _=writer.shutdown().await;
                     }
                     return Ok(());
@@ -356,7 +360,12 @@ async fn run(
             Effect::Applied(_, Change::Text(text)) => {
                 events.try_send(Event::Text(text)).map_err(|_| LIMIT)?
             }
-            Effect::Applied(_, Change::Left) => return Ok(()),
+            Effect::Applied(_, Change::Left) => {
+                for reply in update.replies {
+                    let _ = write(&mut writer, &reply).await;
+                }
+                return Ok(());
+            }
             Effect::Applied(_, Change::App(op)) => {
                 apps.remote(op)?;
                 apps.notify(events)?;

@@ -147,7 +147,7 @@ cargo about generate --frozen --fail -o target/NOTICES.txt notices.hbs
 cargo about generate --frozen --fail -c about.toml -m sdk/Cargo.toml -o target/SDK-NOTICES.txt notices.hbs
 cargo about generate --frozen --fail -c about.toml -m sdk/beacon/Cargo.toml -o target/BEACON-NOTICES.txt notices.hbs
 python portable.py
-python -B verify_portable.py iarsee-0.1.4-Ritz-Windows-x64.zip
+python -B verify_portable.py iarsee-0.2.0-Independence-Windows-x64.zip
 ```
 
 Use `python portable.py --development` for a separate local
@@ -156,11 +156,11 @@ The verifier compares every entry against the build outputs, runs all Wasm
 worker protocols, checks the signed Maple demo and tests a signed install,
 tamper rejection and update in a temporary folder.
 Inspect the archive and notices before publishing. Compare its SHA-256
-with `Get-FileHash .\iarsee-0.1.4-Ritz-Windows-x64.zip`. The checksum verifies
+with `Get-FileHash .\iarsee-0.2.0-Independence-Windows-x64.zip`. The checksum verifies
 file integrity; it does not identify the publisher.
 
-The `Ritz release candidates` workflow builds on native Windows x64, Linux
-x86_64 and macOS runners on `feature/ritz` or manual dispatch. Download the
+The `Independence release candidates` workflow builds on native Windows x64, Linux
+x86_64 and macOS runners on `integration/independence` or manual dispatch. Download the
 archives and checksums from the run's artifacts; it does not publish a release
 or use signing secrets. The Linux job produces a tarball and Debian package,
 not an AppImage. The macOS universal bundle is ad-hoc signed, not notarized,

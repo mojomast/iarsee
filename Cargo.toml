@@ -8,6 +8,7 @@ publish = false
 
 [dependencies]
 iarsee-native = { path = "crates/native" }
+iarsee-workspaces = { path = "crates/workspaces" }
 iarsee-private-store = { path = "crates/private-store" }
 iarsee-sdk = { path = "sdk" }
 gpui-kit = "=1.2.0"

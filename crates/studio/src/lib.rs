@@ -401,7 +401,7 @@ pub fn bundled_project() -> Project {
         lineage: vec![Attribution {
             project: "community-poll".into(),
             revision: 1,
-            author: "Iarsee Studio contributors".into(),
+            author: "iarsee Studio contributors".into(),
             license: "CC0-1.0".into(),
             source: "bundled:community-poll-v1".into(),
         }],
