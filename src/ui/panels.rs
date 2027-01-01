@@ -1,4 +1,5 @@
 use super::*;
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 
 impl Iarsee {
     pub(super) fn choices(&self, cx: &Context<Self>) -> Vec<(String, Choice)> {
@@ -238,8 +239,36 @@ impl Iarsee {
             .collect()
     }
 
-    pub(super) fn dialog(&self, cx: &Context<Self>) -> AnyElement {
+    pub(super) fn page_dialog(&self, key: &Keystroke, cx: &mut Context<Self>) -> bool {
+        if self.menu.is_some()
+            || (self.ws.results.is_none() && matches!(self.overlay, None | Some(Overlay::About)))
+            || key.modifiers.platform
+            || key.modifiers.control
+            || key.modifiers.shift
+            || key.modifiers.alt
+        {
+            return false;
+        }
+        let direction = match key.key.as_str() {
+            "pageup" => 1.,
+            "pagedown" => -1.,
+            _ => return false,
+        };
+        let handle = &self.dialog_scroll;
+        let end = handle.max_offset().y;
+        if end <= px(0.) {
+            return false;
+        }
+        let step = (handle.bounds().size.height - px(36.)).max(px(32.));
+        let y = (handle.offset().y + step * direction).clamp(-end, px(0.));
+        handle.set_offset(point(px(0.), y));
+        cx.notify();
+        true
+    }
+
+    pub(super) fn dialog(&self, height: Pixels, cx: &Context<Self>) -> AnyElement {
         let t = &self.ws.theme;
+        let available = (height - px(self.metric(34., 39.) + 24.)).min(px(720.));
         let (mark, title, subtitle, content, footer) =
             if let Some((scope, lines)) = &self.ws.results {
                 (
@@ -286,7 +315,7 @@ impl Iarsee {
                 },
             ))
             .max_w_full()
-            .max_h(px(510.))
+            .max_h(available)
             .overflow_hidden()
             .rounded(px(t.radius.min(self.metric(3., 8.))))
             .border_1()
@@ -331,13 +360,27 @@ impl Iarsee {
             )
             .child(
                 col()
-                    .id((title, self.ws.result_page()))
-                    .max_h(px(390.))
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .px(px(self.metric(12., 16.)))
-                    .py(px(self.metric(9., 12.)))
-                    .child(content),
+                    .relative()
+                    .overflow_hidden()
+                    .child(
+                        col()
+                            .id((title, self.ws.result_page()))
+                            .max_h(available - px(84.))
+                            .overflow_y_scroll()
+                            .track_scroll(&self.dialog_scroll)
+                            // Keep one full-height child. A shrinkable column
+                            // can hide its last rows from the scroll extent.
+                            .child(
+                                col()
+                                    .flex_none()
+                                    .w_full()
+                                    .pl(px(self.metric(12., 16.)))
+                                    .pr(px(self.metric(18., 20.)))
+                                    .py(px(self.metric(9., 12.)))
+                                    .child(content),
+                            ),
+                    )
+                    .child(Scrollbar::vertical(&self.dialog_scroll).mode(ScrollbarMode::Always)),
             )
             .child(
                 row()

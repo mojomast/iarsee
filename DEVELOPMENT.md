@@ -171,7 +171,8 @@ For a desktop smoke check on an interactive Windows session with Pillow and
 pywin32 installed, run:
 
 ```powershell
-python smoke.py --portable iarsee-0.1.4-Ritz-Windows-x64.zip --behind F1 RIGHT SPACE SPACE LEFT ESC /split /float /effects ESC /demos
+python smoke.py --portable target/iarsee-windows-dev.zip --check-scroll
+python smoke.py --portable target/iarsee-windows-dev.zip --behind ESC F1 RIGHT SPACE SPACE LEFT ESC /split /float /effects ESC /demos
 python smoke.py --portable target/iarsee-windows-dev.zip --behind F4 TYPE:rust ESC '/whois fern' ESC F6 ESC F9 ESC F3 ESC F2
 python smoke.py --portable target/iarsee-windows-dev.zip --behind /detach DETACHED 'Hello from the second window' 'TYPE:New draft' MAIN /next /prev /peers
 ```
@@ -182,6 +183,11 @@ Use only a package you built or trust. Check that the title bar fits, both
 panes keep their own scroll positions, and Escape returns focus to the
 composer. Test a reviewed draft with an empty composer and an existing draft.
 Keep fixtures fictional; never publish live chat screenshots or `data/`.
+
+`--check-scroll` uses its own fresh profile and a small window. It compares
+the centers of Settings and Plugins before and after wheel and page-key
+input. Inspect the captures for fixed headers and footers and reachable
+final actions. A visual change alone cannot prove the right action is visible.
 
 ## Rebuild artwork
 

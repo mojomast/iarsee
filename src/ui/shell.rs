@@ -865,7 +865,7 @@ impl Render for Iarsee {
                         .child(if self.overlay == Some(Overlay::About) {
                             self.about(cx).into_any_element()
                         } else {
-                            self.dialog(cx)
+                            self.dialog(window.viewport_size().height, cx)
                         }),
                 );
             app = if cx.reduce_motion() || duration.is_zero() {

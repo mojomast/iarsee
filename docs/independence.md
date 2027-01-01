@@ -64,6 +64,14 @@ and macOS results. No signed Independence installer or public release.
   simultaneous board edits converged in 16.03 ms. These exclude human setup.
   Tests cover crossed approvals, cancellation with a full edit queue,
   clean regrant, concurrent checklist adds and Leave at both limits.
+- `fa8963e`: 175 desktop tests passed with ignored tests included.
+  Caption checks (drag, minimize, maximize, close) passed on Windows.
+  The verified 139-file ZIP was 29,529,737 bytes, SHA-256
+  `8efee71db607fa293680c1e34e6b8c2f0cdb6c5722c0ae91fa1aca26dae4a01c`.
+  Screenshots showed the Join review action below the fold. `088124b`
+  moved setup review to the footer. An earlier instrumented two-window
+  fixture stopped during keyboard navigation before pairing. A full
+  desktop chat and app exchange remains unverified.
 - Rebuild after code changes. Each end of a test connection must use
   the same revision: the consent payload changed in `ae6d37b`. Never mix
   results from the earlier portable preview with a corrected build.

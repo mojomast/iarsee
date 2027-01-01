@@ -419,9 +419,17 @@ impl Iarsee {
             return;
         }
         let order_before = self.rooms.focus_order();
+        let stage = std::mem::discriminant(&self.rooms.stage);
+        let tab = self.rooms.apps.tab;
         self.rooms.status = None;
         if let Err(error) = self.rooms.action(action, window, cx) {
             self.rooms.status = Some(error);
+        }
+        if stage != std::mem::discriminant(&self.rooms.stage)
+            || tab != self.rooms.apps.tab
+            || self.rooms.status.is_some()
+        {
+            self.dialog_scroll = ScrollHandle::default();
         }
         self.update_room_focus(action, &order_before, window, cx);
         cx.notify();
@@ -430,6 +438,7 @@ impl Iarsee {
     pub(super) fn poll_rooms(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let visible = self.room_visible();
         let rooms = &mut self.rooms;
+        let initial_stage = std::mem::discriminant(&rooms.stage);
         let idle_home_visible = visible && matches!(rooms.stage, Stage::Home);
         let mut changed =
             rooms
@@ -493,6 +502,9 @@ impl Iarsee {
                 _ => continue,
             }
             changed = true;
+        }
+        if visible && initial_stage != std::mem::discriminant(&rooms.stage) {
+            self.dialog_scroll = ScrollHandle::default();
         }
         if changed {
             cx.notify();

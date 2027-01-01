@@ -232,6 +232,7 @@ pub struct Iarsee {
     forget: Option<usize>,
     overlay: Option<Overlay>,
     panel_focus: FocusHandle,
+    dialog_scroll: ScrollHandle,
     menu: Option<Menu>,
     choice: usize,
     drafts: HashMap<Key, String>,
@@ -492,6 +493,7 @@ impl Iarsee {
             forget: None,
             overlay: welcome.then_some(Overlay::Welcome),
             panel_focus,
+            dialog_scroll: ScrollHandle::default(),
             menu: None,
             choice: 0,
             drafts: HashMap::new(),
@@ -603,6 +605,7 @@ impl Iarsee {
     }
 
     fn leave_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dialog_scroll = ScrollHandle::default();
         match self.overlay {
             Some(Overlay::Directory) => self.ws.channel.directory.clear(),
             Some(Overlay::Friends) => self.friends.hide(window, cx),
@@ -741,7 +744,10 @@ impl Iarsee {
             }
             Choice::Bind(slot, forward) => self.ws.change_binding(slot, forward),
             Choice::ResetKeys => self.ws.reset_bindings(),
-            Choice::Page(older) => self.ws.search_page(older),
+            Choice::Page(older) => {
+                self.dialog_scroll = ScrollHandle::default();
+                self.ws.search_page(older);
+            }
             Choice::RefineSearch => {
                 let text = self.ws.search_text().to_owned();
                 self.open(Overlay::Search, window, cx);
@@ -1095,7 +1101,7 @@ impl Iarsee {
 
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let k = &event.keystroke;
-        if self.room_key(k, window, cx) {
+        if self.page_dialog(k, cx) || self.room_key(k, window, cx) {
             cx.stop_propagation();
             window.prevent_default();
             return;
