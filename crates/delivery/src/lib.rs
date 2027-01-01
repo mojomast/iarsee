@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 mod format;
+pub mod transcript;
 
 pub use format::Body;
 
