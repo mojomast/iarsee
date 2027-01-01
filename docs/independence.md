@@ -32,6 +32,10 @@ advance an integration gate. Each worker owns its listed paths only.
 | J review | read only, `8988d40` then `d3d4ffc` | combined client → lifecycle and permission review | crossed consent, queue capacity, conflicting additions, hidden status, stalled vault, keyboard and Leave issues recorded | recheck combined changes |
 | S Studio | T, `crates/studio` | bundled example → reviewed local remix and safe publication | VERIFIED CLI `f8666fa`, `a71047f` | connect editor to Script Studio with separate package and grant review |
 | W templates | T, `crates/workspaces` | bounded schema → reviewed export and fresh import | VERIFIED CLI `d890ddc`, `903ff3c`; desktop starting tab `d3d4ffc` | test two clean devices and preserve personal settings |
+| C1 journal | `cf17b39`, `team-journal`, `crates/{delivery,private-store}` | authenticated store → strict reopen, binding inspection, atomic initial draft | VERIFIED `fe76dda` (worker `c8239ae`), 26 library tests | preserve crash recovery and no replacement |
+| C1 binding | `cf17b39`, `team-delivery`, `crates/native/{src/lib.rs,tests/rooms.rs}` | authenticated hello → full session digest and exact device pins | VERIFIED `71a04d6` (worker `558ef1e`), 8 native tests | design a separate stable identifier for resumption |
+| C1 integration | `cf17b39`, coordinator, root manifests, `src/peers/identity*`, `src/ui/rooms*`, docs | both workers → explicit draft save and offline recovery | INTEGRATED `14db18f`, simulated vault and service restart | real vault on disposable profiles; interrupted key deletion |
+| B fixture | `cf17b39` then `14db18f`, coordinator, `target/team-pair` only | isolated debug build → two desktop processes exchanging text and board edits | VERIFIED loopback `aaae854`, draft review `e62cb9e` | private test pipe replaces clipboard; keep fixture out of builds |
 
 Checkpoint order: **A** two encrypted headless clients, **B** two LAN
 desktops, **C** protected restart and catch-up, **D** group without
@@ -42,9 +46,9 @@ See [roadmap](../PLAN.md) and [existing platform procedure](../PORTING.md).
 ## Evidence and handoff · 2027-01-01
 
 **HOLD.** A passed on Windows loopback. B requires two physical desktops
-with external connectivity independently blocked. C has manual device
-save/restore, plus a separate [checkpoint library](../crates/delivery/README.md).
-The desktop still loses room state at exit. A restored valid old database
+with external connectivity independently blocked. C supports manual device
+restore and one explicit local draft via the [checkpoint library](../crates/delivery/README.md).
+Chat history, unsaved text, outbox and app grants still end at exit. A restored valid old database
 cannot be detected reliably; keep live ratchet state out of this store.
 D uses in-memory providers and a trusted test sequencer. E covers two
 live clients and separate synthetic three-way convergence. F has no
@@ -70,8 +74,7 @@ and macOS results. No signed Independence installer or public release.
   `8efee71db607fa293680c1e34e6b8c2f0cdb6c5722c0ae91fa1aca26dae4a01c`.
   Screenshots showed the Join review action below the fold. `088124b`
   moved setup review to the footer. An earlier instrumented two-window
-  fixture stopped during keyboard navigation before pairing. A full
-  desktop chat and app exchange remains unverified.
+  fixture stopped during keyboard navigation before pairing.
 - `b3456b9dd613ee8741f19376dee2337de28557ed`: fixed shared dialog
   scrolling and added `python -B smoke.py --portable target/iarsee-windows-dev.zip --check-scroll`.
   The packaged Windows test passed at 840 × 560 logical pixels (125%),
@@ -81,6 +84,39 @@ and macOS results. No signed Independence installer or public release.
   strict Clippy and portable verification passed. Development ZIP:
   139 files, 29,536,659 bytes, SHA-256
   `b86be2fd1505cc6d76402f7e397d547ccd122e19663c795fb027060550308785`.
+- `14db18fe4f00709923a5fee6cbc2642691ffb166`: 180 locked desktop tests
+  including ignored workers, 80 standalone tests in nine manifests, strict
+  Clippy and formatting passed on Windows. A loopback test saved an unsent
+  draft, dropped both services, rejected a fresh temporary device and
+  recovered the text after manual device restoration using a fake vault.
+  The UI discards late results after cancellation or device changes.
+  A draft occupies the only slot until confirmed deletion; interrupted
+  deletion can leave a file without a key. Never reset that file silently.
+- `e62cb9e` (local `independence/paired-desktops` only): two Windows
+  processes on `127.0.0.1` completed keyboard pairing, both chat directions,
+  both board approvals and one edit per device. Both boards showed both
+  edits. The host saved a draft, left, restored the device, reviewed both
+  pins, displayed the original unsent text and confirmed deletion.
+  This debug fixture substitutes child pipes for clipboard exchange and
+  a process-local map for the OS vault. The GUI run stays in one process
+  lifetime per participant. It exercises the review controls synthetically;
+  humans must still compare fingerprints on separate physical devices.
 - Rebuild after code changes. Each end of a test connection must use
   the same revision: the consent payload changed in `ae6d37b`. Never mix
   results from the earlier portable preview with a corrected build.
+
+## Follow-up decisions
+
+- The [GPUI root](https://docs.rs/crate/gpui-base/1.2.0/source/src/root.rs)
+  binds Tab before raw key handling. Use Rooms-scoped actions and query
+  the current editor's focus handle after sending replaces the editor.
+  Check reverse traversal, screen-reader behavior and mixed DPI separately.
+- Use [existing-only SQLite opens](https://docs.rs/rusqlite/0.37.0/rusqlite/struct.OpenFlags.html)
+  on published state. Keep UI cancellation separate from writes already
+  running in [blocking tasks](https://docs.rs/tokio/latest/tokio/task/fn.spawn_blocking.html).
+- Next: agree a persistent conversation ID independently of invitations,
+  persist text before transmission and authenticated acceptance before
+  acknowledgement, then test bounded, explicitly initiated reconnect.
+  Retry text using its own sequences. Never replay the room event stream:
+  it also carries app permissions and Leave. A fresh session requires new
+  app approvals. Include timeout, changed pins and stale completion tests.
