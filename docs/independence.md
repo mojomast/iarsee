@@ -177,6 +177,22 @@ and macOS results. No signed Independence installer or public release.
   attempt against one authenticated snapshot. A first submission checks
   the revision again on commit. Preparation does not reserve a message or
   make a network write atomic. Desktop chat still lacks durable delivery.
+- `14f5ecbed401284dc2c45a6f6eb880d38fc02d6b` adds two opt-in wall-clock
+  tests. All 24 native tests passed with `--include-ignored`, bringing
+  distinct standalone coverage to 111. On Windows loopback a missing
+  receipt despite continuing peer heartbeats triggered interruption in
+  20.018 s, and an incomplete frame in 25.030 s. Both kept the original
+  pair eligible. One two-process run measured 153.42 ms setup, 10.20 ms
+  acknowledgement and 15.33 ms concurrent pixel convergence. These
+  measurements exclude human pairing and physical network conditions.
+- Windows development ZIP at `14f5ecb` (desktop code `4f07ba6`):
+  `target/iarsee-windows-dev.zip`, 139 files, 29,613,625 bytes, SHA-256
+  `8a2731e8da83da74e7c1737e605e135c0c66cad37063f2559e5d0f6249e0e36b`.
+  Extracted `target/Independence-8A2731E8/iarsee-windows-dev/iarsee.exe`,
+  SHA-256 `c61ec3f2c4b6260f4536ac871cd6e5783d052187a66a0164db6caed8f8baf5de`.
+  Archive and eight workers passed verification, including plugin signing,
+  tamper rejection and update. Caption hit tests and 840 × 560 dialog
+  scrolling passed. The desktop binary is unsigned. Use matching builds.
 
 ## Follow-up decisions
 
