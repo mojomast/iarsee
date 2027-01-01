@@ -1,3 +1,13 @@
+## iarsee 0.2.0 · Independence — unreleased
+
+The integration branch adds a four-choice welcome panel, private direct
+LAN rooms, an independent device identity and two consent-based room apps.
+It also includes the Tailcat preview, including resumable transfers and
+paired definitions. See [setup](GUIDE.md#private-lan-rooms) and the
+[release gates](docs/independence.md). MLS groups, workspace portability
+and Studio experiments have separate test instructions. No public
+Independence build has been issued.
+
 ## iarsee 0.1.4 · Ritz — desktop preview
 
 [Download Ritz](https://github.com/mojomast/iarsee/releases/tag/v0.1.4) for Windows, Linux or macOS. Start offline in **iarsee Lab**, then use **Ctrl+N** (**⌘N** on macOS) to connect when you're ready.

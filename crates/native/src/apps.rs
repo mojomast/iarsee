@@ -262,6 +262,6 @@ impl Apps {
         };
         events
             .try_send(Event::Apps(Box::new(snapshot)))
-            .map_err(|_| BUSY)
+            .map_err(|_| super::LIMIT)
     }
 }

@@ -5,18 +5,24 @@
 <h1 align="center">iarsee</h1>
 
 <p align="center">
-  An IRC client for Windows, Linux and macOS, written in Rust.<br>
+  Private LAN rooms and desktop IRC for Windows, Linux and macOS, written in Rust.<br>
   Movable conversations, hand-drawn pixel type and apps that work through ordinary chat.
 </p>
 
 <p align="center">
-  <strong>0.1.4 · Ritz</strong><br>
+  <strong>0.2.0 · Independence — development branch</strong><br>
   <a href="https://github.com/mojomast/iarsee/releases/tag/v0.1.4">Download Ritz</a> ·
   <a href="RELEASE.md">Release notes</a> ·
   <a href="GUIDE.md">User guide</a> ·
   <a href="plugins/README.md">Build an app</a> ·
   <a href="PLAN.md">Roadmap</a>
 </p>
+
+**Your conversations. Your applications. Your rules.** In this development
+build, open `/rooms` for direct two-person chat, Pixel Board and Checklist.
+See the [room walkthrough](GUIDE.md#private-lan-rooms), [verification
+ledger](docs/independence.md) and [roadmap](PLAN.md). The published Ritz
+download predates these features.
 
 ![Ritz in the offline iarsee Lab with pixel portraits and the channel switchbar](docs/screenshots/ritz-workspace.png)
 

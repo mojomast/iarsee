@@ -4,8 +4,6 @@ use zeroize::Zeroizing;
 
 pub(super) struct Native;
 
-const SERVICE: &str = "com.mojomast.iarsee.tailcat.v1";
-
 fn read_entry(bytes: &[u8]) -> Result<Entry, IdentityError> {
     if bytes.len() != ENTRY_LEN {
         return Err(IdentityError::Invalid);
@@ -16,12 +14,19 @@ fn read_entry(bytes: &[u8]) -> Result<Entry, IdentityError> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn lock_profile(profile: &Profile) -> Result<std::fs::File, IdentityError> {
-    // Lock the existing directory without creating a lock file. Serialize
-    // search/create/delete across iarsee instances using the same profile.
-    let directory = std::fs::File::open(&profile.directory).map_err(|_| IdentityError::Profile)?;
-    directory.try_lock().map_err(|_| IdentityError::Vault)?;
-    Ok(directory)
+impl Native {
+    pub(super) fn with_profile<T>(
+        &self,
+        profile: &Profile,
+        work: impl FnOnce() -> T,
+    ) -> Result<T, IdentityError> {
+        // Serialize credential operations across iarsee instances without
+        // creating a lock file. Hold the lock through database initialization.
+        let directory =
+            std::fs::File::open(&profile.directory).map_err(|_| IdentityError::Profile)?;
+        directory.try_lock().map_err(|_| IdentityError::Vault)?;
+        Ok(work())
+    }
 }
 
 #[cfg(windows)]
@@ -45,7 +50,7 @@ mod platform {
     }
 
     fn target(profile: &Profile) -> Vec<u16> {
-        wide(&format!("{SERVICE}/{}", profile.account))
+        wide(&format!("{}/{}", profile.service, profile.account))
     }
 
     struct VaultLock(HANDLE);
@@ -54,7 +59,7 @@ mod platform {
         fn acquire(profile: &Profile) -> Result<Self, IdentityError> {
             // CredWriteW is an upsert; serialize check and creation even when
             // two iarsee instances share this profile in different sessions.
-            let name = wide(&format!("Global\\{SERVICE}.{}", profile.account));
+            let name = wide(&format!("Global\\{}.{}", profile.service, profile.account));
             let mutex = unsafe { CreateMutexW(ptr::null(), 0, name.as_ptr()) };
             if mutex.is_null() {
                 return Err(IdentityError::Vault);
@@ -66,6 +71,17 @@ mod platform {
                     Err(IdentityError::Vault)
                 }
             }
+        }
+    }
+
+    impl Native {
+        pub(in crate::peers::identity) fn with_profile<T>(
+            &self,
+            profile: &Profile,
+            work: impl FnOnce() -> T,
+        ) -> Result<T, IdentityError> {
+            let _lock = VaultLock::acquire(profile)?;
+            Ok(work())
         }
     }
 
@@ -115,7 +131,6 @@ mod platform {
 
     impl Vault for Native {
         fn save_new(&self, profile: &Profile, entry: &Entry) -> Result<(), IdentityError> {
-            let _lock = VaultLock::acquire(profile)?;
             let mut target = target(profile);
             match Credential::find(&target) {
                 Ok(_) => return Err(IdentityError::Exists),
@@ -139,7 +154,6 @@ mod platform {
         }
 
         fn load(&self, profile: &Profile) -> Result<Entry, IdentityError> {
-            let _lock = VaultLock::acquire(profile)?;
             let credential = Credential::find(&target(profile))?;
             unsafe {
                 let c = &*credential.0;
@@ -151,7 +165,6 @@ mod platform {
         }
 
         fn forget(&self, profile: &Profile) -> Result<(), IdentityError> {
-            let _lock = VaultLock::acquire(profile)?;
             if unsafe { CredDeleteW(target(profile).as_ptr(), CRED_TYPE_GENERIC, 0) } == 0 {
                 return Err(last_error());
             }
@@ -170,7 +183,10 @@ mod platform {
     use std::collections::HashMap;
 
     fn attributes(profile: &Profile) -> HashMap<&str, &str> {
-        HashMap::from([("service", SERVICE), ("account", profile.account.as_str())])
+        HashMap::from([
+            ("service", profile.service),
+            ("account", profile.account.as_str()),
+        ])
     }
 
     fn connect<'a>() -> Result<SecretService<'a>, IdentityError> {
@@ -204,7 +220,6 @@ mod platform {
 
     impl Vault for Native {
         fn save_new(&self, profile: &Profile, entry: &Entry) -> Result<(), IdentityError> {
-            let _lock = lock_profile(profile)?;
             let service = connect()?;
             match find(&service, profile) {
                 Ok(_) => return Err(IdentityError::Exists),
@@ -226,7 +241,7 @@ mod platform {
             }
             collection
                 .create_item(
-                    "iarsee Tailcat device identity",
+                    profile.label,
                     attributes(profile),
                     &entry[..],
                     false,
@@ -237,7 +252,6 @@ mod platform {
         }
 
         fn load(&self, profile: &Profile) -> Result<Entry, IdentityError> {
-            let _lock = lock_profile(profile)?;
             let service = connect()?;
             let item = find(&service, profile)?;
             let bytes = Zeroizing::new(item.get_secret().map_err(|_| IdentityError::Vault)?);
@@ -245,7 +259,6 @@ mod platform {
         }
 
         fn forget(&self, profile: &Profile) -> Result<(), IdentityError> {
-            let _lock = lock_profile(profile)?;
             let service = connect()?;
             find(&service, profile)?
                 .delete()
@@ -312,8 +325,8 @@ mod platform {
         status(unsafe {
             SecKeychainFindGenericPassword(
                 ptr::null(),
-                SERVICE.len() as u32,
-                SERVICE.as_ptr(),
+                profile.service.len() as u32,
+                profile.service.as_ptr(),
                 profile.account.len() as u32,
                 profile.account.as_ptr(),
                 len,
@@ -325,7 +338,6 @@ mod platform {
 
     impl Vault for Native {
         fn save_new(&self, profile: &Profile, entry: &Entry) -> Result<(), IdentityError> {
-            let _lock = lock_profile(profile)?;
             let mut item = ptr::null_mut();
             match find(profile, ptr::null_mut(), ptr::null_mut(), &mut item) {
                 Ok(()) => {
@@ -340,8 +352,8 @@ mod platform {
             status(unsafe {
                 SecKeychainAddGenericPassword(
                     ptr::null_mut(),
-                    SERVICE.len() as u32,
-                    SERVICE.as_ptr(),
+                    profile.service.len() as u32,
+                    profile.service.as_ptr(),
                     profile.account.len() as u32,
                     profile.account.as_ptr(),
                     entry.len() as u32,
@@ -352,7 +364,6 @@ mod platform {
         }
 
         fn load(&self, profile: &Profile) -> Result<Entry, IdentityError> {
-            let _lock = lock_profile(profile)?;
             let mut len = 0;
             let mut data = ptr::null_mut();
             find(profile, &mut len, &mut data, ptr::null_mut())?;
@@ -374,7 +385,6 @@ mod platform {
         }
 
         fn forget(&self, profile: &Profile) -> Result<(), IdentityError> {
-            let _lock = lock_profile(profile)?;
             let mut item = ptr::null_mut();
             find(profile, ptr::null_mut(), ptr::null_mut(), &mut item)?;
             if item.is_null() {
@@ -386,6 +396,17 @@ mod platform {
                 result
             }
         }
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+impl Native {
+    pub(super) fn with_profile<T>(
+        &self,
+        _: &Profile,
+        _: impl FnOnce() -> T,
+    ) -> Result<T, IdentityError> {
+        Err(IdentityError::Vault)
     }
 }
 

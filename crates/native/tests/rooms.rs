@@ -41,7 +41,7 @@ async fn cancel_then_pair_reject_wrong_recipient_and_end() {
     assert!(matches!(next(&mut a).await,Event::Connected(n) if n=="b"));
     assert!(matches!(next(&mut b).await,Event::Connected(n) if n=="a"));
     a.leave();
-    assert!(matches!(next(&mut b).await, Event::Ended(_)));
+    assert!(matches!(next(&mut b).await, Event::Ended(reason) if reason.contains("left the room")));
     assert!(b.poll().is_none());
 }
 

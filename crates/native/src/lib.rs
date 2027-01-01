@@ -19,6 +19,7 @@ use tokio::{
 const LOST: &str = "Connection lost. Unacknowledged messages may not have arrived.";
 const INVALID: &str = "Room data was invalid or incompatible. Session closed.";
 const BUSY: &str = "Room queue full. Wait for delivery before sending more.";
+const LIMIT: &str = "Room closed at its traffic or queue limit. Pair again to start a new session.";
 const UNAVAILABLE: &str = "Cannot create a local device. No connection was made.";
 const IO_LIMIT: Duration = Duration::from_secs(10);
 
@@ -44,7 +45,9 @@ struct Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        self.task.abort();
+        if !self.connected {
+            self.task.abort();
+        }
     }
 }
 
@@ -60,8 +63,10 @@ enum Start {
 }
 
 fn display(pin: [u8; 32]) -> String {
-    pin.chunks_exact(4)
-        .map(|chunk| format!("{:08X}", u32::from_be_bytes(chunk.try_into().unwrap())))
+    pin.as_chunks::<4>()
+        .0
+        .iter()
+        .map(|chunk| format!("{:08X}", u32::from_be_bytes(*chunk)))
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -169,7 +174,17 @@ impl Service {
         Ok(id)
     }
     pub fn leave(&mut self) {
-        self.session = None;
+        if let Some(session) = self.session.take()
+            && session.connected
+        {
+            // Dropping the event receiver signals the writer; bound shutdown
+            // even if the remote device stopped consuming data.
+            let abort = session.task.abort_handle();
+            self.runtime.spawn(async move {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                abort.abort();
+            });
+        }
     }
     pub fn poll(&mut self) -> Option<Event> {
         let s = self.session.as_mut()?;
@@ -181,7 +196,7 @@ impl Service {
         match event {
             Event::Apps(ref snapshot) => s.displayed = snapshot.instances,
             Event::Connected(_) => s.connected = true,
-            Event::Ended(_) => self.leave(),
+            Event::Ended(_) => self.session = None,
             _ => {}
         }
         Some(event)
@@ -207,7 +222,7 @@ async fn connect(
             let invite = host.invitation();
             events
                 .try_send(Event::Invitation(invite.clone()))
-                .map_err(|_| BUSY)?;
+                .map_err(|_| LIMIT)?;
             (
                 host.accept().await.map_err(|e| e.to_string())?,
                 invite,
@@ -238,7 +253,7 @@ async fn connect(
         .ok_or(INVALID)?;
     events
         .try_send(Event::Connected(name.to_owned()))
-        .map_err(|_| BUSY)?;
+        .map_err(|_| LIMIT)?;
     let apps = Apps::new(id, device.fingerprint(), remote, creator, gate);
     run(channel, room, source, commands, events, apps)
         .await
@@ -287,19 +302,27 @@ async fn run(
         tokio::pin!(frame);
         let data = loop {
             tokio::select! {
+                biased;
+                _=events.closed()=>{
+                    if let Ok((_,bytes))=room.local(Action::Leave) {
+                        write(&mut writer,&bytes).await?;
+                        let _=writer.shutdown().await;
+                    }
+                    return Ok(());
+                }
                 value=&mut frame=>break value.map_err(|_|LOST)??,
                 cmd=commands.recv(), if room.unacknowledged()<iarsee_room_core::WINDOW=>{
                     match cmd {
                         None=>return Ok(()),
                         Some(Command::Text(id,text))=>{
-                            let (sent,bytes)=room.local(Action::Message(text)).map_err(|_|BUSY)?;
+                            let (sent,bytes)=room.local(Action::Message(text)).map_err(|_|LIMIT)?;
                             write(&mut writer,&bytes).await?;
                             pending.insert(sent.1,id);
-                            events.try_send(Event::Submitted(id)).map_err(|_|BUSY)?;
+                            events.try_send(Event::Submitted(id)).map_err(|_|LIMIT)?;
                         }
                         Some(cmd)=>{
                             if let Some(op)=apps.local(cmd)? {
-                                let (_,bytes)=room.application(op).map_err(|_|BUSY)?;
+                                let (_,bytes)=room.application(op).map_err(|_|LIMIT)?;
                                 write(&mut writer,&bytes).await?;
                             }
                             apps.notify(events)?;
@@ -322,7 +345,7 @@ async fn run(
             last = Instant::now();
         }
         if budget == 0 {
-            return Err(BUSY);
+            return Err(LIMIT);
         }
         budget -= 1;
         if data.is_empty() {
@@ -331,7 +354,7 @@ async fn run(
         let update = room.receive(source, &data).map_err(|_| INVALID)?;
         match update.effect {
             Effect::Applied(_, Change::Text(text)) => {
-                events.try_send(Event::Text(text)).map_err(|_| BUSY)?
+                events.try_send(Event::Text(text)).map_err(|_| LIMIT)?
             }
             Effect::Applied(_, Change::Left) => return Ok(()),
             Effect::Applied(_, Change::App(op)) => {
@@ -343,7 +366,9 @@ async fn run(
                 attempts = 0;
                 for seq in ids {
                     if let Some(id) = pending.remove(&seq) {
-                        events.try_send(Event::Acknowledged(id)).map_err(|_| BUSY)?;
+                        events
+                            .try_send(Event::Acknowledged(id))
+                            .map_err(|_| LIMIT)?;
                     }
                 }
             }

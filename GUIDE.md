@@ -1,4 +1,40 @@
-# Using iarsee 0.1.4 · Ritz
+# Using iarsee
+
+## Private LAN rooms
+
+Use the **0.2.0 Independence development build** on both devices.
+Start with `/rooms` or **Chat → Private LAN rooms**. No IRC connection,
+account, public relay or internet service is required. The devices must
+be reachable over IPv4. A firewall or guest Wi-Fi isolation can prevent
+this. To try two separate profiles on one machine, enter `127.0.0.1`.
+
+1. Each launch starts with a new device. From `/rooms`, **Save identity**
+   stores it in an encrypted profile with a dedicated key in the OS vault.
+   **Restore identity** is manual after restart. If the vault is unavailable,
+   you can continue with a temporary device. Keep an independent record
+   of verified fingerprints. Contacts keys and IRC names have no authority here.
+2. The guest opens **Join room**, copies the public device card and shares
+   it privately. The host chooses **Create room**, enters a display name,
+   the host's LAN address and the guest card. Compare the entire guest
+   fingerprint in person or on a separate authenticated channel before confirming.
+3. The host copies the invitation and sends it privately. It contains
+   addressing and device information. The guest enters a display name,
+   reviews the endpoint and compares the host fingerprint independently.
+   Cancel if either fingerprint differs. The listener accepts one attempt
+   within two minutes. Create a fresh invitation if it expires or fails.
+   Clipboard history and other apps may retain copied setup information.
+4. Chat uses direct mutually authenticated TLS 1.3. Network observers see
+   endpoints, timing and traffic sizes. Both members can copy what they
+   receive. Slash commands in this composer are literal messages. Queued
+   means local, sent means submitted to the stream, and delivered means
+   acknowledged by the peer's client. There are no human read receipts.
+5. Open Pixel Board or Checklist. Both people must allow the same app.
+   Each can revoke it. A new grant starts with blank state. Rooms retain
+   up to 128 chat lines in memory. The device save excludes chats, drafts
+   and shared app data. There is no restart recovery or asynchronous delivery.
+   Each direction allows 16,384 events and 64 unacknowledged events.
+
+## Ritz and existing IRC workflows
 
 iarsee is a desktop IRC client with a command-driven workspace.
 It starts in an offline sample workspace, iarsee Lab; it does not connect to a

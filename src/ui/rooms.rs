@@ -4,6 +4,7 @@ use crate::native::{Event, Panel, Service, inspect_card, inspect_invite};
 use std::{collections::VecDeque, net::Ipv4Addr};
 
 mod apps;
+mod identity;
 mod view;
 
 #[derive(Clone, Copy)]
@@ -11,6 +12,8 @@ pub(super) enum Action {
     Home,
     Create,
     Join,
+    SaveIdentity,
+    RestoreIdentity,
     CopyCard,
     ReviewGuest,
     ReviewHost,
@@ -79,6 +82,7 @@ struct RoomLine {
 
 pub(super) struct Rooms {
     service: Service,
+    identity: identity::Identity,
     stage: Stage,
     name: Entity<InputState>,
     ip: Entity<InputState>,
@@ -109,6 +113,7 @@ impl Rooms {
         .detach();
         Self {
             service: Service::new(runtime),
+            identity: identity::Identity::new(runtime),
             stage: Stage::Home,
             name: cx.new(|cx| InputState::new(window, cx)),
             ip: cx.new(|cx| InputState::new(window, cx)),
@@ -131,6 +136,7 @@ impl Rooms {
     }
 
     pub(super) fn hide(&mut self, window: &mut Window, cx: &mut Context<Iarsee>) {
+        self.identity.discard_result();
         if self.stage.active() {
             self.service.leave();
         }
@@ -180,7 +186,18 @@ impl Rooms {
         window: &mut Window,
         cx: &mut Context<Iarsee>,
     ) -> Result<(), String> {
+        if self.identity.busy().is_some() {
+            return Ok(());
+        }
         match (action, &self.stage) {
+            (Action::SaveIdentity, Stage::Home) => {
+                self.identity
+                    .start(identity::Operation::Save, &self.service)?;
+            }
+            (Action::RestoreIdentity, Stage::Home) => {
+                self.identity
+                    .start(identity::Operation::Restore, &self.service)?;
+            }
             (Action::Home | Action::Create | Action::Join, stage) if !stage.active() => {
                 self.reset(window, cx);
                 self.stage = match action {
@@ -308,7 +325,12 @@ impl Iarsee {
 
     pub(super) fn poll_rooms(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let rooms = &mut self.rooms;
-        let mut changed = false;
+        let idle_home_visible =
+            self.overlay == Some(Overlay::Rooms) && matches!(rooms.stage, Stage::Home);
+        let mut changed =
+            rooms
+                .identity
+                .poll(&mut rooms.service, &mut rooms.status, idle_home_visible);
         while let Some(event) = rooms.service.poll() {
             match (event, &rooms.stage) {
                 (Event::Invitation(invite), Stage::StartingHost) => {

@@ -22,11 +22,26 @@ impl Iarsee {
                         .child(note("Chat with one other device on your LAN over direct, mutually authenticated TLS. The room and its messages stay in memory for this session."))
                 )
                 .child(note("Start on the guest device: open Join room and send its public device card to the host. Use a trusted channel outside the room to compare fingerprints."))
-                .child(
+                .when(rooms.identity.busy().is_none(), |panel| panel.child(
                     row()
                         .gap_2()
                         .child(button("Create room", Action::Create, true))
                         .child(button("Join room", Action::Join, false)),
+                ))
+                .child(
+                    callout()
+                        .child(tag("CURRENT DEVICE FINGERPRINT", t.accent))
+                        .child(div().child(rooms.service.fingerprint()))
+                        .child(note("Save stores this device key locally. Restore it manually after restarting. You can use a temporary device if storage is unavailable."))
+                        .child(note("Room identity is separate from Contacts. Messages and shared app contents are never saved."))
+                        .child(match rooms.identity.busy() {
+                            Some(progress) => note(progress),
+                            None => row()
+                                .flex_wrap()
+                                .gap_2()
+                                .child(button("Save identity", Action::SaveIdentity, false))
+                                .child(button("Restore identity", Action::RestoreIdentity, false)),
+                        }),
                 ),
             Stage::Create => panel
                 .child(note("Ask your guest to share their public device card from Join room. You’ll review their fingerprint before opening a listener."))

@@ -1,4 +1,4 @@
-//! The Ritz release reel.
+//! Animated release reel with the original Ritz skyline.
 use super::*;
 use image::{Frame, imageops::FilterType};
 use std::{
@@ -35,6 +35,14 @@ static TITLE: LazyLock<Arc<RenderImage>> = LazyLock::new(|| {
 type Track = (&'static str, &'static str);
 
 const CHANGES: &[Track] = &[
+    (
+        "Independence",
+        "Open /rooms for a direct, encrypted conversation on your LAN.",
+    ),
+    (
+        "Work together",
+        "Both people can allow Pixel Board or Checklist for their room.",
+    ),
     (
         "IRC tools",
         "Browse channels with /list and look up a nickname with /whois.",
@@ -495,7 +503,7 @@ impl Iarsee {
                     .child(div().w(px(1.)).h(px(12.)).bg(rgb(BORDER)))
                     .child(tag("iarsee / RELEASE REEL", PAPER))
                     .child(div().flex_1())
-                    .child(tag("RITZ", LILAC))
+                    .child(tag(crate::CODENAME.to_uppercase(), LILAC))
                     .child(self.display(format!("V{}", crate::VERSION), GOLD, 13.)),
             )
             .child(artwork(time, running))

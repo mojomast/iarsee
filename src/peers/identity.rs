@@ -1,4 +1,4 @@
-//! Opt-in Tailcat identity storage, scoped to the local iarsee data profile.
+//! Native vault credentials scoped to the local iarsee data profile.
 use super::{Identity, NetworkLease, PeerService};
 use sha2::{Digest, Sha256};
 use std::{
@@ -9,15 +9,20 @@ use std::{
 use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
+mod rooms;
 mod vault;
+
+pub(crate) use rooms::native_store;
 
 const ENTRY_LEN: usize = 64;
 type Entry = Zeroizing<[u8; ENTRY_LEN]>;
 
 struct Profile {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     directory: std::path::PathBuf,
     account: String,
+    service: &'static str,
+    #[cfg(target_os = "linux")]
+    label: &'static str,
 }
 
 impl Profile {
@@ -28,9 +33,11 @@ impl Profile {
             Sha256::digest(directory.as_os_str().as_encoded_bytes())
         );
         Ok(Self {
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
             directory,
             account,
+            service: "com.mojomast.iarsee.tailcat.v1",
+            #[cfg(target_os = "linux")]
+            label: "iarsee Tailcat device identity",
         })
     }
 }
@@ -133,7 +140,9 @@ impl PeerService {
                 fs::create_dir_all(&directory).map_err(|_| IdentityError::Profile)?;
             }
             let profile = Profile::open(&directory)?;
-            operate(&vault::Native, &profile, &current, operation)
+            vault::Native.with_profile(&profile, || {
+                operate(&vault::Native, &profile, &current, operation)
+            })?
         })
     }
 

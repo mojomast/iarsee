@@ -3,11 +3,11 @@ use crate::peers::{PeerError, format_key};
 use std::{collections::HashMap, sync::Mutex, time::Duration};
 
 #[derive(Default)]
-struct FakeVault(Mutex<FakeState>);
+pub(super) struct FakeVault(Mutex<FakeState>);
 
 #[derive(Default)]
 struct FakeState {
-    entries: HashMap<String, Entry>,
+    entries: HashMap<(&'static str, String), Entry>,
     unavailable: bool,
 }
 
@@ -19,12 +19,20 @@ impl FakeVault {
         }
         Ok(state)
     }
+
+    pub(super) fn set_unavailable(&self, unavailable: bool) {
+        self.0.lock().unwrap().unavailable = unavailable;
+    }
 }
 
 impl Vault for FakeVault {
     fn save_new(&self, profile: &Profile, entry: &Entry) -> Result<(), IdentityError> {
         use std::collections::hash_map::Entry as Slot;
-        match self.access()?.entries.entry(profile.account.clone()) {
+        match self
+            .access()?
+            .entries
+            .entry((profile.service, profile.account.clone()))
+        {
             Slot::Occupied(_) => Err(IdentityError::Exists),
             Slot::Vacant(slot) => {
                 slot.insert(entry.clone());
@@ -36,7 +44,7 @@ impl Vault for FakeVault {
     fn load(&self, profile: &Profile) -> Result<Entry, IdentityError> {
         self.access()?
             .entries
-            .get(&profile.account)
+            .get(&(profile.service, profile.account.clone()))
             .cloned()
             .ok_or(IdentityError::Missing)
     }
@@ -44,7 +52,7 @@ impl Vault for FakeVault {
     fn forget(&self, profile: &Profile) -> Result<(), IdentityError> {
         self.access()?
             .entries
-            .remove(&profile.account)
+            .remove(&(profile.service, profile.account.clone()))
             .map(|_| ())
             .ok_or(IdentityError::Missing)
     }
@@ -158,7 +166,7 @@ async fn missing_locked_corrupt_and_busy_leave_the_active_identity_intact() {
         apply(&mut service, &vault, Operation::Save).await,
         Ok(Outcome::Saved),
     );
-    vault.0.lock().unwrap().unavailable = true;
+    vault.set_unavailable(true);
     for operation in [Operation::Save, Operation::Restore, Operation::Forget] {
         assert_eq!(
             apply(&mut service, &vault, operation).await,

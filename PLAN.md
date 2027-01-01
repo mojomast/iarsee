@@ -1,5 +1,12 @@
 # iarsee roadmap
 
+**Your conversations. Your applications. Your rules.**
+
+The long-term aim is *iarsee — A programmable private internet for you
+and your friends.* People should be able to assemble a shared desktop
+while keeping personal settings, local data and permissions under their
+own control. See the [comparison of existing platforms](docs/competitive.md).
+
 This roadmap covers the desktop previews. The order reflects priorities, with
 acceptance criteria for deciding when a feature is ready. There are no
 committed dates for later milestones.
@@ -79,6 +86,38 @@ The full acceptance run uses Alice, Bob and Charlie. Bob goes offline
 while the other two edit, catches up, then continues with Charlie after
 Alice exits. Alice must catch up on return. Record every service used.
 The legacy trusted-host rooms cannot pass the creator-offline test.
+
+### Rooms as workspaces
+
+- **0.2, first priority:** direct private messaging, device continuity,
+  protected storage, delivery and recovery. Keep experiments isolated
+  where these guarantees are incomplete. Validate a portable template
+  with two clean profiles. Require a separate choice for each app.
+- **0.3–0.5:** restore protected private drafts and app state, introduce
+  versioned resources and revocable transfers. Start with a pixel editor
+  handing a single sprite to a viewer. Add polls, personal notes,
+  dashboards and tasks. Separate saved edits from transient presence.
+- **0.6:** integrate the offline Studio editor, event simulator and SDK
+  starter with Script Studio. Review source and licenses before remixing;
+  preserve lineage and issue new identities. Extend signed packages with
+  inspect, disable, update, rollback, export, deletion and uninstall.
+  Keep receipt, installation, trust, grants and execution distinct.
+- **0.7–0.9:** verified communities, shared launchers, documents, games
+  and dashboards. Templates suggest layouts, themes and tools. Test
+  Friends, Arcade, Personal and Music Room after their components work.
+  Keep notifications, network, automation, typography, contrast, motion
+  and windows local. Profile performance and review cross-app data flows.
+- **1.0 acceptance extension:** repeat the creator-offline journey in
+  Creative Studio. Transfer a sprite with approval, remix a poll and
+  review it on another device. Rejoin, converge and export the workspace.
+  Import on a fresh device with zero private data or inherited privileges.
+- **Beyond 1.0:** assess webxdc compatibility, Wasm Component Model
+  bindings, JavaScript/TypeScript tooling, portable skins and sounds,
+  more mobile targets, collaborative games, tile editors and sequencers.
+  Consider `/build` only with an explicit provider choice, a preview of
+  exactly what leaves the device, validation against the public schema,
+  isolated execution and ordinary grant review. No model receives room
+  history, credentials or authority to expand its own permissions.
 
 ## Continuing IRC and desktop work
 

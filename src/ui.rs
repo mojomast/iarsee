@@ -181,6 +181,15 @@ fn app_command(input: &str) -> Option<(&str, &str)> {
     Some(rest.split_once(char::is_whitespace).unwrap_or((rest, "")))
 }
 
+fn room_command(command: &str) -> Option<rooms::Action> {
+    match command.trim().to_ascii_lowercase().as_str() {
+        "/rooms" | "/room" => Some(rooms::Action::Home),
+        "/room create" => Some(rooms::Action::Create),
+        "/room join" => Some(rooms::Action::Join),
+        _ => None,
+    }
+}
+
 struct Floating {
     x: f32,
     y: f32,
@@ -833,7 +842,9 @@ impl Iarsee {
             }
             Choice::Run(cmd) => {
                 self.close(window, cx);
-                if let Some(page) = contacts::Page::command(&cmd) {
+                if let Some(action) = room_command(&cmd) {
+                    self.act(Choice::Room(action), window, cx);
+                } else if let Some(page) = contacts::Page::command(&cmd) {
                     self.open(Overlay::Peers, window, cx);
                     self.peer_action(contacts::Action::Page(page), window, cx);
                 } else if let Some(nick) = whois_target(&cmd) {
@@ -1009,12 +1020,7 @@ impl Iarsee {
                     _ => None,
                 };
                 let app = app_command(&input);
-                let result = if let Some(action) = match lower.as_str() {
-                    "/rooms" | "/room" => Some(rooms::Action::Home),
-                    "/room create" => Some(rooms::Action::Create),
-                    "/room join" => Some(rooms::Action::Join),
-                    _ => None,
-                } {
+                let result = if let Some(action) = room_command(&lower) {
                     self.act(Choice::Room(action), window, cx);
                     Ok(())
                 } else if let Some(page) = contacts::Page::command(&lower) {
