@@ -23,7 +23,7 @@ pub struct Host {
     /// Acquire exclusive provisioned handles, or refuse. Never provision
     /// from a local file or retry a transaction with an uncertain outcome.
     pub open: Option<Open<live::Session>>,
-    pub recovery: Option<Open<recovery::Provisioned>>,
+    pub recovery: Option<Open<recovery::Access>>,
     pub changes: watch::Receiver<()>,
 }
 
@@ -38,7 +38,9 @@ impl Host {
             (None, Some(open)) => {
                 let open = open.clone();
                 Ok(Arc::new(move || {
-                    open().map(|p| Session::Recovery(Box::new(recovery::Session::new(p))))
+                    open()?
+                        .reopen()
+                        .map(|p| Session::Recovery(Box::new(recovery::Session::new(p))))
                 }))
             }
             (Some(open), None) => {

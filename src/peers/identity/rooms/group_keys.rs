@@ -189,12 +189,14 @@ impl Slot {
     // directory after a cancellation: no other setup may adopt this group.
     fn claim(&self, v: &dyn Vault) -> Result<(), Failure> {
         self.unused(v)?;
-        let mut builder = fs::DirBuilder::new();
+        let builder = fs::DirBuilder::new();
         #[cfg(unix)]
-        {
+        let builder = {
             use std::os::unix::fs::DirBuilderExt;
+            let mut builder = builder;
             builder.mode(0o700);
-        }
+            builder
+        };
         builder
             .create(&self.directory)
             .map_err(|e| match e.kind() {
