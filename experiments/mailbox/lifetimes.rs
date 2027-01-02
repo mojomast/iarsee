@@ -13,6 +13,7 @@ const MISSING: u8 = 44;
 const WRONG_KEY: u8 = 45;
 const WRONG_PIN: u8 = 46;
 const PUBLISH_WITH_OTHER_PIN: u8 = 47;
+const LOSE_ACK: u8 = 48;
 type Key = [u8; 32];
 
 // Trusted fixture provisioning uses separate stores. Neither identity comes
@@ -70,17 +71,19 @@ fn phase(dir: &Path, role: u8, keys: &[Key]) {
             let writer = Writer::create(&queue, transport, mailbox).unwrap();
             assert_eq!(writer.commit().unwrap(), 1);
         }
-        (RECEIVE, [private, public, identity, transport, history]) => {
+        (RECEIVE | LOSE_ACK, [private, public, identity, transport, history]) => {
             let alice: Pin = trusted(&sender, identity);
             let (bob, _): (Pin, Vec<u8>) = trusted(&offer, public);
             let mut writer = Writer::reopen(&queue, transport, &alice, &bob, 30).unwrap();
             assert_eq!(writer.revision, 1);
             let recipient = restore(&checkpoint, private, &bob).unwrap();
-            let mut spent = Store::open_existing(&checkpoint, *private).unwrap();
-            assert!(matches!(
-                Device::take_publication(&mut spent, &bob),
-                Err(Error::InvalidSnapshot)
-            ));
+            if role == RECEIVE {
+                let mut spent = Store::open_existing(&checkpoint, *private).unwrap();
+                assert!(matches!(
+                    Device::take_publication(&mut spent, &bob),
+                    Err(Error::InvalidSnapshot)
+                ));
+            }
             let head = writer.mailbox.peek(recipient.caller()).unwrap().unwrap();
             assert_eq!(head.id, 1);
             initialize(&inbox, history, &writer.mailbox);
@@ -88,6 +91,25 @@ fn phase(dir: &Path, role: u8, keys: &[Key]) {
             assert!(&ack.0 == head);
             let session = recipient.session();
             drop(recipient);
+            let ack = if role == LOSE_ACK {
+                // Lose the staged removal after durable inbox confirmation.
+                // The broker keeps its session, but no device or ACK survives.
+                stage_ack(&mut writer, &session, &alice, &ack).unwrap();
+                assert!(writer.mailbox.peek(session.caller()).unwrap().is_none());
+                drop(writer);
+                drop(ack);
+
+                writer = Writer::reopen(&queue, transport, &alice, &bob, 31).unwrap();
+                assert_eq!(writer.revision, 1);
+                assert_eq!(writer.mailbox.metrics().pending, 1);
+                // A fresh recipient process gets the inbox key, pins and head
+                // only. Its protected receipt must authorize this exact retry.
+                restart(&inbox, history, &writer.mailbox, &session)
+                    .unwrap()
+                    .expect("lost ACK must leave the accepted head pending")
+            } else {
+                ack
+            };
             stage_ack(&mut writer, &session, &alice, &ack).unwrap();
             assert_eq!(writer.commit().unwrap(), 2);
 
@@ -153,7 +175,13 @@ fn run(dir: &Path, role: u8, keys: &[&Key]) {
     for key in keys {
         input.extend_from_slice(*key);
     }
-    let deadline = Instant::now() + TIMEOUT;
+    // Allow the broker to time out and reap its nested recipient first.
+    let timeout = if role == LOSE_ACK {
+        TIMEOUT * 2
+    } else {
+        TIMEOUT
+    };
+    let deadline = Instant::now() + timeout;
     let mut child = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", FILTER])
         .env(FOLDER, dir.file_name().unwrap())
@@ -188,7 +216,7 @@ fn nonoverlapping_clients_deliver_one_prekey_message() {
                 PUBLISH => 2,
                 DEPOSIT | PUBLISH_WITH_OTHER_PIN => 3,
                 MISSING | WRONG_KEY => 4,
-                RECEIVE | WRONG_PIN => 5,
+                RECEIVE | WRONG_PIN | LOSE_ACK => 5,
                 _ => return Err(std::io::Error::other("unknown client role")),
             };
             let mut keys = Zeroizing::new(vec![[0; 32]; count]);
@@ -205,6 +233,11 @@ fn nonoverlapping_clients_deliver_one_prekey_message() {
     }
 
     scenario(RECEIVE);
+}
+
+#[test]
+fn nonoverlapping_clients_retry_lost_ack_from_durable_receipt() {
+    scenario(LOSE_ACK);
 }
 
 #[test]
@@ -238,7 +271,7 @@ fn scenario(outcome: u8) {
         run(dir.path(), PUBLISH, &[&private, &public]);
     }
     run(dir.path(), DEPOSIT, &[&public, &identity, &transport]);
-    if matches!(outcome, RECEIVE | WRONG_PIN) {
+    if matches!(outcome, RECEIVE | WRONG_PIN | LOSE_ACK) {
         run(
             dir.path(),
             outcome,
