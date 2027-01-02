@@ -279,12 +279,17 @@ fn exclusive_creation_cas_and_independent_checkpoint() {
         }),
         Err(Error::TooLarge)
     );
+    let current = fs::read(&path).unwrap();
     fs::write(&path, old).unwrap();
+    assert_eq!(loser.transact::<()>(|_, _| panic!()), Err(Error::Stale));
     assert!(matches!(
         Vault::open_existing(&path, A, 2),
         Err(Error::Stale)
     ));
     assert_eq!(winner.transact::<()>(|_, _| panic!()), Err(Error::Stale));
+    fs::write(&path, current).unwrap();
+    assert_eq!(winner.transact::<()>(|_, _| panic!()), Err(Error::Stale));
+    assert!(Vault::open_existing(&path, A, 2).is_ok());
 }
 
 #[test]

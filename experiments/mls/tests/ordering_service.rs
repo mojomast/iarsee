@@ -380,8 +380,9 @@ struct Peer {
     group: mls::MlsGroup,
 }
 
+const SUITE: mls::Ciphersuite = mls::Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
+
 fn pair() -> (Peer, Peer) {
-    const SUITE: mls::Ciphersuite = mls::Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
     let participant = |name: &[u8]| {
         let signer = SignatureKeyPair::new(SUITE.signature_algorithm()).unwrap();
         let credential = mls::CredentialWithKey {
