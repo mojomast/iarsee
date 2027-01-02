@@ -22,6 +22,21 @@ impl Iarsee {
                 .child(note(
                     "Your starting view · apps still require both approvals",
                 ))
+                .child(
+                    row()
+                        .flex_wrap()
+                        .gap_1()
+                        .child(button(
+                            "Copy selected template",
+                            Action::CopyTemplate,
+                            false,
+                        ))
+                        .child(button(
+                            "Review template from clipboard",
+                            Action::ReviewTemplate,
+                            false,
+                        )),
+                )
                 .child(row().flex_wrap().gap_1().children(
                     PRESETS.map(|p| button(p.name(), Action::Preset(p), rooms.preset == p)),
                 ))
@@ -160,6 +175,17 @@ impl Iarsee {
                         .child(button("Personal layout", Action::Layout(personal::Op::Open), false))
                         .when(rooms.preferred_view.is_some(), |p| p.child(button("Reset this launch only", Action::Layout(personal::Op::Reset), false)))
                 )),
+            Stage::Template { suggestion, .. } => panel
+                .child(tag("LOCAL TEMPLATE · REVIEW", t.accent))
+                .child(self.panel_note(format!("{} → {}", rooms.preset.name(), suggestion.name())))
+                .child(note(match suggestion {
+                    BundledTemplate::Classic => "Start in Chat.",
+                    BundledTemplate::Friends => "Start in Chat with a suggestion to use Checklist.",
+                    BundledTemplate::CreativeStudio => "Start on the Pixel Board tab. Checklist is available separately.",
+                    BundledTemplate::Developer => "Start on the Checklist tab.",
+                }))
+                .child(note("Only the starting view changes for this setup. Your theme, windows and saved layout stay as they are. No room opens or connects. Each app still needs both approvals."))
+                .child(button("Use for this setup", Action::UseTemplate(*suggestion), true)),
             Stage::Create => panel
                 .when(!retry, |panel| panel.child(templates())
                     .child(note("Ask your guest to share their public device card from Join room. You’ll review their fingerprint before opening a listener."))
@@ -500,6 +526,7 @@ impl Iarsee {
                     .panel_note("Direct LAN · Two devices")
                     .into_any_element();
             }
+            Stage::Template { .. } => ("Keep current view", Action::Cancel),
             Stage::Create => ("Review guest fingerprint", Action::ReviewGuest),
             Stage::Join => ("Preview invitation", Action::ReviewHost),
             Stage::Chat(_) => ("Leave room", Action::Leave),

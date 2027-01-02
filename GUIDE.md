@@ -203,6 +203,26 @@ The layout contains one preset and up to two rectangles. It excludes room
 history, participant information, app data and permissions. It is separate
 from IRC `/layout` and from exported workspace templates.
 
+### Share a starting view
+
+During a fresh **Create room** or **Join room**, select Classic, Friends,
+Creative Studio or Developer and choose **Copy selected template**. Do this
+before exchanging cards or invitations: copying replaces the clipboard,
+and other apps or clipboard history may keep the JSON.
+
+The JSON describes the bundled panels, theme suggestion and help topics.
+It contains no names, device keys, addresses, conversations, window
+positions, app contents or grants. You can pass it to another person as
+text or save it for the [workspace example](crates/workspaces/README.md).
+
+To use a suggestion, copy the JSON and choose **Review template from
+clipboard** in your own setup. Check the proposed starting view. Choose
+**Keep current view** to go back unchanged or **Use for this setup** to
+select it once. LAN rooms accept only the four built-in templates, up
+to 8 KiB. The desktop uses only the starting view. Your theme, saved layout
+and window positions stay local. Pairing, fingerprint verification and each
+app approval are separate steps. Reconnect always starts in Classic.
+
 ### Room apps and keyboard controls
 
 Classic and Friends start in chat, Creative Studio opens the Pixel Board consent

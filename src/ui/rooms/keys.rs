@@ -265,8 +265,12 @@ impl Rooms {
                 Button(ReviewHost),
                 Button(Cancel),
             ],
+            Stage::Template { suggestion, .. } => {
+                vec![Button(Cancel), Button(UseTemplate(suggestion))]
+            }
             Stage::Create | Stage::Join => {
-                let mut order = PRESETS.map(|preset| Button(Preset(preset))).to_vec();
+                let mut order = vec![Button(CopyTemplate), Button(ReviewTemplate)];
+                order.extend(PRESETS.map(|preset| Button(Preset(preset))));
                 order.extend(if matches!(self.stage, Stage::Create) {
                     [
                         Input(Field::Name),
@@ -400,7 +404,8 @@ impl Iarsee {
                 ConfirmGuest | ConfirmHost | Edit | CopyInvite => {
                     Some(-self.dialog_scroll.max_offset().y)
                 }
-                CopyCard | Preset(_) => Some(px(0.)),
+                CopyCard | CopyTemplate | ReviewTemplate | Preset(_) => Some(px(0.)),
+                UseTemplate(_) => Some(-self.dialog_scroll.max_offset().y),
                 Companion(..) | SaveDraft | SaveChat | SaveIdentity | RestoreIdentity
                 | Recover(_) | RevealCopy | DeleteCopy | ConfirmDeleteCopy => {
                     Some(-self.dialog_scroll.max_offset().y)
@@ -456,6 +461,12 @@ impl Iarsee {
             | (Action::Join | Action::JoinAgain, Stage::Join) => Some(Target::Input(Field::Name)),
             (Action::Edit, Stage::Create) => Some(Target::Input(Field::Card)),
             (Action::Edit, Stage::Join) => Some(Target::Input(Field::Invite)),
+            (Action::Cancel, Stage::Create | Stage::Join) => {
+                Some(Target::Button(Action::ReviewTemplate))
+            }
+            (Action::UseTemplate(preset), Stage::Create | Stage::Join) => {
+                Some(Target::Button(Action::Preset(preset)))
+            }
             (Action::Outbox(outbox::Op::History), Stage::Home)
                 if order.contains(&Target::Input(Field::Name)) =>
             {

@@ -17,6 +17,7 @@ mod identity;
 mod keys;
 mod outbox;
 mod personal;
+mod template;
 pub(crate) use keys::bind_room_keys;
 mod view;
 
@@ -67,6 +68,9 @@ pub(super) enum Action {
     JoinAgain,
     PreviousChat,
     Preset(BundledTemplate),
+    CopyTemplate,
+    ReviewTemplate,
+    UseTemplate(BundledTemplate),
     CopyCard,
     ReviewGuest,
     ReviewHost,
@@ -92,6 +96,10 @@ enum Stage {
     Home,
     Create,
     Join,
+    Template {
+        joining: bool,
+        suggestion: BundledTemplate,
+    },
     ReviewGuest {
         name: String,
         ip: Ipv4Addr,
@@ -680,6 +688,22 @@ impl Rooms {
             (Action::Preset(preset), Stage::Create | Stage::Join) if self.retry_peer.is_none() => {
                 self.preset = preset
             }
+            (Action::CopyTemplate, Stage::Create | Stage::Join) if self.retry_peer.is_none() => {
+                let text = template::export(self.preset)?;
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                self.status = Some(format!(
+                    "{} template copied as JSON. Clipboard history may keep a copy.",
+                    self.preset.name()
+                ));
+            }
+            (Action::ReviewTemplate, Stage::Create | Stage::Join) if self.retry_peer.is_none() => {
+                let text = cx.read_from_clipboard().and_then(|item| item.text());
+                self.stage = Stage::Template {
+                    joining: matches!(self.stage, Stage::Join),
+                    suggestion: template::review(text.as_deref().unwrap_or_default())?,
+                };
+            }
+            (_, Stage::Template { .. }) => self.stage.finish_template(action, &mut self.preset),
             (Action::SaveIdentity, Stage::Home) => {
                 self.identity
                     .start(identity::Operation::Save, &self.service)?;
