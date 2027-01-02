@@ -548,3 +548,103 @@ fn restarts_never_complete_or_replace_partial_provisioning() {
     fs::rename(&saved, &queue).unwrap();
     service.check_health(0, 0);
 }
+
+#[tokio::test]
+async fn public_sender_retries_one_sealed_delivery_until_recipient_ack() {
+    use crate::client::{Client, Failure, Pin, PutStatus, Recipient, Sender, read_accepted};
+
+    let alice = Device::generate().unwrap();
+    let bob = Device::generate().unwrap();
+    let sender = Sender::generate("Alice").unwrap();
+    let recipient = Recipient::generate("Bob").unwrap();
+    let from = sender.pin();
+    let to = recipient.pin();
+    let binding = |device: &Device, pin: &Pin| {
+        let card = device.card();
+        assert_eq!(fingerprint(&card).unwrap(), device.fingerprint());
+        json!({"card": card, "pin": pin})
+    };
+    let config = serde_json::to_vec(&json!({
+        "version": 1,
+        "sender": binding(&alice, &from),
+        "recipient": binding(&bob, &to),
+    }))
+    .unwrap();
+    let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+    fs::create_dir_all(&scratch).unwrap();
+    let dir = tempfile::tempdir_in(&scratch).unwrap();
+    let mut keys = Zeroizing::new([0; 64]);
+    SystemRandom::new().fill(&mut *keys).unwrap();
+    let init = Process::start(dir.path(), "init", &keys[..], config);
+    let card = init.read().expect("missing service card");
+    init.finish();
+    let service = Service {
+        dir,
+        keys,
+        card,
+        sender: alice.fingerprint(),
+    };
+    let start = |role| Process::start(service.dir.path(), role, &service.keys[..], Vec::new());
+    let send = Client::new(&alice, &service.card).unwrap();
+    let receive = Client::new(&bob, &service.card).unwrap();
+
+    // The application's inbox and key stay outside the service directory.
+    let app = tempfile::tempdir_in(&scratch).unwrap();
+    let inbox = app.path().join("inbox");
+    let mut key = Zeroizing::new([0; 32]);
+    SystemRandom::new().fill(&mut *key).unwrap();
+    recipient.provision(&inbox, &key, &from).unwrap();
+    let (publication, package) = recipient.publish().unwrap();
+    let body = b"One sealed delivery";
+    let sealed = sender.seal(&send, &to, &package, 42, body).unwrap();
+    assert_eq!(sealed.id(), 42);
+    assert!(sealed.bytes() > body.len());
+
+    let listener = start("sender");
+    assert!(matches!(
+        sealed.put(&listener.read().unwrap()).await,
+        Ok(PutStatus::Stored)
+    ));
+    listener.finish();
+    let listener = start("sender");
+    assert!(matches!(
+        sealed.put(&listener.read().unwrap()).await,
+        Ok(PutStatus::AlreadyPending)
+    ));
+    listener.finish();
+    service.check_health(1, sealed.bytes());
+
+    let listener = start("recipient");
+    let pending = receive
+        .peek(&listener.read().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    listener.finish();
+    assert_eq!(pending.id(), sealed.id());
+    assert_eq!(pending.bytes(), sealed.bytes());
+    let read = || read_accepted(&inbox, &key, &from, &to, sealed.id());
+    assert!(matches!(read(), Err(Failure::Unknown)));
+    let ack = pending
+        .accept(&inbox, &key, &from, &to, &publication)
+        .unwrap();
+    drop(publication);
+    assert_eq!(read().unwrap().as_slice(), body);
+    service.check_health(1, sealed.bytes());
+
+    let listener = start("recipient");
+    ack.send(&listener.read().unwrap()).await.unwrap();
+    listener.finish();
+    service.check_health(0, 0);
+    let listener = start("sender");
+    assert!(matches!(
+        sealed.put(&listener.read().unwrap()).await,
+        Err("Mailbox operation refused.")
+    ));
+    listener.finish();
+    let listener = start("recipient");
+    let head = receive.peek(&listener.read().unwrap()).await.unwrap();
+    assert!(head.is_none());
+    listener.finish();
+    assert_eq!(read().unwrap().as_slice(), body);
+}
