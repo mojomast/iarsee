@@ -50,6 +50,10 @@ pub(in crate::ui) enum Op {
 }
 
 impl Op {
+    fn needs_storage_slot(self) -> bool {
+        !matches!(self, Self::ReviewForget | Self::ForgetWrite)
+    }
+
     pub(super) fn at_top(self, screen: Option<&Screen>) -> bool {
         matches!(
             self,
@@ -248,6 +252,13 @@ pub(super) struct LocalWrite {
 }
 
 impl LocalWrite {
+    fn forget(copy: &mut Option<Self>, pin: [u8; 32]) -> Result<(), String> {
+        if copy.take_if(|w| w.binding.local_pin == pin).is_none() {
+            return Err(INVALID.into());
+        }
+        Ok(())
+    }
+
     fn saved(&self, state: &Checkpoint) -> Option<OutboundStatus> {
         if state.binding != self.binding {
             return None;
@@ -350,7 +361,7 @@ impl Work {
     fn stop_exchange(
         self,
         result: &mut oneshot::Receiver<Result<Reply, String>>,
-        observation: Option<&Observation>,
+        interrupted: impl FnOnce() -> Option<String>,
     ) -> String {
         // Close first: a concurrent send either succeeded before close, or
         // observes the closed receiver. Never reopen a cancelled text view.
@@ -358,7 +369,7 @@ impl Work {
         match result.try_recv() {
             Ok(Ok(Reply::Exchanged(report))) => self.exchange_notice(Ok(report)),
             Ok(Err(error)) => self.exchange_notice(Err(error)),
-            _ => observation.and_then(Observation::interrupted).map_or_else(
+            _ => interrupted().map_or_else(
                 || self.stopped().into(),
                 |reason| self.exchange_notice(Err(reason)),
             ),
@@ -570,10 +581,9 @@ impl Rooms {
                 State::Job(job)
                     if job.work != Work::Storage && self.identity.saved(&self.service) =>
                 {
-                    Some(
-                        job.work
-                            .stop_exchange(&mut job.result, job.observation.as_ref()),
-                    )
+                    Some(job.work.stop_exchange(&mut job.result, || {
+                        job.observation.as_ref().and_then(Observation::interrupted)
+                    }))
                 }
                 State::Job(job) => {
                     if job.work == Work::Storage {
@@ -628,8 +638,7 @@ impl Rooms {
         }
         if !self.identity.saved(&self.service)
             || self.identity.busy().is_some()
-            || (self.identity.background_notice().is_some()
-                && !matches!(op, ReviewForget | ForgetWrite))
+            || (self.identity.background_notice().is_some() && op.needs_storage_slot())
         {
             self.identity.offline_review.forget();
             return Err("Finish saving or restoring this device first.".into());
@@ -742,7 +751,7 @@ impl Rooms {
                 self.show_outbox(State::ForgetCopy);
             }
             (ForgetWrite, Some(State::RetryWrite(_) | State::Changed(..) | State::ForgetCopy)) => {
-                self.unconfirmed_save = None;
+                LocalWrite::forget(&mut self.unconfirmed_save, pin)?;
                 self.close_outbox(window, cx);
                 self.status = Some(
                     "Forgot the in-memory copy. Check the outbox before entering the text again."
@@ -991,7 +1000,9 @@ mod tests {
                 duplicate: false,
             };
             assert!(tx.send(Ok(Reply::Exchanged(report))).is_ok());
-            let notice = work.stop_exchange(&mut rx, None);
+            let partial = || Some("Partial evidence".to_owned());
+            let notice = work.stop_exchange(&mut rx, partial);
+            assert!(!notice.contains("Partial evidence"));
             assert!(notice.contains("One new message saved"));
             assert_eq!(
                 notice.contains("Delivered to device"),
@@ -1000,10 +1011,20 @@ mod tests {
 
             let (tx, mut rx) = oneshot::channel();
             assert!(tx.send(Err("Stop retrying.".into())).is_ok());
-            assert!(work.stop_exchange(&mut rx, None).contains("Stop retrying."));
+            assert!(
+                work.stop_exchange(&mut rx, partial)
+                    .contains("Stop retrying.")
+            );
 
             let (tx, mut rx) = oneshot::channel();
-            assert_eq!(work.stop_exchange(&mut rx, None), work.stopped());
+            assert!(
+                work.stop_exchange(&mut rx, partial)
+                    .contains("Partial evidence")
+            );
+            assert!(tx.send(Err("late".into())).is_err());
+
+            let (tx, mut rx) = oneshot::channel();
+            assert_eq!(work.stop_exchange(&mut rx, || None), work.stopped());
             assert!(tx.send(Err("late".into())).is_err());
         }
     }
@@ -1299,6 +1320,51 @@ mod tests {
                     Target::Button(Action::Outbox(Op::ForgetWrite))
                 ]
         );
+    }
+
+    #[tokio::test]
+    async fn forgetting_while_cancelled_storage_is_blocked_ignores_the_late_copy() {
+        use super::{Job, LocalWrite, Zeroizing, identity::Identity, oneshot};
+        let mut identity = Identity::new(&tokio::runtime::Handle::current());
+        let request = LocalWrite {
+            binding: OUTBOX,
+            revision: 1,
+            digest: [4; 32],
+            sequence: 1,
+            attempt: [5; 16],
+            text: Zeroizing::new("private synthetic text".into()),
+        };
+        let mut retained = Some(request.clone());
+        let (started, ready) = oneshot::channel();
+        let (finish, wait) = oneshot::channel::<()>();
+        let (tx, result) = oneshot::channel();
+        let (done, ignored) = oneshot::channel();
+        let task = tokio::task::spawn_blocking(move || {
+            started.send(()).unwrap();
+            if wait.blocking_recv().is_ok() {
+                let _ = done.send(tx.send(Ok(Reply::RetryWrite(request))).is_err());
+            }
+        });
+        ready.await.unwrap();
+        let job = Job {
+            task,
+            result,
+            invitation: None,
+            code: None,
+            work: Work::Storage,
+            observation: None,
+        };
+        identity.track_cancelled_outbox(job.task.abort_handle());
+        drop(job);
+        assert!(identity.background_notice().is_some());
+        assert!(Op::Open.needs_storage_slot() && Op::RetryWrite.needs_storage_slot());
+        assert!(!Op::ReviewForget.needs_storage_slot() && !Op::ForgetWrite.needs_storage_slot());
+        assert!(LocalWrite::forget(&mut retained, OUTBOX.peer_pin).is_err());
+        LocalWrite::forget(&mut retained, OUTBOX.local_pin).unwrap();
+        assert!(identity.background_notice().is_some());
+        finish.send(()).unwrap();
+        assert!(ignored.await.unwrap());
+        assert!(retained.is_none());
     }
 
     #[test]
