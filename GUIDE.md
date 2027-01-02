@@ -38,7 +38,9 @@ this. To try two separate profiles on one machine, enter `127.0.0.1`.
    The [protected outbox](#queue-text-for-delivery-after-restart) is separate.
    Each direction allows 16,384 events and 64 unacknowledged events.
 6. **Hide room** keeps the session and any sharing active. Use `/rooms` to
-   return. **Leave room** clears the live transcript and composer. A disconnect
+    return. **Unread** marks new text until the current chat is visible.
+    The indicator hides names and message contents.
+    **Leave room** clears the live transcript and composer. A disconnect
    clears app state and leaves the last 128 chat lines and unsent draft
    until you discard them. After an interruption, **Review unconfirmed messages**
    shows retained outgoing messages without a receipt. “Submission unconfirmed”
@@ -88,7 +90,10 @@ create a new room instead.
 
 **Protected outbox** is a separate, optional exchange between two saved
 devices. Ordinary room messages, drafts, app edits and permissions never
-enter this queue. Each profile can have one outbox.
+enter this queue. Each profile can have one outbox. With a saved identity,
+**Review outbox offline** opens a read-only view from live or interrupted
+chat. Verify both fingerprints even if the chat is still open: the outbox
+may belong to a different conversation. Close the view to return to chat.
 
 1. Save or restore both devices before starting a live LAN room. In Chat,
    both choose **Set up protected outbox**. One person generates and copies

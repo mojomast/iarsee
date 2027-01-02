@@ -3970,8 +3970,11 @@ dependencies = [
 name = "iarsee-workspaces"
 version = "0.1.0"
 dependencies = [
+ "chacha20poly1305",
+ "getrandom 0.4.4",
  "serde",
  "serde_json",
+ "zeroize",
 ]
 
 [[package]]

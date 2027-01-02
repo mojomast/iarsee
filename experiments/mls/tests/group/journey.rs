@@ -7,7 +7,9 @@ use iarsee_room_apps::{
     Action, Capability, Event, Grant, Id, Package, RoomApp, Scope, Stamp, VERSION, decode_action,
     encode_action,
 };
-use iarsee_workspaces::{BundledTemplate, Template, Workspace, WorkspaceId};
+use iarsee_workspaces::{
+    AppReview, Application, BundledTemplate, LaunchError, Launcher, Panel, Surface,
+};
 use openmls::prelude::*;
 use std::{net::Ipv4Addr, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -314,10 +316,12 @@ fn group() -> ([Participant; 3], [CredentialWithKey; 3]) {
 
 #[tokio::test]
 async fn workspace_survives_alternating_disconnects_and_exports_only_the_layout() {
-    let mut workspace = Workspace::create(
-        WorkspaceId::new([1; 16]).unwrap(),
-        &BundledTemplate::CreativeStudio.template(),
-    );
+    let mut workspace = Launcher::new(&BundledTemplate::CreativeStudio.template()).unwrap();
+    let tool = Panel::Application(Application::PixelBoard);
+    workspace
+        .review(Application::PixelBoard, AppReview::Enabled)
+        .unwrap();
+    workspace.preferences_mut().compact = true;
     let ([mut alice, mut bob, mut charlie], pins) = group();
     for client in [&mut alice, &mut bob, &mut charlie] {
         for grant in &mut client.grants {
@@ -378,7 +382,9 @@ async fn workspace_survives_alternating_disconnects_and_exports_only_the_layout(
     assert!(matches!(alice.board.pixel(3, 2), Some(4 | 5)));
     assert_eq!(alice.board.pixel(6, 2), Some(8));
 
-    let board = workspace.pixel_board_mut().unwrap();
+    let Surface::PixelBoard(board) = workspace.launch(tool).unwrap() else {
+        unreachable!()
+    };
     for y in 0..16 {
         for x in 0..16 {
             board
@@ -386,7 +392,8 @@ async fn workspace_survives_alternating_disconnects_and_exports_only_the_layout(
                 .unwrap();
         }
     }
-    let portable = workspace.manifest().template().export_json().unwrap();
+    assert_eq!(board.pixel(6, 2), Some(8));
+    let portable = workspace.export_json().unwrap();
     assert_eq!(
         portable,
         BundledTemplate::CreativeStudio
@@ -394,11 +401,24 @@ async fn workspace_survives_alternating_disconnects_and_exports_only_the_layout(
             .export_json()
             .unwrap()
     );
-    let imported = Template::import_json(&portable).unwrap();
-    let fresh = Workspace::create(WorkspaceId::new([2; 16]).unwrap(), &imported);
+    let mut fresh = Launcher::import_json(&portable).unwrap();
     assert_ne!(workspace.manifest().id(), fresh.manifest().id());
-    assert_eq!(fresh.pixel_board().unwrap().pixel(6, 2), Some(0));
-    assert_eq!(workspace.pixel_board().unwrap().pixel(6, 2), Some(8));
+    assert!(!fresh.preferences().compact);
+    assert!(matches!(
+        fresh.launch(tool),
+        Err(LaunchError::ReviewRequired)
+    ));
+    fresh
+        .review(Application::PixelBoard, AppReview::Enabled)
+        .unwrap();
+    let Surface::PixelBoard(blank) = fresh.launch(tool).unwrap() else {
+        unreachable!()
+    };
+    assert_eq!(blank.pixel(6, 2), Some(0));
+    assert!(matches!(
+        fresh.launch(Panel::Application(Application::Checklist)),
+        Err(LaunchError::ReviewRequired)
+    ));
 }
 
 #[test]

@@ -34,6 +34,28 @@ The fixture uses one disposable group per provider and one writer. It stores the
 
 The sequencer and pins stay in memory. The caller enforces catch-up before sending. There is no crash-safe outbox, persistence of each ratchet transition, durable freshness service, key vault, secure deletion guarantee, history recovery or network transport. OpenMLS trusts its storage provider; the fixture assumes a trusted writer and cannot check every internal invariant. The snapshot buffers are cleared on drop, but provider entries and temporary copies may retain secrets.
 
+## Three-person workspace journey
+
+`cargo test --manifest-path experiments/mls/Cargo.toml --locked --test group journey`
+runs a scripted test with three separate devices inside one process. After
+fixture pairing, each application transfer opens a new pinned TLS 1.3 loopback
+connection. The inner MLS message authenticates the original author even when
+Charlie forwards it. Alice, Bob and Charlie exchange chat and draw, including
+simultaneous writes to one pixel. Bob drops out first, then Alice. Bob returns
+to Charlie and Alice later catches up. The assertions compare the transcript
+and the full board registers. A fresh launcher imports Alice's template with
+blank data, new identity, default preferences and independent reviews.
+
+Each clean exit consumes the device and writes a single encrypted snapshot
+including TLS identity, MLS state and a bounded history of accepted chat and
+edits. History is replayed locally with fresh fixture permissions. Missing
+approval fails the combined restore. The operator holds the verified pins,
+actor mapping, scope, test key and one-use witness outside the snapshot.
+The test supplies missed ciphertext in order; there is no automatic gap
+repair, production group UI, crash recovery or separate OS profile. It uses
+no account, IRC, discovery or external service. The contention test separately
+exercises a losing invitation and a winning removal with a trusted sequencer.
+
 ## Threat model and integration constraints
 
 - **Delivery:** The relay and IRC infrastructure can observe routing, timing, sizes, and potentially membership; they can suppress, delay, reorder, or partition delivery. MLS provides content confidentiality and authenticates senders under valid device bindings. It does not provide availability or hide traffic patterns. Use authenticated transport even for ciphertext. Queue opaque bounded frames and referenced proposals, agree on one accepted Commit per epoch, and make retries idempotent. Only publish the corresponding Welcome after the Commit wins ordering. Stop sending when the local view is stale or forked; test catch-up and conflict handling. Authenticate app context in the MLS payload or AAD and deduplicate authenticated message IDs to handle insider replay.
