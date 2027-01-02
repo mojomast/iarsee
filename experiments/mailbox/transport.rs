@@ -1,11 +1,15 @@
-//! One mailbox operation per mutually authenticated loopback invitation.
+//! One operation per mutually authenticated invitation. Private LAN clients
+//! must approve the exact numeric destination for this operation.
 use crate::{
     mls::{Envelope, Pin},
     queue::{Broker, MAX_ITEM_BYTES, Status},
 };
 use iarsee_direct::{Device, Host, fingerprint, inspect, join};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{
+    net::SocketAddr,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     time::timeout,
@@ -41,9 +45,24 @@ pub(crate) enum Reply {
     Rejected,
 }
 
-fn local_pins(invite: &str) -> Result<([u8; 32], [u8; 32]), &'static str> {
+/// Only the dedicated operation review may opt into a private IPv4 address.
+/// Link-local destinations supported by direct rooms are excluded here.
+pub fn supported_destination(address: SocketAddr) -> bool {
+    matches!(address, SocketAddr::V4(v4) if v4.port() != 0
+        && (v4.ip().is_loopback() || v4.ip().is_private()))
+}
+
+fn permitted(address: SocketAddr, reviewed: Option<SocketAddr>) -> bool {
+    supported_destination(address)
+        && match reviewed {
+            None => address.ip().is_loopback(),
+            Some(exact) => exact == address,
+        }
+}
+
+fn pins(invite: &str, reviewed: Option<SocketAddr>) -> Result<([u8; 32], [u8; 32]), &'static str> {
     let (address, service, guest) = inspect(invite).map_err(|_| INVITATION)?;
-    if !address.ip().is_loopback() || service == guest {
+    if !permitted(address, reviewed) || service == guest {
         return Err(INVITATION);
     }
     Ok((service, guest))
@@ -125,7 +144,12 @@ pub(crate) async fn serve(
     broker: &mut Broker,
     authorized: &Pin,
 ) -> Result<(), &'static str> {
-    local_pins(&host.invitation())?;
+    // The operator explicitly chose the bind address when creating this host.
+    let invitation = host.invitation();
+    let (bound, service, guest) = inspect(&invitation).map_err(|_| INVITATION)?;
+    if !supported_destination(bound) || service == guest {
+        return Err(INVITATION);
+    }
     let mut io = timeout(LISTEN_LIMIT, host.accept())
         .await
         .map_err(|_| INTERRUPTED)?
@@ -150,7 +174,17 @@ pub(crate) async fn call(
     invite: &str,
     request: Request,
 ) -> Result<Reply, &'static str> {
-    let pins = local_pins(invite)?;
+    call_at(device, service_card, invite, request, None).await
+}
+
+pub(crate) async fn call_at(
+    device: &Device,
+    service_card: &str,
+    invite: &str,
+    request: Request,
+    reviewed: Option<SocketAddr>,
+) -> Result<Reply, &'static str> {
+    let pins = pins(invite, reviewed)?;
     let service = fingerprint(service_card).map_err(|_| INVITATION)?;
     if pins != (service, device.fingerprint()) {
         return Err(INVITATION);
@@ -177,6 +211,37 @@ pub(crate) async fn call(
 mod tests {
     use super::*;
     use tokio::io::duplex;
+
+    #[test]
+    fn private_destination_requires_exact_per_operation_review() {
+        let local = "127.0.0.1:8000".parse().unwrap();
+        assert!(permitted(local, None));
+        for ip in ["10.0.0.1", "172.16.0.1", "172.31.255.254", "192.168.1.1"] {
+            let target = format!("{ip}:8000").parse().unwrap();
+            assert!(!permitted(target, None));
+            assert!(!permitted(target, Some(local)));
+            assert!(!permitted(local, Some(target)));
+            assert!(!permitted(
+                target,
+                Some(format!("{ip}:8001").parse().unwrap())
+            ));
+            assert!(permitted(target, Some(target)));
+        }
+        for text in [
+            "172.32.0.1:80",
+            "172.15.0.1:80",
+            "192.0.2.1:80",
+            "169.254.1.1:80",
+            "0.0.0.0:80",
+            "10.1.2.3:0",
+            "[::1]:80",
+            "[::ffff:10.1.2.3]:80",
+        ] {
+            let target = text.parse().unwrap();
+            assert!(!permitted(target, None));
+            assert!(!permitted(target, Some(target)));
+        }
+    }
 
     #[tokio::test]
     async fn client_can_read_reply_after_finishing_request() {

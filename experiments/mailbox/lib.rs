@@ -1,4 +1,4 @@
-//! Experimental one-operation loopback mailbox. No automatic connections.
+//! Experimental one-operation mailbox. Loopback by default; no automatic connections.
 pub mod client;
 mod mls;
 pub mod persistent;
@@ -8,6 +8,7 @@ mod service;
 mod transport;
 
 pub use service::{Listener, Operator, Role, registration};
+pub use transport::supported_destination;
 
 use mls::Device;
 use queue::{Mailbox, Status};

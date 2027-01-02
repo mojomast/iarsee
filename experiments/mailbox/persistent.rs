@@ -6,12 +6,12 @@ use crate::{
     client::{Failure, Pin, PutStatus, Recipient},
     mls::{self, Envelope, Publication},
     queue::{MAX_ITEM_BYTES, valid_size},
-    transport::{Reply, Request, call},
+    transport::{Reply, Request, call_at},
 };
 use iarsee_direct::{Device, fingerprint};
 use iarsee_private_store::Store;
 use serde::{Deserialize, Serialize};
-use std::{fs, path::Path};
+use std::{fs, net::SocketAddr, path::Path};
 use zeroize::{Zeroize, Zeroizing};
 
 mod lifecycle;
@@ -534,10 +534,25 @@ impl Endpoint {
 
     /// Each retry uses the stored ciphertext and a fresh invitation.
     pub async fn put(&self, invite: &str) -> Result<PutStatus, Error> {
+        self.submit(invite, None).await
+    }
+
+    /// Submit stored ciphertext once to the independently reviewed socket.
+    pub async fn put_at(&self, invite: &str, reviewed: SocketAddr) -> Result<PutStatus, Error> {
+        self.submit(invite, Some(reviewed)).await
+    }
+
+    async fn submit(&self, invite: &str, reviewed: Option<SocketAddr>) -> Result<PutStatus, Error> {
         let (service, wire) = self.sealed()?;
-        match call(&self.tls, service, invite, Request::Put(wire.clone()))
-            .await
-            .map_err(Error::Transport)?
+        match call_at(
+            &self.tls,
+            service,
+            invite,
+            Request::Put(wire.clone()),
+            reviewed,
+        )
+        .await
+        .map_err(Error::Transport)?
         {
             Reply::Stored => Ok(PutStatus::Stored),
             Reply::AlreadyPending => Ok(PutStatus::AlreadyPending),
@@ -608,14 +623,18 @@ impl Endpoint {
         Ok(Delivery::Accepted(id))
     }
 
-    async fn peek(&self, invite: &str) -> Result<Option<Envelope>, Error> {
+    async fn peek(
+        &self,
+        invite: &str,
+        reviewed: Option<SocketAddr>,
+    ) -> Result<Option<Envelope>, Error> {
         let route = self.route(Role::Recipient)?;
         match self.snapshot.phase {
             Phase::Published(_) | Phase::Accepted(..) => (),
             Phase::Opening(..) => return Err(Failure::NeedsNewSession.into()),
             _ => return Err(Failure::Conflict.into()),
         }
-        match call(&self.tls, &route.service, invite, Request::Peek)
+        match call_at(&self.tls, &route.service, invite, Request::Peek, reviewed)
             .await
             .map_err(Error::Transport)?
         {
@@ -627,7 +646,24 @@ impl Endpoint {
     }
 
     pub async fn receive(&mut self, invite: &str) -> Result<Delivery, Error> {
-        match self.peek(invite).await? {
+        self.retrieve(invite, None).await
+    }
+
+    /// Inspect one head; never acknowledge as part of retrieval.
+    pub async fn receive_at(
+        &mut self,
+        invite: &str,
+        reviewed: SocketAddr,
+    ) -> Result<Delivery, Error> {
+        self.retrieve(invite, Some(reviewed)).await
+    }
+
+    async fn retrieve(
+        &mut self,
+        invite: &str,
+        reviewed: Option<SocketAddr>,
+    ) -> Result<Delivery, Error> {
+        match self.peek(invite, reviewed).await? {
             None => Ok(Delivery::Empty),
             Some(head) => Ok(self.accept(head)?),
         }
@@ -653,10 +689,26 @@ impl Endpoint {
         &self,
         peek_invite: &str,
     ) -> Result<Option<Acknowledgement<'_>>, Error> {
+        self.review_ack(peek_invite, None).await
+    }
+
+    pub async fn prepare_ack_at(
+        &self,
+        peek_invite: &str,
+        reviewed: SocketAddr,
+    ) -> Result<Option<Acknowledgement<'_>>, Error> {
+        self.review_ack(peek_invite, Some(reviewed)).await
+    }
+
+    async fn review_ack(
+        &self,
+        peek_invite: &str,
+        reviewed: Option<SocketAddr>,
+    ) -> Result<Option<Acknowledgement<'_>>, Error> {
         if self.snapshot.latest().is_none() || matches!(self.state()?, State::Opening(_)) {
             return Err(Failure::Conflict.into());
         }
-        self.peek(peek_invite)
+        self.peek(peek_invite, reviewed)
             .await?
             .map(|head| self.confirm_head(&head))
             .transpose()
@@ -679,10 +731,25 @@ pub struct Acknowledgement<'a>(&'a Endpoint, u64);
 
 impl Acknowledgement<'_> {
     pub async fn send(self, invite: &str) -> Result<(), Error> {
+        self.dispatch(invite, None).await
+    }
+
+    /// Requires a separate invitation and address review from the earlier peek.
+    pub async fn send_at(self, invite: &str, reviewed: SocketAddr) -> Result<(), Error> {
+        self.dispatch(invite, Some(reviewed)).await
+    }
+
+    async fn dispatch(self, invite: &str, reviewed: Option<SocketAddr>) -> Result<(), Error> {
         let route = self.0.route(Role::Recipient)?;
-        match call(&self.0.tls, &route.service, invite, Request::Ack(self.1))
-            .await
-            .map_err(Error::Transport)?
+        match call_at(
+            &self.0.tls,
+            &route.service,
+            invite,
+            Request::Ack(self.1),
+            reviewed,
+        )
+        .await
+        .map_err(Error::Transport)?
         {
             Reply::Acknowledged => Ok(()),
             Reply::Rejected => Err(Error::Refused),
