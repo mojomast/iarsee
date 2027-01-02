@@ -103,9 +103,10 @@ cargo run --locked -j 1 --release --example workspace_cli -- bench
 ```
 
 `demo` asks separately for each tool: type `enable` to perform a sample
-edit or press Enter to decline. It moves and detaches chat, saves ciphertext
-in a temporary file, restores it, docks chat and exercises duplication
-and import. The demo discards its in-memory key and temporary file on exit.
+edit, or type `decline` or press Enter to skip it. It moves and detaches
+chat, saves ciphertext in a temporary file, restores it, docks chat and
+exercises duplication and import. The demo discards its in-memory key and
+temporary file on exit.
 
 `export` also accepts `classic`, `friends` and `developer`. It writes the fixed name
 `workspace-<preset>.json` in the current directory, refusing any existing
@@ -116,6 +117,13 @@ for `apply`. Approval creates a fresh, randomly generated workspace ID and
 prints its revision-1 manifest to stdout. Cancellation produces no manifest.
 The CLI does not store the manifest, install components, or grant permissions.
 
+By default, `import` leaves all apps pending. Add `--review-apps` after the
+filename to try each app in the imported workspace. For Creative Studio,
+enter `apply`, `enable`, then `decline` on separate lines to edit a local
+Pixel Board sample and block Checklist. Each app needs a complete response;
+an invalid or missing answer stops the review without printing a manifest.
+The sample edits and decisions last only for that process.
+
 Templates are shared suggestions for workspace presentation. The new
 workspace starts with default personal preferences and empty app state.
 Keep local preferences (such as a theme override or compact mode) separate
@@ -125,6 +133,23 @@ import is identified host metadata. Avoid redirecting it into a file or log.
 `bench` reports average load time for each bundled preset over 10,000 loads.
 It measures JSON decoding, validation, and workspace initialization from
 in-memory bytes; disk I/O and interactive review are outside the timed loop.
+
+### Automated offline handoff
+
+With dependencies cached, run this from the crate directory:
+
+```text
+cargo test --offline --locked -j 1 --example workspace_cli separate_process_template_handoff
+```
+
+The test builds the CLI in `target/cli-process` and runs `export creative-studio`
+in a temporary sender directory. It moves only the exported JSON out, removes
+the sender, and runs `import` with `--review-apps` in an empty recipient
+directory. Two processes make opposite app choices and verify local edits,
+blocked launches, distinct revision-1 identities and unchanged suggestions.
+The test captures manifests in memory and checks that the recipient stays
+empty. Adding a personal `preset`, `board` or `checklist` field to the JSON
+must fail before any prompt or manifest. No network, vault or UI is involved.
 
 ## Local sprite editor and viewer
 

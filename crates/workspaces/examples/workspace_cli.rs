@@ -46,9 +46,15 @@ fn run() -> Result<()> {
             publish_template(Path::new("."), &filename, &builtin.template())?;
             println!("Exported {filename}");
         }
-        [command, path] if command == "import" => {
+        [command, path, options @ ..] if command == "import" => {
+            let review_apps = match options {
+                [] => false,
+                [flag] if flag == "--review-apps" => true,
+                _ => return Err("usage: workspace_cli import <file> [--review-apps]".into()),
+            };
             review_import(
                 Path::new(path),
+                review_apps,
                 io::stdin().lock(),
                 io::stdout().lock(),
                 io::stderr().lock(),
@@ -58,7 +64,7 @@ fn run() -> Result<()> {
         _ => {
             return Err(
                 "usage: workspace_cli <export|demo> <classic|friends|creative-studio|developer> \
-                | import <file> | bench"
+                | import <file> [--review-apps] | bench"
                     .into(),
             )
         }
@@ -136,7 +142,8 @@ fn load_template(path: &Path) -> Result<Template> {
 
 fn review_import(
     path: &Path,
-    input: impl BufRead,
+    with_apps: bool,
+    mut input: impl BufRead,
     mut output: impl Write,
     mut review: impl Write,
 ) -> Result<()> {
@@ -151,30 +158,24 @@ fn review_import(
     review.flush()?;
 
     let mut reply = Vec::new();
-    input.take(16).read_until(b'\n', &mut reply)?;
+    input.by_ref().take(16).read_until(b'\n', &mut reply)?;
     if !matches!(reply.as_slice(), b"apply\n" | b"apply\r\n") {
         return Err("import cancelled".into());
     }
 
-    let launcher = Launcher::new(&template)?;
-    writeln!(
-        review,
-        "Apps pending separate review. Stdout contains private host metadata."
-    )?;
+    let mut launcher = Launcher::new(&template)?;
+    if with_apps {
+        review_apps(&mut launcher, input, &mut review)?;
+    } else {
+        write!(review, "Apps pending separate review. ")?;
+    }
+    writeln!(review, "Stdout contains private host metadata.")?;
     serde_json::to_writer_pretty(&mut output, launcher.manifest())?;
     writeln!(output)?;
     Ok(())
 }
 
-fn demo(builtin: BundledTemplate, mut input: impl BufRead, mut out: impl Write) -> Result<()> {
-    let template = builtin.template();
-    let mut local = Launcher::new(&template)?;
-    writeln!(
-        out,
-        "{} · suggested theme {:?}",
-        builtin.name(),
-        local.effective_theme()
-    )?;
+fn review_apps(local: &mut Launcher, mut input: impl BufRead, mut out: impl Write) -> Result<()> {
     for entry in local.entries().collect::<Vec<_>>() {
         writeln!(out, "{:?}: {:?}", entry.panel, entry.placement)?;
         let Panel::Application(app) = entry.panel else {
@@ -182,20 +183,26 @@ fn demo(builtin: BundledTemplate, mut input: impl BufRead, mut out: impl Write) 
         };
         writeln!(
             out,
-            "Type 'enable' for a local {app:?} sample edit, or Enter to decline. No shared access."
+            "Type 'enable' for a local {app:?} sample edit, or 'decline' or Enter to skip. No shared access."
         )?;
         out.flush()?;
         let mut reply = Vec::new();
         input.by_ref().take(32).read_until(b'\n', &mut reply)?;
-        if !reply.is_empty() && !reply.ends_with(b"\n") {
-            return Err("incomplete or oversized app decision".into());
+        match reply.as_slice() {
+            b"enable\n" | b"enable\r\n" => local.review(app, AppReview::Enabled)?,
+            b"decline\n" | b"decline\r\n" | b"\n" | b"\r\n" => {
+                local.review(app, AppReview::Declined)?;
+                if !matches!(
+                    local.launch(entry.panel),
+                    Err(iarsee_workspaces::LaunchError::Declined)
+                ) {
+                    return Err("declined app was not blocked".into());
+                }
+                writeln!(out, "Skipped {app:?}")?;
+                continue;
+            }
+            _ => return Err("missing or invalid app decision".into()),
         }
-        if !matches!(reply.as_slice(), b"enable\n" | b"enable\r\n") {
-            local.review(app, AppReview::Declined)?;
-            writeln!(out, "Skipped {app:?}")?;
-            continue;
-        }
-        local.review(app, AppReview::Enabled)?;
         match local.launch(entry.panel)? {
             Surface::PixelBoard(board) => board.paint(2, 3, 9).ok_or("invalid pixel")?,
             Surface::Checklist(list) => list
@@ -205,6 +212,19 @@ fn demo(builtin: BundledTemplate, mut input: impl BufRead, mut out: impl Write) 
         }
         writeln!(out, "Edited {app:?} locally")?;
     }
+    Ok(())
+}
+
+fn demo(builtin: BundledTemplate, input: impl BufRead, mut out: impl Write) -> Result<()> {
+    let template = builtin.template();
+    let mut local = Launcher::new(&template)?;
+    writeln!(
+        out,
+        "{} · suggested theme {:?}",
+        builtin.name(),
+        local.effective_theme()
+    )?;
+    review_apps(&mut local, input, &mut out)?;
     local.preferences_mut().compact = true;
     local.preferences_mut().theme_override = Some(Theme::Terminal);
     local.place(Panel::Chat, Placement::Secondary(0))?;
@@ -277,7 +297,138 @@ fn benchmark() -> Result<()> {
 mod tests {
     use super::*;
     use iarsee_workspaces::WorkspaceManifest;
+    use std::process::{Command, Stdio};
     use tempfile::TempDir;
+
+    // Cargo builds this example as a test harness for `cargo test`. Ask Cargo
+    // for the normal executable instead of guessing its path or reusing a stale one.
+    fn build_cli() -> Result<std::path::PathBuf> {
+        let build = Command::new(env!("CARGO"))
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .args([
+                "build",
+                "--offline",
+                "--locked",
+                "-j1",
+                "--example",
+                "workspace_cli",
+                "--target-dir",
+                "target/cli-process",
+                "--message-format=json-render-diagnostics",
+            ])
+            .output()?;
+        assert!(
+            build.status.success(),
+            "{}",
+            String::from_utf8_lossy(&build.stderr)
+        );
+        for line in std::str::from_utf8(&build.stdout)?.lines() {
+            let artifact: serde_json::Value = serde_json::from_str(line)?;
+            if artifact["target"]["name"] == "workspace_cli" {
+                if let Some(path) = artifact["executable"].as_str() {
+                    return Ok(path.into());
+                }
+            }
+        }
+        Err("Cargo did not report a workspace_cli executable".into())
+    }
+
+    #[test]
+    fn separate_process_template_handoff() -> Result<()> {
+        let cli = build_cli()?;
+        let transfer = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
+        let sender = tempfile::tempdir_in(&transfer)?;
+        let exported = Command::new(&cli)
+            .current_dir(&sender)
+            .args(["export", "creative-studio"])
+            .output()?;
+        assert!(exported.status.success(), "{exported:?}");
+        assert_eq!(fs::read_dir(&sender)?.count(), 1);
+
+        // Move just the template out, then remove the sender before importing.
+        let filename = "workspace-creative-studio.json";
+        let path = transfer.path().join(filename);
+        fs::rename(sender.path().join(filename), &path)?;
+        sender.close()?;
+        let template = BundledTemplate::CreativeStudio.template();
+        let bytes = fs::read(&path)?;
+        assert_eq!(bytes, template.export_json()?);
+        let recipient = tempfile::tempdir_in(&transfer)?;
+        let import = || {
+            let mut cmd = Command::new(&cli);
+            cmd.current_dir(&recipient)
+                .arg("import")
+                .arg(&path)
+                .arg("--review-apps");
+            cmd
+        };
+
+        let mut previous_id = None;
+        for (answers, enabled, declined) in [
+            ("apply\nenable\ndecline\n", "PixelBoard", "Checklist"),
+            ("apply\r\ndecline\r\nenable\r\n", "Checklist", "PixelBoard"),
+        ] {
+            assert_eq!(fs::read_dir(&recipient)?.count(), 0);
+            let mut child = import()
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?;
+            child.stdin.take().unwrap().write_all(answers.as_bytes())?;
+            let result = child.wait_with_output()?;
+            let review = std::str::from_utf8(&result.stderr)?;
+            assert!(result.status.success(), "{review}");
+            assert!(review.contains(&format!("Edited {enabled} locally")));
+            assert!(review.contains(&format!("Skipped {declined}")));
+            assert!(!review.contains(&format!("Edited {declined} locally")));
+            let manifest: WorkspaceManifest = serde_json::from_slice(&result.stdout)?;
+            assert_eq!(manifest.revision().get(), 1);
+            assert_eq!(manifest.template(), template);
+            assert_ne!(Some(manifest.id()), previous_id);
+            previous_id = Some(manifest.id());
+            assert_eq!(fs::read(&path)?, bytes);
+        }
+
+        for (level, field, value) in [
+            ("", "preset", serde_json::json!("friends")),
+            (
+                "/shared",
+                "board",
+                serde_json::json!({"x": -20, "y": 0, "width": 640, "height": 480}),
+            ),
+            ("/shared/layout", "checklist", serde_json::Value::Null),
+        ] {
+            let mut mixed: serde_json::Value = serde_json::from_slice(&bytes)?;
+            mixed.pointer_mut(level).unwrap()[field] = value;
+            fs::write(&path, serde_json::to_vec(&mixed)?)?;
+            let rejected = import().output()?;
+            assert!(!rejected.status.success());
+            assert!(rejected.stdout.is_empty());
+            assert_eq!(
+                std::str::from_utf8(&rejected.stderr)?.trim(),
+                "invalid workspace template"
+            );
+        }
+        assert_eq!(fs::read_dir(&recipient)?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn app_review_requires_both_answers_before_printing_a_manifest() -> Result<()> {
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
+        let filename = "workspace-creative-studio.json";
+        let path = dir.path().join(filename);
+        let template = BundledTemplate::CreativeStudio.template();
+        publish_template(dir.path(), filename, &template)?;
+        for answers in ["apply\n", "apply\nenable\n", "apply\ndecline\nyes\n"] {
+            let mut output = Vec::new();
+            let error = review_import(&path, true, answers.as_bytes(), &mut output, io::sink())
+                .unwrap_err();
+            assert_eq!(error.to_string(), "missing or invalid app decision");
+            assert!(output.is_empty());
+        }
+        Ok(())
+    }
 
     #[test]
     fn demo_requires_a_separate_complete_decision_for_each_tool() {
@@ -326,7 +477,7 @@ mod tests {
         for answer in [b"\n".as_slice(), b"apply", b"apply now\n"] {
             let mut output = Vec::new();
             let mut review = Vec::new();
-            assert!(review_import(&path, answer, &mut output, &mut review).is_err());
+            assert!(review_import(&path, false, answer, &mut output, &mut review).is_err());
             assert!(output.is_empty());
             assert!(String::from_utf8(review).unwrap().contains("Review"));
         }
@@ -334,7 +485,7 @@ mod tests {
         let mut previous_id = None;
         for answer in [b"apply\n".as_slice(), b"apply\r\n"] {
             let mut output = Vec::new();
-            review_import(&path, answer, &mut output, io::sink()).unwrap();
+            review_import(&path, false, answer, &mut output, io::sink()).unwrap();
             let manifest: WorkspaceManifest = serde_json::from_slice(&output).unwrap();
             assert_eq!(manifest.revision().get(), 1);
             assert_eq!(manifest.template(), template);
