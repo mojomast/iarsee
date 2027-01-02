@@ -1,5 +1,6 @@
-//! Standalone demo view. Construct only from an explicit synthetic-mode entry
-//! point. All identities, endpoints, timestamps and samples are local fixtures.
+//! Two independent synthetic tests. Only the explicit loopback start action
+//! creates temporary identities or a listener. Neither test uses audio devices.
+mod loopback;
 use super::*;
 use iarsee_room_core::{
     DeviceId, InstanceId, MemberId, Room, RoomId,
@@ -29,6 +30,7 @@ const DEVICES: [Endpoint<'static>; 2] = [
 ];
 
 pub(crate) struct VoicePanel {
+    loopback: loopback::Lab,
     call: SyntheticCall,
     granted: bool,
     deafened: bool,
@@ -55,12 +57,19 @@ impl VoicePanel {
         let mut call = SyntheticCall::new(offer).expect("pending offer");
         call.controls(true, false, false);
         Self {
+            loopback: loopback::Lab::default(),
             call,
             granted: false,
             deafened: false,
             sequence: 0,
             error: None,
         }
+    }
+
+    /// Optional immediate close hook; releasing the panel also stops the pair.
+    pub(crate) fn cancel(&mut self) {
+        self.loopback.stop();
+        self.call.disconnect();
     }
 
     // Four deadlines per click: repair a reordered pair and lose the last frame.
@@ -125,6 +134,12 @@ impl VoicePanel {
     }
 }
 
+impl Drop for VoicePanel {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
 impl Render for VoicePanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         use self::Command::*;
@@ -163,8 +178,15 @@ impl Render for VoicePanel {
             .flex_col()
             .p_3()
             .gap_2()
-            .child(format!("Synthetic voice · {phase:?}"))
-            .child("Local simulation only. No microphone, speakers or network.")
+            .child(self.loopback_view(cx))
+            .child(
+                div()
+                    .border_t_1()
+                    .border_color(rgb(0x78869a))
+                    .pt_3()
+                    .child(format!("Manual jitter demo · {phase:?}")),
+            )
+            .child("Step through simulated packet loss and reordering without a connection.")
             .child(format!(
                 "Played {} · Lost {} · Reordered {} · Peak jitter {} µs",
                 stats.played, stats.concealed, stats.reordered, stats.timing.peak_jitter_us
