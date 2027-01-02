@@ -1,7 +1,7 @@
 use iarsee_sdk::shared::{
-    Delivery, Effect, Error, Gap, Grant, Participant, Permission, Replica, Scope, SharedApp,
-    Status, VERSION,
-    poll::{Choice::*, MAX_VOTERS, Poll},
+    DeferredSnapshot, Delivery, Effect, Error, Gap, Grant, Participant, Permission, Replica, Scope,
+    SharedApp, Status, VERSION,
+    poll::{Choice, Choice::*, MAX_VOTERS, Poll},
 };
 
 fn writer(id: u8) -> Grant {
@@ -21,6 +21,207 @@ fn writer(id: u8) -> Grant {
 
 fn open(local: Grant) -> Replica<Poll> {
     Replica::open(VERSION, local, 0).unwrap()
+}
+
+// The host keeps the authenticated sender separately from each proposed effect.
+// Replays keep the original revision but look up the sender's grant again.
+struct Simulation {
+    grants: [Grant; 3],
+    peers: [Replica<Poll>; 3],
+    log: Vec<(usize, Effect<Option<Choice>>)>,
+    state: Poll,
+}
+
+impl Simulation {
+    fn new(instance: u8, ids: [u8; 3]) -> Self {
+        let grants = ids.map(|id| {
+            let mut grant = writer(id);
+            grant.participant.scope.instance = [instance; 32];
+            grant
+        });
+        Self {
+            grants,
+            peers: grants.map(open),
+            log: Vec::new(),
+            state: Poll::default(),
+        }
+    }
+
+    fn commit(&mut self, sender: usize, choice: Choice, recipients: &[usize]) {
+        let effect = self.peers[sender].propose(Some(choice)).unwrap();
+        let grant = self.grants[sender];
+        let scope = self.grants[0].participant.scope;
+        effect.authorize(scope, grant.participant, grant).unwrap();
+        self.state = self
+            .state
+            .transition(grant.participant, &effect.operation)
+            .unwrap();
+        self.log.push((sender, effect));
+        for &peer in recipients {
+            assert_eq!(self.deliver(self.log.len(), peer), Ok(Delivery::Applied));
+        }
+    }
+
+    fn deliver(&mut self, revision: usize, peer: usize) -> Result<Delivery, Error> {
+        let (sender, effect) = &self.log[revision - 1];
+        let grant = self.grants[*sender];
+        self.peers[peer].receive(revision as u64, effect, grant.participant, grant)
+    }
+
+    fn schedule(&self, sender: usize, peer: usize) -> DeferredSnapshot<Poll> {
+        self.peers[sender]
+            .defer_snapshot(self.grants[peer])
+            .unwrap()
+    }
+
+    fn recover(
+        &mut self,
+        sender: usize,
+        peer: usize,
+        transfer: DeferredSnapshot<Poll>,
+    ) -> Result<(), Error> {
+        let current = self.grants[sender];
+        self.peers[peer].recover_checked(transfer, current.participant, current, self.grants[peer])
+    }
+
+    fn revoke(&mut self, peer: usize) {
+        self.peers[peer].revoke();
+        self.grants[peer].generation += 1;
+        self.grants[peer].permission = Permission::Revoked;
+    }
+
+    fn reapprove(&mut self, peer: usize) {
+        self.grants[peer].generation += 1;
+        self.grants[peer].permission = Permission::Write;
+        self.peers[peer] =
+            Replica::open(VERSION, self.grants[peer], self.log.len() as u64).unwrap();
+    }
+
+    fn assert_converged(&self) {
+        for peer in &self.peers {
+            assert_eq!(peer.status(), Status::Live);
+            assert_eq!(peer.revision(), self.log.len() as u64);
+            assert_eq!(peer.state(), Ok(&self.state));
+        }
+    }
+}
+
+#[test]
+fn expired_writer_history_requires_a_fresh_checkpoint_then_tail_replay() {
+    let [alice, bob, charlie] = [0, 1, 2];
+    let mut sim = Simulation::new(2, [1, 2, 3]);
+    sim.commit(bob, Morning, &[alice, bob, charlie]);
+    let prefix = sim.state.clone();
+    sim.commit(alice, Afternoon, &[alice, bob]);
+    let old_producer = sim.schedule(alice, charlie);
+    sim.commit(bob, Afternoon, &[alice, bob]);
+    let gap = Gap {
+        first: 2,
+        through: 3,
+    };
+    assert_eq!(sim.deliver(3, charlie), Ok(Delivery::Gap(gap)));
+
+    sim.revoke(alice);
+    assert_eq!(sim.deliver(2, charlie), Err(Error::Unauthorized));
+    let old_recipient = sim.schedule(bob, charlie);
+    sim.reapprove(alice);
+    assert_eq!(sim.deliver(2, charlie), Err(Error::StaleGrant));
+    assert_eq!(
+        sim.recover(alice, charlie, old_producer),
+        Err(Error::StaleGrant)
+    );
+    assert_eq!(sim.peers[charlie].status(), Status::CatchingUp(gap));
+    assert_eq!(sim.peers[charlie].state(), Ok(&prefix));
+
+    // Bob still has the committed vote that even Alice cannot replay now.
+    assert_eq!(sim.deliver(1, alice), Ok(Delivery::Applied));
+    assert_eq!(sim.deliver(2, alice), Err(Error::StaleGrant));
+    sim.recover(bob, alice, sim.schedule(bob, alice)).unwrap();
+    assert_eq!(sim.peers[alice].state(), Ok(&sim.state));
+
+    sim.revoke(charlie);
+    sim.reapprove(charlie);
+    assert_eq!(sim.deliver(1, charlie), Ok(Delivery::Applied));
+    assert_eq!(
+        sim.recover(bob, charlie, old_recipient),
+        Err(Error::StaleGrant)
+    );
+    assert_eq!(sim.peers[charlie].status(), Status::CatchingUp(gap));
+    assert_eq!(sim.peers[charlie].state(), Ok(&prefix));
+
+    // The head advances while the newly approved writer's transfer is in flight.
+    let fresh = sim.schedule(alice, charlie);
+    sim.commit(alice, Morning, &[alice, bob]);
+    let ahead = sim.schedule(alice, charlie);
+    assert_eq!(
+        sim.recover(alice, charlie, ahead),
+        Err(Error::InvalidRevision)
+    );
+    assert_eq!(sim.peers[charlie].status(), Status::CatchingUp(gap));
+    assert_eq!(sim.peers[charlie].state(), Ok(&prefix));
+    assert_eq!(
+        sim.deliver(4, charlie),
+        Ok(Delivery::Gap(Gap { through: 4, ..gap }))
+    );
+    sim.recover(alice, charlie, fresh).unwrap();
+    assert_eq!(sim.peers[charlie].state().unwrap().tally(), (0, 2));
+    assert_eq!(
+        sim.peers[charlie].status(),
+        Status::CatchingUp(Gap {
+            first: 4,
+            through: 4
+        })
+    );
+    assert_eq!(sim.peers[charlie].propose(None), Err(Error::CatchingUp));
+    assert_eq!(sim.deliver(4, charlie), Ok(Delivery::Applied));
+    sim.commit(charlie, Morning, &[alice, bob, charlie]);
+    assert_eq!(sim.state.tally(), (2, 1));
+    sim.assert_converged();
+}
+
+#[test]
+fn late_traffic_from_replaced_instance_cannot_fill_or_extend_the_new_gap() {
+    let [alice, bob, charlie] = [0, 1, 2];
+    let mut old = Simulation::new(2, [1, 2, 3]);
+    old.commit(alice, Afternoon, &[alice, bob]);
+    old.commit(bob, Afternoon, &[alice, bob]);
+    let late = old.schedule(bob, charlie);
+    old.commit(alice, Morning, &[alice, bob]);
+    old.commit(bob, Morning, &[alice, bob]);
+    old.revoke(charlie);
+
+    let mut new = Simulation::new(3, [4, 5, 6]);
+    new.commit(alice, Morning, &[alice, bob, charlie]);
+    let prefix = new.state.clone();
+    new.commit(bob, Morning, &[alice, bob]);
+    let valid = new.schedule(bob, charlie);
+    new.commit(alice, Afternoon, &[alice, bob]);
+    let gap = Gap {
+        first: 2,
+        through: 3,
+    };
+    assert_eq!(new.deliver(3, charlie), Ok(Delivery::Gap(gap)));
+
+    // Both checkpoints are at revision 2. Only the replacement's is eligible.
+    let producer = old.grants[bob];
+    let target = &mut new.peers[charlie];
+    assert_eq!(
+        target.recover_checked(late, producer.participant, producer, new.grants[charlie]),
+        Err(Error::WrongScope)
+    );
+    for revision in [2, 4] {
+        let (sender, effect) = &old.log[revision - 1];
+        let grant = old.grants[*sender];
+        assert_eq!(
+            target.receive(revision as u64, effect, grant.participant, grant),
+            Err(Error::WrongScope)
+        );
+    }
+    assert_eq!(target.state(), Ok(&prefix));
+    assert_eq!(target.status(), Status::CatchingUp(gap));
+    new.recover(bob, charlie, valid).unwrap();
+    assert_eq!(new.deliver(3, charlie), Ok(Delivery::Applied));
+    new.assert_converged();
 }
 
 #[test]
