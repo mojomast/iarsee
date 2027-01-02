@@ -223,3 +223,126 @@ fn full_dashboard_still_allows_independent_edits() -> Result<(), Error> {
     assert_eq!(state.rows[&actor(1)].count, 2);
     Ok(())
 }
+
+// C25.07 companion to the C24.18 aggregate task-count fixture. Each writer
+// reports one local batch of completions. Only increments enter the shared log.
+#[test]
+fn public_completion_counts_survive_replay_without_private_tasks() -> Result<(), Error> {
+    fn run(private_completions: usize) -> Result<Dashboard, Error> {
+        let alice = grant(3, Permission::Write);
+        let bob = grant(4, Permission::Write);
+        let reader = grant(5, Permission::Read);
+        let mut a = Replica::<Dashboard>::open(VERSION, alice, 0)?;
+        let mut b = Replica::<Dashboard>::open(VERSION, bob, 0)?;
+        let mut viewer = Replica::<Dashboard>::open(VERSION, reader, 0)?;
+
+        // Local synthetic (shareable, completed) flags. No task text, IDs or
+        // private batch sizes are needed by the dashboard or replaying reader.
+        let public_count = |tasks: &[(bool, bool)]| {
+            tasks
+                .iter()
+                .filter(|&&(shared, done)| shared && done)
+                .count()
+        };
+        let mut local = vec![(true, true), (true, false), (true, true)];
+        local.extend(vec![(false, true); private_completions]);
+        let counts = [
+            public_count(&local),
+            public_count(&[(false, true), (true, true)]),
+        ];
+        assert_eq!(counts, [2, 1]);
+
+        let mut log = Vec::new();
+        for (writer, source, count) in [(alice, &a, counts[0]), (bob, &b, counts[1])] {
+            for _ in 0..count {
+                log.push((writer, source.propose(Edit::Increment)?));
+            }
+        }
+        let mut committed = Dashboard::default();
+        for (index, (writer, effect)) in log.iter().enumerate() {
+            effect.authorize(SCOPE, writer.participant, *writer)?;
+            committed = committed.transition(writer.participant, &effect.operation)?;
+            let revision = index as u64 + 1;
+            for peer in [&mut a, &mut b] {
+                assert_eq!(
+                    peer.receive(revision, effect, writer.participant, *writer)?,
+                    Delivery::Applied
+                );
+            }
+            if revision == 1 {
+                viewer.receive(revision, effect, writer.participant, *writer)?;
+                viewer.disconnect();
+            }
+        }
+
+        let head = a.revision();
+        assert_eq!(head, 3);
+        viewer.reconnect(reader, head)?;
+        for (revision, expected) in [
+            (2, Delivery::Applied),
+            (3, Delivery::Applied),
+            (2, Delivery::Duplicate),
+        ] {
+            let (writer, effect) = &log[revision as usize - 1];
+            assert_eq!(
+                viewer.receive(revision, effect, writer.participant, *writer)?,
+                expected
+            );
+        }
+        assert_eq!(viewer.propose(Edit::Increment), Err(Error::Unauthorized));
+        for peer in [&a, &b, &viewer] {
+            assert_eq!(peer.state()?, &committed);
+            assert_eq!(peer.revision(), head);
+        }
+
+        let pending = b.propose(Edit::Increment)?;
+        b.revoke();
+        let revoked = Grant {
+            generation: 2,
+            permission: Permission::Revoked,
+            ..bob
+        };
+        assert_eq!(
+            pending.authorize(SCOPE, bob.participant, revoked),
+            Err(Error::Unauthorized)
+        );
+        assert_eq!(b.state(), Err(Error::Revoked));
+
+        // Regrant requires a fresh replica. Neither an old committed entry
+        // nor a queued increment can be replayed under the new generation.
+        let renewed = Grant {
+            generation: 3,
+            ..bob
+        };
+        let mut replacement = Replica::<Dashboard>::open(VERSION, renewed, head)?;
+        assert_eq!(
+            replacement.receive(head, &log[2].1, bob.participant, renewed),
+            Err(Error::StaleGrant)
+        );
+        assert_eq!(replacement.revision(), 0);
+        assert_eq!(replacement.state()?, &Dashboard::default());
+        replacement.recover_checked(
+            a.defer_snapshot(renewed)?,
+            alice.participant,
+            alice,
+            renewed,
+        )?;
+        for peer in [&mut a, &mut replacement, &mut viewer] {
+            assert_eq!(
+                peer.receive(head + 1, &pending, bob.participant, renewed),
+                Err(Error::StaleGrant)
+            );
+            assert_eq!(peer.status(), Status::Live);
+            assert_eq!(peer.revision(), head);
+            assert_eq!(peer.state()?, &committed);
+        }
+        assert_eq!(committed.rows.len(), 2);
+        assert_eq!(committed.rows[&alice.participant].count, 2);
+        assert_eq!(committed.rows[&bob.participant].count, 1);
+        assert!(committed.rows.values().all(|row| row.note.is_empty()));
+        Ok(committed)
+    }
+
+    assert_eq!(run(0)?, run(7)?);
+    Ok(())
+}
