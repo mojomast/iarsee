@@ -520,6 +520,39 @@ mod tests {
     }
 
     #[test]
+    fn search_tracks_edits_and_late_approvals_across_membership_changes() {
+        let mut list = populated();
+        let mut who = access(&[GRANT]);
+        let id = list.search(&who, "private").unwrap()[0].id;
+        list.apply(&who, id, Edit::Rename("archive")).unwrap();
+        assert!(list.search(&who, "private").unwrap().is_empty());
+
+        let hit = list.search(&who, "archive").unwrap()[0];
+        let pending = list.review(&who, hit.id, Edit::Remove).unwrap();
+        who.host.as_mut().unwrap().state = Membership::Removed;
+        assert!(list.search(&who, "archive").unwrap().is_empty());
+
+        let renewed = [ChannelGrant {
+            generation: 8,
+            ..GRANT
+        }];
+        let mut current = access(&renewed);
+        current.host.as_mut().unwrap().generation = 8;
+        assert_eq!(list.confirm(&current, pending), Err(Error::Unauthorized));
+        let restored = list.search(&current, "archive").unwrap()[0];
+        assert!(restored.id == id);
+        let late = list
+            .review(&current, restored.id, Edit::Rename("private"))
+            .unwrap();
+        let remove = list.review(&current, restored.id, Edit::Remove).unwrap();
+        list.confirm(&current, remove).unwrap();
+        assert_eq!(list.confirm(&current, late), Err(Error::Invalid));
+        for query in ["archive", "private"] {
+            assert!(list.search(&current, query).unwrap().is_empty());
+        }
+    }
+
+    #[test]
     fn invalid_edits_and_overflow_leave_directory_intact() {
         let mut list = populated();
         let who = access(&[GRANT]);
