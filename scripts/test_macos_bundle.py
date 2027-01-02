@@ -27,6 +27,25 @@ def lipo_result(output="x86_64 arm64\n", status=0, error=""):
     return subprocess.CompletedProcess(["lipo"], status, output, error)
 
 
+class ImageCreationTests(unittest.TestCase):
+    def test_only_busy_creation_retries_and_persistent_failures_propagate(self):
+        command = ["hdiutil", "create"]
+        busy = subprocess.CompletedProcess(command, 1, stderr="hdiutil: create failed - Resource busy\n")
+        success = subprocess.CompletedProcess(command, 0, stderr="")
+        failure = subprocess.CompletedProcess(command, 1, stderr="Permission denied\n")
+        build = checker["package"]["build_image"]
+        for results in ([busy, success], [busy] * 3, [failure]):
+            with self.subTest(results=results), patch("time.sleep") as wait, \
+                    patch("subprocess.run", side_effect=results) as run, redirect_stderr(StringIO()):
+                if results[-1] is success:
+                    build(command)
+                else:
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        build(command)
+                self.assertEqual(run.call_count, len(results))
+                self.assertEqual(wait.call_count, len(results) - 1)
+
+
 class MacBundleTests(unittest.TestCase):
     def setUp(self):
         self.lipo = self.enterContext(patch("subprocess.run", return_value=lipo_result()))
