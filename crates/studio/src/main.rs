@@ -1,6 +1,6 @@
 use iarsee_studio::{
-    bundled_project, decode, export, new_identity, Action, Control, Editor, Project, Session,
-    MAX_PACKAGE_BYTES,
+    bundled_project, decode, export, new_identity, Action, Attribution, Control, Editor, Project,
+    Session, MAX_PACKAGE_BYTES,
 };
 use std::{
     env,
@@ -86,6 +86,18 @@ fn safe_filename(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn show_view(heading: &str, session: &Session) {
+    let view = session.view();
+    println!("{heading}: {:?} ({})", view.title, view.accent);
+    for c in view.controls {
+        print!("  [{}] {:?}", c.id, c.label);
+        if !c.value.is_empty() {
+            print!(" | {:?}", c.value);
+        }
+        println!();
+    }
+}
+
 fn demo(project: &Project) -> Result<(), String> {
     let mut session = Session::new(project)?;
     for c in &project.controls {
@@ -105,57 +117,138 @@ fn demo(project: &Project) -> Result<(), String> {
             _ => {}
         }
     }
-    println!("Local synthetic run: {:#?}", session.view());
+    show_view("Local synthetic run", &session);
     Ok(())
 }
 
-fn interactive_studio(name: &str) -> Result<(), String> {
-    safe_filename(name)?;
+fn show_claim(a: &Attribution) {
+    println!(
+        "  {} r{} | author {:?} | license {:?} | source {:?}",
+        a.project, a.revision, a.author, a.license, a.source
+    );
+}
+
+// Static, with each untrusted label and option quoted separately. No Session.
+fn inspect(project: &Project) {
+    println!(
+        "Project {:?} | {} r{} | schema {} | accent {}",
+        project.title, project.id, project.revision, project.version, project.accent
+    );
+    if let Some(parent) = &project.parent {
+        println!(
+            "Immediate source: {} r{} (schema {})",
+            parent.id, parent.revision, parent.schema_version
+        );
+    }
+    println!("Attribution (unverified claims, oldest first):");
+    for claim in &project.lineage {
+        show_claim(claim);
+    }
+    println!("Static preview:");
+    for control in &project.controls {
+        match control {
+            Control::Text { id, label } => println!("  Text [{id}] {label:?}"),
+            Control::Counter { id, label, step } => {
+                println!("  Counter [{id}] {label:?} | starts at 0, step +{step}")
+            }
+            Control::Poll { id, label, options } => {
+                println!("  Poll [{id}] {label:?} | one choice per participant");
+                for (index, option) in options.iter().enumerate() {
+                    println!("    {}. {option:?}", index + 1);
+                }
+            }
+        }
+    }
+    println!("Inert data. No code, grants, network access or session state imported.");
+    println!("Verify source and license terms independently before reuse.");
+}
+
+fn starter() -> Result<Option<Editor>, String> {
     let source = bundled_project();
-    println!("Only the bundled starter is editable; imported packages cannot be remixed.");
-    println!("Bundled editable source (declarative data): {source:#?}");
-    println!("Source and license are claims in the bundled data, not proof of provenance or publisher trust. Verify license terms before reuse.");
+    println!("Bundled starter:");
+    inspect(&source);
     if !consent("Have you reviewed and accepted these source/license claims for this local remix? Type yes: ")? {
         println!("Cancelled; no package exported.");
-        return Ok(());
+        return Ok(None);
     }
-    let mut editor = Editor::remix(
+    Editor::remix(
         &source,
         "Local creator",
         "bundled:community-poll-v1",
         "CC0-1.0",
-    )?;
+    )
+    .map(Some)
+}
+
+fn edit_package(input: &str, name: &str) -> Result<(), String> {
+    safe_filename(input)?;
+    safe_filename(name)?;
+    let source = read_package(input)?;
+    inspect(&source);
+    let editor = Editor::reviewed_remix(&source, "Local creator", |claim| {
+        show_claim(claim);
+        consent("Independently checked this source and accepted its terms for remix? Type yes: ")
+    })?;
+    edit(editor, name)
+}
+
+fn edit(mut editor: Editor, name: &str) -> Result<(), String> {
     println!(
         "New project id: {}; attribution author claim: Local creator.",
         editor.project().id
     );
+    println!("Commands: inspect, appearance, label <id>, step <id>, title [id], options [id], preview, demo, license, export, quit.");
     loop {
-        match prompt("Choose title, options, preview, demo, export, or quit: ")?.as_str() {
-            "title" => {
-                let title = prompt("Poll title: ")?;
-                match editor.set_poll_title("poll", &title) {
-                    Ok(()) => println!("Poll title updated."),
-                    Err(e) => println!("Not changed: {e}"),
-                }
+        let line = prompt("Studio> ")?;
+        let words: Vec<_> = line.split_whitespace().collect();
+        let result = match words.as_slice() {
+            ["inspect"] => {
+                inspect(editor.project());
+                continue;
             }
-            "options" => {
+            ["appearance"] => {
+                let title = prompt("Application title: ")?;
+                let accent = prompt("Accent (#RRGGBB): ")?;
+                editor.set_appearance(&title, &accent)
+            }
+            ["label", id] => editor.set_label(id, &prompt("Control label: ")?),
+            ["step", id] => match prompt("Counter step (1-100): ")?.parse() {
+                Ok(step) => editor.set_counter_step(id, step),
+                Err(_) => Err("expected an integer".into()),
+            },
+            ["title"] | ["title", _] => {
+                let title = prompt("Poll title: ")?;
+                editor.set_poll_title(words.get(1).unwrap_or(&"poll"), &title)
+            }
+            ["options"] | ["options", _] => {
                 println!("Enter 2-8 options separated by | (no | inside an option).");
                 let input = prompt("Options: ")?;
                 let options = input.split('|').map(|s| s.trim().to_string()).collect();
-                match editor.set_poll_options("poll", options) {
-                    Ok(()) => println!("Poll options updated."),
-                    Err(e) => println!("Not changed: {e}"),
-                }
+                editor.set_poll_options(words.get(1).unwrap_or(&"poll"), options)
             }
-            "preview" => println!("Clean isolated preview: {:#?}", editor.preview()?.view()),
-            "demo" => {
+            ["license"] => {
+                println!("Only offer your own contribution under CC0 if you have the rights and understand the terms. This permits further remixing.");
+                if prompt("Type CC0-1.0 to set the claim, anything else to cancel: ")? == "CC0-1.0"
+                {
+                    editor.offer_cc0();
+                    println!("New contribution marked CC0-1.0.");
+                }
+                continue;
+            }
+            ["preview"] => {
+                show_view("Clean isolated preview", &editor.preview()?);
+                continue;
+            }
+            ["demo"] => {
                 if consent("Run a fresh local demo with synthetic participants? Type yes: ")? {
                     demo(editor.project())?;
                 } else {
                     println!("Demo cancelled.");
                 }
+                continue;
             }
-            "export" => {
+            ["export"] => {
+                inspect(editor.project());
                 if consent("Export inert data as a new file in the current directory? Type yes: ")?
                 {
                     let data = export(editor.project())?;
@@ -164,23 +257,28 @@ fn interactive_studio(name: &str) -> Result<(), String> {
                     return Ok(());
                 }
                 println!("Export cancelled.");
+                continue;
             }
-            "quit" => {
+            ["quit"] => {
                 println!("Exited without exporting.");
                 return Ok(());
             }
-            _ => println!("Unknown choice."),
+            _ => {
+                println!("Unknown choice.");
+                continue;
+            }
+        };
+        match result {
+            Ok(()) => println!("Project updated."),
+            Err(e) => println!("Not changed: {e}"),
         }
     }
 }
 
 fn interactive_receive(name: &str) -> Result<(), String> {
-    safe_filename(name)?;
     let project = read_package(name)?;
-    println!("Validated inert package; all source, author, license, and attribution fields are unverified claims:");
-    println!("{project:#?}");
-    println!("Review claims and license terms independently. No publisher trust, grants, paths, or state are imported.");
-    if consent("Run a clean local synthetic session? Type yes: ")? {
+    inspect(&project);
+    if consent("Reviewed this project and ready for a clean local synthetic session? Type yes: ")? {
         demo(&project)?;
     } else {
         println!("No session run.");
@@ -188,7 +286,13 @@ fn interactive_receive(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn read_package(path: &str) -> Result<iarsee_studio::Project, String> {
+fn read_package(path: &str) -> Result<Project, String> {
+    if !fs::symlink_metadata(path)
+        .map_err(|e| e.to_string())?
+        .is_file()
+    {
+        return Err("expected a regular project file".into());
+    }
     let mut bytes = Vec::new();
     File::open(path)
         .map_err(|e| e.to_string())?
@@ -200,22 +304,26 @@ fn read_package(path: &str) -> Result<iarsee_studio::Project, String> {
 fn run() -> Result<(), String> {
     let args: Vec<_> = env::args().skip(1).collect();
     match args.as_slice() {
-        [command, name] if command == "studio" => interactive_studio(name)?,
-        [command, name] if command == "receive" => interactive_receive(name)?,
-        [command, path] if command == "remix" => {
-            let source = bundled_project();
-            println!("Only the bundled starter is editable; imported packages cannot be remixed.");
-            println!("Bundled source and license claims (unverified): {source:#?}");
-            if !consent("Have you reviewed and accepted these source/license claims? Type yes: ")? {
-                println!("Cancelled; no package exported.");
-                return Ok(());
+        [command, name] if command == "studio" => {
+            safe_filename(name)?;
+            if let Some(editor) = starter()? {
+                edit(editor, name)?;
             }
-            let mut editor = Editor::remix(
-                &source,
-                "Local creator",
-                "bundled:community-poll-v1",
-                "CC0-1.0",
-            )?;
+        }
+        [command, input, name] if command == "edit" => edit_package(input, name)?,
+        [command] if command == "inspect" => inspect(&bundled_project()),
+        [command, name] if command == "inspect" => {
+            safe_filename(name)?;
+            inspect(&read_package(name)?);
+        }
+        [command, name] if command == "receive" => {
+            safe_filename(name)?;
+            interactive_receive(name)?;
+        }
+        [command, path] if command == "remix" => {
+            let Some(mut editor) = starter()? else {
+                return Ok(());
+            };
             editor.set_appearance("Our community poll", "#7744AA")?;
             editor.set_counter_step("counter", 2)?;
             editor.set_poll_options("poll", vec!["Music".into(), "Books".into()])?;
@@ -225,23 +333,15 @@ fn run() -> Result<(), String> {
                 participant: "alice".into(),
                 option: 0,
             })?;
-            println!("Isolated preview: {:#?}", preview.view());
+            show_view("Isolated preview", &preview);
             let data = export(editor.project())?;
             publish(Path::new(path), &data)?;
             println!("Exported inert package to {path}");
         }
-        [command, path] if command == "review" => {
-            let project = read_package(path)?;
-            println!("Validated inert package; attribution is unverified:");
-            println!("{project:#?}");
-            println!("No code, permissions, paths, or network access are imported. Run explicitly with: iarsee-studio run <package>");
-        }
-        [command, path] if command == "run" => {
-            let project = read_package(path)?;
-            demo(&project)?;
-        }
+        [command, path] if command == "review" => inspect(&read_package(path)?),
+        [command, path] if command == "run" => interactive_receive(path)?,
         _ => {
-            return Err("usage: iarsee-studio studio <new-filename.json> | receive <filename.json> | remix <new-file> | review <file> | run <file>".into())
+            return Err("usage: iarsee-studio inspect [file.json] | studio <new.json> | edit <source.json> <new.json> | receive <file.json> | remix <new-file> | review <file> | run <file>".into())
         }
     }
     Ok(())

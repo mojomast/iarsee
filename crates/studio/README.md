@@ -10,30 +10,65 @@ authorship, license grant, or publisher identity.
 
 ## Offline remix and recipient journey
 
-From this directory, using installed Rust and cached dependencies, create a
-package in the current directory:
+From this directory with Rust and cached dependencies, run a self-contained
+demo using the real CLI in two fresh directories under `target/cli-tests`:
 
 ```text
-cargo run --offline -j 1 -- studio my-poll.json
+cargo test --offline --locked -j1 --test cli offline_remix_walkthrough -- --nocapture
+```
+
+The demo uses synthetic answers for a book club. It inspects the first project,
+checks that skipping either review blocks editing, changes the meeting options,
+then copies the remix back for an independent review. Expect `Friday: 0,
+Saturday: 0` in the clean preview and one vote each in the simulation.
+
+To try it yourself, inspect the bundled starter and open a new local copy:
+
+```text
+cargo run --offline --locked -j1 -- inspect
+cargo run --offline --locked -j1 -- studio my-poll.json
 ```
 
 Read the printed source and license claims. Enter `yes` to accept them for this
 local remix. At the menu, choose `title` and enter a poll question, then choose
-`options` and enter, for example, `Cats | Dogs`. Choose `preview` to see a
+`options` and enter, for example, `Cats | Dogs`. Use `appearance` for the app
+title and accent, `label hello` for the welcome text and `step counter` for
+the increment (1–100). `inspect` shows the controls and their IDs. For other
+projects, use `label <id>`, `step <id>`, `title <id>` and `options <id>`; the
+two poll commands default to ID `poll`. Choose `preview` to see a
 fresh empty session, `demo` and `yes` for a fresh synthetic run, and `preview`
-again to see that demo state did not persist. Choose `export` and `yes` to
-write an inert package; `quit` exits without export. Invalid edits leave the
-previous project unchanged. Each remix receives a new identity using 128 bits
+again to see that demo state did not persist. Invalid edits leave the previous
+project unchanged.
+
+The new author claim is `Local creator` and the license defaults to
+`Unspecified`. This allows inspection and local simulation but blocks further
+editing from the file. **Only if you own the rights and intend to dedicate
+your contribution under CC0**, choose `license` and type `CC0-1.0` before
+export. This sets a claim for the new contribution alone. Choose `export`,
+review the finished project, then type `yes` to write an inert package;
+`quit` exits without export.
+
+```text
+cargo run --offline --locked -j1 -- inspect my-poll.json
+cargo run --offline --locked -j1 -- edit my-poll.json another-poll.json
+```
+
+`inspect` validates and displays the controls, behavior and attribution without
+starting a session or prompting for consent. `edit` makes a fresh local copy
+only after separate `yes` answers for **every** source and license in the
+displayed snapshot. Verify the claims independently first. The prototype
+supports only `CC0-1.0` for reuse. An unsupported license anywhere in the
+chain, a conflicting bundled starter claim, a declined review or end of input
+stops the remix. `Editor::remix` still checks the exact bundled starter;
+`Editor::reviewed_remix` provides the separate per-claim review for files.
+
+Each remix receives a new identity using 128 bits
 from the OS secure random source (collisions are possible but extremely
-unlikely); random-source failure aborts. The author claim is `Local creator`;
-the appended remix license is `Unspecified`, not a grant. The UI only edits the
-exact bundled starter, never imported packages. The library also rejects any
-source other than the exact bundled starter, including remixes with unreviewed
-additional license claims. A user must review and explicitly accept the
-displayed claims; matching them does not authenticate them or review their
-legal terms. The original attribution is preserved verbatim. Each remix records
-the immediate source identity, project revision and schema version separately,
-and appends attribution for the new identity and its revision.
+unlikely); random-source failure aborts. It records the immediate source ID,
+revision and schema version and appends one attribution to the unchanged chain.
+Validation requires distinct project IDs, the current ID and revision last,
+and the immediate source ID and revision immediately before it for remixes.
+The chain has room for 16 contributions including the original.
 
 To simulate a recipient on Windows PowerShell, from the crate directory use a
 new directory and copy the package without overwriting. These commands assume
@@ -50,7 +85,7 @@ Pop-Location
 Use another new directory if `target/recipient` already exists. The recipient
 sees the validated package and its **unverified** claims
 before being asked to type `yes` for a fresh local synthetic run; any other
-answer declines. Nothing runs merely from review. Both interactive commands
+answer declines. Nothing runs merely from review. `inspect`, `studio`, `edit` and `receive`
 accept only simple `.json` filenames in their current directory, never paths.
 Export writes and syncs a same-directory temporary file, then publishes it with
 a no-overwrite hard link. A write or link failure cannot expose a partial
@@ -63,9 +98,10 @@ fields are exported as plain text.
 
 The older scripted `remix <new-file>`, `review <file>`, and `run <file>`
 commands remain available; unlike the interactive commands, they accept paths.
-`remix` asks for source/license review before exporting a fixed demonstration
-and `run` explicitly starts a synthetic
-session. No network or AI provider is used.
+`remix` asks for source/license review before exporting a fixed demonstration.
+`review` shows the static inspection. **`run` now requires fresh confirmation**
+just like `receive`; neither remembers any previous acceptance. Both simulate
+the reviewed in-memory snapshot. No network or AI provider is used.
 
 The library exposes `Project`, `Control`, `Editor`, `Session`, `View`, `Action`,
 `decode`, `export`, `check_source`, `new_identity`, and an optional provider-independent

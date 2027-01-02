@@ -1,6 +1,6 @@
 //! Bounded, inert project descriptions and an offline synthetic simulator.
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[cfg(test)]
 mod tests;
@@ -8,6 +8,7 @@ mod tests;
 pub const MAX_PACKAGE_BYTES: usize = 32 * 1024;
 const MAX_TEXT: usize = 160;
 const MAX_CONTROLS: usize = 12;
+const MAX_LINEAGE: usize = 16;
 const MAX_ACTIONS: usize = 100;
 const MAX_COUNT: i32 = 10_000;
 
@@ -103,22 +104,33 @@ impl Project {
         {
             return Err("accent must be #RRGGBB".into());
         }
-        if self.lineage.is_empty() || self.lineage.len() > 16 {
+        if self.lineage.is_empty() || self.lineage.len() > MAX_LINEAGE {
             return Err("attribution lineage required (maximum 16)".into());
         }
+        let mut ancestors = BTreeSet::new();
         for a in &self.lineage {
             if a.revision == 0
-                || ![&a.project, &a.author, &a.license, &a.source]
-                    .iter()
-                    .all(|s| text(s))
+                || !identifier(&a.project)
+                || !ancestors.insert(&a.project)
+                || ![&a.author, &a.license, &a.source].iter().all(|s| text(s))
             {
                 return Err("invalid attribution".into());
             }
         }
+        let mut newest = self.lineage.iter().rev();
+        let current = newest.next().expect("nonempty lineage");
+        if current.project != self.id || current.revision != self.revision {
+            return Err("attribution does not match project identity and revision".into());
+        }
+        match (newest.next(), &self.parent) {
+            (None, None) => {}
+            (Some(a), Some(p)) if a.project == p.id && a.revision == p.revision => {}
+            _ => return Err("attribution does not match immediate source".into()),
+        }
         if self.controls.is_empty() || self.controls.len() > MAX_CONTROLS {
             return Err("invalid control count".into());
         }
-        let mut ids = std::collections::BTreeSet::new();
+        let mut ids = BTreeSet::new();
         for c in &self.controls {
             if !identifier(c.id()) || !text(c.label()) || !ids.insert(c.id()) {
                 return Err("invalid or duplicate control".into());
@@ -128,7 +140,7 @@ impl Project {
                     return Err("invalid counter step".into())
                 }
                 Control::Poll { options, .. } => {
-                    let unique: std::collections::BTreeSet<_> = options.iter().collect();
+                    let unique: BTreeSet<_> = options.iter().collect();
                     if !(2..=8).contains(&options.len())
                         || unique.len() != options.len()
                         || !options.iter().all(|o| text(o))
@@ -147,7 +159,14 @@ pub fn decode(bytes: &[u8]) -> Result<Project, String> {
     if bytes.len() > MAX_PACKAGE_BYTES {
         return Err("package too large".into());
     }
-    let project: Project = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+    // Unknown field names and other parser diagnostics may contain terminal escapes.
+    let project: Project = serde_json::from_slice(bytes).map_err(|e| {
+        format!(
+            "invalid project at line {}, column {}",
+            e.line(),
+            e.column()
+        )
+    })?;
     project.validate()?;
     Ok(project)
 }
@@ -189,7 +208,7 @@ pub fn new_identity() -> Result<String, String> {
     Ok(id)
 }
 
-/// Only the exact bundled starter can be remixed; lineage is preserved.
+/// Each editing session creates a new project and preserves all source claims.
 pub struct Editor {
     project: Project,
 }
@@ -201,7 +220,39 @@ impl Editor {
         accepted_license: &str,
     ) -> Result<Self, String> {
         check_source(source, expected_source, accepted_license)?;
-        if !text(author) || source.lineage.len() >= 16 {
+        Self::fork(source, author)
+    }
+
+    /// Review every source claim on this exact snapshot. CC0 is the only
+    /// supported claim; the reviewer must independently verify the terms.
+    pub fn reviewed_remix(
+        source: &Project,
+        author: &str,
+        mut accept: impl FnMut(&Attribution) -> Result<bool, String>,
+    ) -> Result<Self, String> {
+        source.validate()?;
+        let starter = bundled_project();
+        let original = &starter.lineage[0];
+        for (i, a) in source.lineage.iter().enumerate() {
+            if (a.project == starter.id || a.source == original.source)
+                && (i != 0 || a != original || (source.id == starter.id && source != &starter))
+            {
+                return Err("conflicting bundled starter claim".into());
+            }
+        }
+        if source.lineage.iter().any(|a| a.license != "CC0-1.0") {
+            return Err("remix requires CC0-1.0 on every contribution".into());
+        }
+        for claim in &source.lineage {
+            if !accept(claim)? {
+                return Err("source review declined; no remix created".into());
+            }
+        }
+        Self::fork(source, author)
+    }
+
+    fn fork(source: &Project, author: &str) -> Result<Self, String> {
+        if !text(author) || source.lineage.len() >= MAX_LINEAGE {
             return Err("author or lineage invalid".into());
         }
         let new_id = new_identity()?;
@@ -220,16 +271,34 @@ impl Editor {
         });
         project.id = new_id;
         project.revision = 1;
-        project.validate()?;
+        export(&project)?;
         Ok(Self { project })
+    }
+    /// Only the new contribution can be offered for further remixing.
+    pub fn offer_cc0(&mut self) {
+        self.project.lineage.last_mut().unwrap().license = "CC0-1.0".into();
+    }
+    fn commit(&mut self, next: Project) -> Result<(), String> {
+        // A compact input near the size limit may not fit the exported format.
+        export(&next)?;
+        self.project = next;
+        Ok(())
     }
     pub fn set_appearance(&mut self, title: &str, accent: &str) -> Result<(), String> {
         let mut next = self.project.clone();
         next.title = title.into();
         next.accent = accent.into();
-        next.validate()?;
-        self.project = next;
-        Ok(())
+        self.commit(next)
+    }
+    pub fn set_label(&mut self, id: &str, value: &str) -> Result<(), String> {
+        let mut next = self.project.clone();
+        match next.controls.iter_mut().find(|c| c.id() == id) {
+            Some(Control::Text { label, .. })
+            | Some(Control::Counter { label, .. })
+            | Some(Control::Poll { label, .. }) => *label = value.into(),
+            None => return Err("control not found".into()),
+        }
+        self.commit(next)
     }
     pub fn set_counter_step(&mut self, id: &str, step: i32) -> Result<(), String> {
         let mut next = self.project.clone();
@@ -237,9 +306,7 @@ impl Editor {
             Some(Control::Counter { step: s, .. }) => *s = step,
             _ => return Err("counter not found".into()),
         }
-        next.validate()?;
-        self.project = next;
-        Ok(())
+        self.commit(next)
     }
     pub fn set_poll_options(&mut self, id: &str, options: Vec<String>) -> Result<(), String> {
         let mut next = self.project.clone();
@@ -247,9 +314,7 @@ impl Editor {
             Some(Control::Poll { options: o, .. }) => *o = options,
             _ => return Err("poll not found".into()),
         }
-        next.validate()?;
-        self.project = next;
-        Ok(())
+        self.commit(next)
     }
     pub fn set_poll_title(&mut self, id: &str, title: &str) -> Result<(), String> {
         let mut next = self.project.clone();
@@ -257,9 +322,7 @@ impl Editor {
             Some(Control::Poll { label, .. }) => *label = title.into(),
             _ => return Err("poll not found".into()),
         }
-        next.validate()?;
-        self.project = next;
-        Ok(())
+        self.commit(next)
     }
     pub fn project(&self) -> &Project {
         &self.project

@@ -3,21 +3,14 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
-    sync::atomic::{AtomicUsize, Ordering},
 };
-
-static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 fn directory() -> PathBuf {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("target")
         .join("cli-tests");
     fs::create_dir_all(&root).unwrap();
-    let dir = root.join(format!(
-        "{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
+    let dir = root.join(iarsee_studio::new_identity().unwrap());
     fs::create_dir(&dir).unwrap();
     dir
 }
@@ -78,6 +71,103 @@ fn edit_preview_demo_export_and_recipient_review() {
     let run = cli(&recipient, &["receive", "poll.json"], "yes\n");
     assert!(run.status.success());
     assert!(output(&run).contains("Cats: 1, Dogs: 1"));
+}
+
+#[test]
+fn offline_remix_walkthrough() {
+    let creator = directory();
+    let recipient = directory();
+    let start = cli(
+        &creator,
+        &["studio", "first.json"],
+        "yes\nappearance\nBook club\n#336633\nlabel hello\nWelcome!\nstep counter\n3\n\
+         title\nNext meeting?\noptions\nThursday | Sunday\nlicense\nCC0-1.0\nexport\nyes\n",
+    );
+    assert!(start.status.success(), "{start:?}");
+    let original = fs::read(creator.join("first.json")).unwrap();
+    let source = iarsee_studio::decode(&original).unwrap();
+    fs::write(recipient.join("first.json"), &original).unwrap();
+    let inspect = cli(&recipient, &["inspect", "first.json"], "");
+    let text = output(&inspect);
+    println!("{text}");
+    assert!(inspect.status.success());
+    for detail in [
+        "Book club",
+        "#336633",
+        "Welcome!",
+        "step +3",
+        "Next meeting?",
+        "2. \"Sunday\"",
+        "Immediate source: community-poll r1 (schema 2)",
+    ] {
+        assert!(text.contains(detail));
+    }
+    assert!(!text.contains("Local synthetic run:"));
+    let edit = ["edit", "first.json", "second.json"];
+    for refusal in ["no\n", "yes\nno\n", "yes\n"] {
+        let declined = cli(&recipient, &edit, refusal);
+        assert!(!declined.status.success());
+        assert!(!output(&declined).contains("New project id:"));
+        assert!(!recipient.join("second.json").exists());
+    }
+    let remix = cli(
+        &recipient,
+        &edit,
+        "yes\nyes\noptions poll\nFriday | Saturday\npreview\ndemo\nyes\nexport\nyes\n",
+    );
+    assert!(remix.status.success(), "{remix:?}");
+    println!("{}", output(&remix));
+    assert_eq!(fs::read(recipient.join("first.json")).unwrap(), original);
+    let bytes = fs::read(recipient.join("second.json")).unwrap();
+    let child = iarsee_studio::decode(&bytes).unwrap();
+    assert_ne!(child.id, source.id);
+    assert_eq!(child.parent.as_ref().unwrap().id, source.id);
+    assert_eq!(child.lineage[..2], source.lineage);
+    assert_eq!(child.lineage[2].license, "Unspecified");
+    assert_eq!(
+        iarsee_studio::Session::new(&child).unwrap().view().controls[2].value,
+        "Friday: 0, Saturday: 0"
+    );
+    fs::write(creator.join("second.json"), bytes).unwrap();
+    for command in ["run", "receive"] {
+        let declined = cli(&creator, &[command, "second.json"], "no\n");
+        assert!(declined.status.success());
+        assert!(output(&declined).contains("unverified claims"));
+        assert!(!output(&declined).contains("Local synthetic run:"));
+    }
+    let accepted = cli(&creator, &["receive", "second.json"], "yes\n");
+    println!("{}", output(&accepted));
+    assert!(accepted.status.success());
+    assert!(output(&accepted).contains("Friday: 1, Saturday: 1"));
+}
+
+#[test]
+fn edit_requires_explicit_license_and_rejects_executable_fields() {
+    let dir = directory();
+    let start = cli(
+        &dir,
+        &["studio", "source.json"],
+        "yes\nlicense\nyes\nexport\nyes\n",
+    );
+    assert!(start.status.success());
+    let args = ["edit", "source.json", "copy.json"];
+    let blocked = cli(&dir, &args, "yes\nyes\nexport\nyes\n");
+    assert!(!blocked.status.success());
+    assert!(String::from_utf8_lossy(&blocked.stderr).contains("requires CC0"));
+    let mut invalid = serde_json::to_value(iarsee_studio::bundled_project()).unwrap();
+    invalid["controls"][0]["script\u{1b}"] = "run".into();
+    fs::write(dir.join("source.json"), invalid.to_string()).unwrap();
+    for command in [
+        &args[..],
+        &["inspect", "source.json"],
+        &["run", "source.json"],
+    ] {
+        let result = cli(&dir, command, "yes\n");
+        assert!(!result.status.success());
+        assert!(result.stdout.is_empty());
+        assert!(!result.stderr.contains(&0x1b));
+    }
+    assert!(!dir.join("copy.json").exists());
 }
 
 #[test]

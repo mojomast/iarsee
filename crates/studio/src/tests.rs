@@ -77,6 +77,62 @@ fn remix_preserves_origin_and_preview_is_isolated() {
 }
 
 #[test]
+fn lineage_must_connect_the_immediate_source_and_current_revision() {
+    let source = bundled_project();
+    let editor = Editor::reviewed_remix(&source, "Kai", |_| Ok(true)).unwrap();
+    let project = editor.project();
+    let reject = |mutate: fn(&mut Project)| {
+        let mut invalid = project.clone();
+        mutate(&mut invalid);
+        assert!(decode(&serde_json::to_vec(&invalid).unwrap()).is_err());
+        assert!(Session::new(&invalid).is_err());
+    };
+    reject(|p| p.revision += 1);
+    reject(|p| p.parent = None);
+    reject(|p| p.parent.as_mut().unwrap().revision += 1);
+    reject(|p| p.parent.as_mut().unwrap().id = "another".into());
+    reject(|p| p.lineage.insert(0, p.lineage[0].clone()));
+    reject(|p| p.lineage[1].project = "another".into());
+}
+
+#[test]
+fn reviewed_remix_checks_all_claims_and_preserves_arbitrary_control_ids() {
+    let mut source = bundled_project();
+    source.title = "Changed starter".into();
+    assert!(Editor::reviewed_remix(&source, "Kai", |_| panic!()).is_err());
+    source.id = "example".into();
+    source.lineage[0].project = source.id.clone();
+    source.lineage[0].source = "offline example".into();
+    source.revision = 5;
+    source.lineage[0].revision = 5;
+    source.controls[0] = Control::Text {
+        id: "note".into(),
+        label: "First".into(),
+    };
+    let mut editor = Editor::reviewed_remix(&source, "Kai", |_| Ok(true)).unwrap();
+    assert_eq!(editor.project().parent.as_ref().unwrap().revision, 5);
+    assert!(editor.set_label("hello", "Missing").is_err());
+    assert!(editor.set_label("note", "\x1b").is_err());
+    assert_eq!(editor.project().controls, source.controls);
+    editor.set_label("note", "Second").unwrap();
+    assert_eq!(editor.preview().unwrap().view().controls[0].label, "Second");
+    assert!(Editor::reviewed_remix(editor.project(), "Jay", |_| panic!()).is_err());
+    editor.offer_cc0();
+    let mut conflict = editor.project().clone();
+    conflict.lineage[0].license = "Unknown".into();
+    assert!(Editor::reviewed_remix(&conflict, "Jay", |_| panic!()).is_err());
+    let mut seen = Vec::new();
+    let next = Editor::reviewed_remix(editor.project(), "Jay", |claim| {
+        seen.push(claim.clone());
+        Ok(true)
+    })
+    .unwrap();
+    assert_eq!(seen, editor.project().lineage);
+    assert_eq!(next.project().lineage[..2], seen);
+    assert_eq!(next.project().lineage[2].license, "Unspecified");
+}
+
+#[test]
 fn rejects_untrusted_or_unbounded_data() {
     let p = bundled_project();
     let mut json = serde_json::to_value(&p).unwrap();
