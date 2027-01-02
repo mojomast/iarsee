@@ -2,10 +2,14 @@
 
 use iarsee_direct::{fingerprint, inspect};
 use iarsee_native::{
-    EndReason, Event, Service,
+    EndReason, Event, Panel as RoomPanel, Service,
     studio::{Phase, Request, Snapshot},
 };
 use iarsee_studio::{Editor, Project, Session, bundled_project, export, live::Edit, review};
+use iarsee_workspaces::{
+    AppReview, Application, BundledTemplate, Checklist, LaunchError, Launcher, Panel, PixelBoard,
+    RecipePosition, Surface, Template, Theme, WorkspaceRecipe,
+};
 use sha2::{Digest, Sha256};
 use std::{
     env, fs,
@@ -200,10 +204,74 @@ fn remix(received: &Project) -> Project {
     editor.project().clone()
 }
 
-async fn workspace_roundtrip(service: &mut Service, host: bool) {
-    use iarsee_workspaces::{
-        Application, BundledTemplate, Panel, RecipePosition, Theme, WorkspaceRecipe,
+fn reviewed_copy(template: &Template) -> Launcher {
+    let mut copy = Launcher::new(template).unwrap();
+    for app in [Application::PixelBoard, Application::Checklist] {
+        let panel = Panel::Application(app);
+        assert!(matches!(
+            copy.launch(panel),
+            Err(LaunchError::ReviewRequired)
+        ));
+        copy.review(app, AppReview::Enabled).unwrap();
+        match copy.launch(panel).unwrap() {
+            Surface::PixelBoard(board) => {
+                assert_eq!(app, Application::PixelBoard);
+                for y in 0..PixelBoard::SIDE {
+                    assert!((0..PixelBoard::SIDE).all(|x| board.pixel(x, y) == Some(0)));
+                }
+            }
+            Surface::Checklist(list) => {
+                assert_eq!(app, Application::Checklist);
+                assert!((0..Checklist::SLOTS).all(|i| list.item(i).is_none()));
+            }
+            _ => panic!("expected a local app"),
+        }
+    }
+    copy
+}
+
+async fn apps(service: &mut Service) -> Box<iarsee_native::Snapshot> {
+    let Event::Apps(state) = next(service).await else {
+        panic!("expected a room app snapshot");
     };
+    assert!(!state.list_allowed);
+    assert!(state.list.is_none());
+    assert!(state.instance_id(RoomPanel::List).is_none());
+    assert!(service.add_item("local only").is_err());
+    state
+}
+
+async fn approve_board(service: &mut Service, host: bool) -> [u8; 16] {
+    // Guest goes first, after receiving the template in the original room.
+    if !host {
+        service.allow(RoomPanel::Board, true).unwrap();
+    }
+    let one = apps(service).await;
+    assert_eq!(one.board_allowed, !host);
+    assert!(one.board.is_none());
+    assert!(one.instance_id(RoomPanel::Board).is_none());
+    assert!(service.paint(7, 3, 5).is_err());
+    if host {
+        service.allow(RoomPanel::Board, true).unwrap();
+    }
+    let both = apps(service).await;
+    assert!(both.board_allowed);
+    assert_eq!(both.board, Some([0; 256]));
+    both.instance_id(RoomPanel::Board).unwrap()
+}
+
+async fn revoke_board(service: &mut Service, host: bool) {
+    if !host {
+        service.allow(RoomPanel::Board, false).unwrap();
+    }
+    let revoked = apps(service).await;
+    assert!(!revoked.board_allowed);
+    assert!(revoked.board.is_none());
+    assert!(revoked.instance_id(RoomPanel::Board).is_none());
+    assert!(service.paint(0, 0, 1).is_err());
+}
+
+async fn workspace_roundtrip(service: &mut Service, host: bool) -> [u8; 16] {
     let binding = service.session_binding().unwrap();
     let mut recipe = WorkspaceRecipe::from_preset(BundledTemplate::CreativeStudio);
     recipe.set_theme(Theme::Terminal).unwrap();
@@ -222,17 +290,66 @@ async fn workspace_roundtrip(service: &mut Service, host: bool) {
         assert_eq!(&received, recipe.template());
         recipe = WorkspaceRecipe::from_template(received);
     }
+    let mut local = reviewed_copy(recipe.template());
+    assert!(service.paint(0, 0, 1).is_err());
+    assert!(service.add_item("still disabled").is_err());
+
+    let instance = approve_board(service, host).await;
+    if !host {
+        service.paint(7, 3, 5).unwrap();
+    }
+    let mut expected = [0; 256];
+    expected[3 * 16 + 7] = 5;
+    let first = apps(service).await;
+    assert!(first.board_allowed);
+    assert_eq!(first.instance_id(RoomPanel::Board), Some(instance));
+    assert_eq!(first.board, Some(expected));
+
+    // Put the same pixel and a private note in each local copy before remixing.
+    let Surface::PixelBoard(board) = local
+        .launch(Panel::Application(Application::PixelBoard))
+        .unwrap()
+    else {
+        panic!("missing local board");
+    };
+    assert_eq!(board.pixel(7, 3), Some(0));
+    board.paint(7, 3, first.board.unwrap()[3 * 16 + 7]).unwrap();
+    assert_eq!(board.pixel(7, 3), Some(5));
+    let Surface::Checklist(list) = local
+        .launch(Panel::Application(Application::Checklist))
+        .unwrap()
+    else {
+        panic!("missing local checklist");
+    };
+    list.set_item(0, "private sketch", false).unwrap();
+    assert_eq!(local.export_json().unwrap(), recipe.export_json().unwrap());
+    let mut recipe = WorkspaceRecipe::from_template(local.manifest().template());
     recipe.set_theme(Theme::Classic).unwrap();
     if host {
         let Event::Workspace(returned) = next(service).await else {
             panic!("missing variation")
         };
         assert_eq!(&returned, recipe.template());
+        recipe = WorkspaceRecipe::from_template(returned);
     } else {
         service.share_workspace(binding, recipe.template()).unwrap();
     }
-    assert!(service.paint(0, 0, 1).is_err());
-    assert!(service.add_item("still disabled").is_err());
+    let variation = reviewed_copy(recipe.template());
+    assert_ne!(variation.manifest().id(), local.manifest().id());
+    assert_eq!(variation.effective_theme(), Theme::Classic);
+    assert_eq!(local.effective_theme(), Theme::Terminal);
+
+    // The host answers only after opening the returned layout. No new grants.
+    if host {
+        service.paint(2, 4, 9).unwrap();
+    }
+    expected[4 * 16 + 2] = 9;
+    let reply = apps(service).await;
+    assert!(reply.board_allowed);
+    assert_eq!(reply.instance_id(RoomPanel::Board), Some(instance));
+    assert_eq!(reply.board, Some(expected));
+    revoke_board(service, host).await;
+    instance
 }
 
 async fn exercise(dir: &Path, host: bool) {
@@ -244,7 +361,7 @@ async fn exercise(dir: &Path, host: bool) {
     );
     let room = pair(&mut service, dir, host, "invite").await;
     let original_binding = service.session_binding().unwrap();
-    workspace_roundtrip(&mut service, host).await;
+    let board_instance = workspace_roundtrip(&mut service, host).await;
     let source = host.then(original);
     let first = offer(&mut service, dir, "original", source.as_ref()).await;
     assert_eq!(first.project.title, "Club picnic");
@@ -317,6 +434,8 @@ async fn exercise(dir: &Path, host: bool) {
             )
             .is_err()
     );
+    assert_ne!(approve_board(&mut service, host).await, board_instance);
+    revoke_board(&mut service, host).await;
     denied(&mut service, reverse.instance, increment()).await;
     if host {
         publish(dir, "repaired", "ready");
