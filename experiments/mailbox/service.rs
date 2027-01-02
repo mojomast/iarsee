@@ -3,7 +3,7 @@
 use crate::{mls::Pin, queue::Broker, transport};
 use iarsee_direct::{Device, Host, fingerprint};
 use iarsee_private_store::Store;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, OpenOptions},
     io::{self, IsTerminal, Read, Write},
@@ -19,14 +19,14 @@ const STORAGE: &str = "Protected mailbox unavailable. Preserve both databases an
 const USAGE: &str =
     "mailbox init DIR | health DIR | serve DIR sender|recipient (private pipes required)";
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Endpoint {
     card: String,
     pin: Pin,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Route {
     version: u8,
@@ -40,21 +40,55 @@ impl Route {
             return Err(INPUT);
         }
         let route: Route = serde_json::from_slice(bytes).map_err(|_| INPUT)?;
-        let from = fingerprint(&route.sender.card).map_err(|_| INPUT)?;
-        let to = fingerprint(&route.recipient.card).map_err(|_| INPUT)?;
-        let a = route.sender.pin.signing_key();
-        let b = route.recipient.pin.signing_key();
-        if route.version != 1
-            || from == to
-            || [from, to].contains(&service.fingerprint())
-            || a.len() != 32
-            || b.len() != 32
-            || a == b
-        {
+        let endpoints = route.validate()?;
+        if endpoints.contains(&service.fingerprint()) {
             return Err(INPUT);
         }
         Ok(route)
     }
+
+    fn validate(&self) -> Result<[[u8; 32]; 2], &'static str> {
+        let from = fingerprint(&self.sender.card).map_err(|_| INPUT)?;
+        let to = fingerprint(&self.recipient.card).map_err(|_| INPUT)?;
+        let a = self.sender.pin.signing_key();
+        let b = self.recipient.pin.signing_key();
+        if self.version != 1 || from == to || a.len() != 32 || b.len() != 32 || a == b {
+            return Err(INPUT);
+        }
+        Ok([from, to])
+    }
+}
+
+/// Encode the public portion of `mailbox init` for a private operator pipe.
+/// Callers must verify each TLS card and MLS pin together with its owner.
+/// This only checks structure and distinct identities; it never opens a socket.
+pub fn registration(
+    sender_card: &str,
+    sender_pin: Pin,
+    recipient_card: &str,
+    recipient_pin: Pin,
+) -> Result<Vec<u8>, &'static str> {
+    if sender_card.len().saturating_add(recipient_card.len()) > CONFIG_LIMIT {
+        return Err(INPUT);
+    }
+    let route = Route {
+        version: 1,
+        sender: Endpoint {
+            card: sender_card.into(),
+            pin: sender_pin,
+        },
+        recipient: Endpoint {
+            card: recipient_card.into(),
+            pin: recipient_pin,
+        },
+    };
+    route.validate()?;
+    let mut bytes = vec![0; CONFIG_LIMIT];
+    let mut remaining = bytes.as_mut_slice();
+    serde_json::to_writer(&mut remaining, &route).map_err(|_| INPUT)?;
+    let used = CONFIG_LIMIT - remaining.len();
+    bytes.truncate(used);
+    Ok(bytes)
 }
 
 fn output(line: &str) -> Result<(), &'static str> {
