@@ -95,6 +95,31 @@ ciphertexts, pins and simulated time. Both devices are dropped before
 acknowledgement recovery. The fixture does not persist a complete client
 identity or provide a broker listener.
 
+### Four sequential client processes
+
+Run `cargo test --offline --locked -j1 --manifest-path experiments/mailbox/Cargo.toml nonoverlapping_clients_`.
+The [lifetime fixtures](lifetimes.rs) use disposable stores. For the
+request and reply, the supervisor reaps each child before starting the next:
+
+1. Bob publishes a KeyPackage and protects a one-use pre-group checkpoint.
+2. Alice deposits the request. She keeps her signer and pin, starts a clean
+   provider and publishes a return KeyPackage for that same identity.
+3. Bob consumes his checkpoint, verifies and accepts the request and commits
+   its ACK. Only then does he deposit the reply.
+4. Alice consumes her checkpoint and accepts and acknowledges the reply.
+
+Each route uses ID 1, rejects reversed pins and finishes with one accepted
+record and an empty reopened queue. The parent supplies wrapping keys and
+paths. It never constructs an MLS endpoint. Separate tests cover missing
+or miskeyed state, a mismatched pin and retry from a durable receipt after a
+lost ACK. The retry fixture retains its broker session.
+
+This tests protected stores directly, with fixture trust and simulated
+time. It does not combine the clients with the loopback service. The
+checkpoint depends on the pinned provider version and cannot detect a
+restored backup. Request acceptance and reply deposit are separate commits;
+a crash between them can leave the request accepted without a reply.
+
 ### Version 3 receive lifecycle
 
 For the first delivery into a new inbox, each numbered step is one
