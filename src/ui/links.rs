@@ -244,7 +244,7 @@ impl Iarsee {
         let generation = self.links.generation;
         cx.spawn_in(window, async move |weak, cx| {
             let result = task.await.unwrap_or(Err("The link request stopped."));
-            let _ = weak.update_in(cx, |this, window, cx| {
+            Self::update_host(&weak, cx, |this, window, cx| {
                 if this.links.generation != generation {
                     return;
                 }

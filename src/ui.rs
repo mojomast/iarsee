@@ -282,6 +282,21 @@ fn name_color(s: &str, t: &Theme) -> u32 {
 }
 
 impl Iarsee {
+    // A companion may be the most recent window to render this entity.
+    // WeakEntity::update_in follows that association, which disappears when
+    // the companion closes. Use the actual window captured by spawn_in.
+    fn update_host(
+        weak: &WeakEntity<Self>,
+        cx: &mut AsyncWindowContext,
+        update: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>),
+    ) -> bool {
+        let Some(host) = weak.upgrade() else {
+            return false;
+        };
+        cx.update(|window, app| host.update(app, |this, cx| update(this, window, cx)))
+            .is_ok()
+    }
+
     fn metric(&self, compact: f32, spacious: f32) -> f32 {
         if self.ws.compact { compact } else { spacious }
     }
@@ -368,100 +383,95 @@ impl Iarsee {
                 cx.background_executor()
                     .timer(Duration::from_millis(40))
                     .await;
-                if weak
-                    .update_in(cx, |this, window, cx| {
-                        let old = this.ws.active;
-                        if plugins
-                            .as_ref()
-                            .is_some_and(|(_, rx)| rx.try_recv().is_ok())
+                if !Self::update_host(&weak, cx, |this, window, cx| {
+                    let old = this.ws.active;
+                    if plugins
+                        .as_ref()
+                        .is_some_and(|(_, rx)| rx.try_recv().is_ok())
+                    {
+                        rescan_at = Some(std::time::Instant::now() + Duration::from_millis(400));
+                    }
+                    if rescan_at.is_some_and(|at| std::time::Instant::now() >= at) {
+                        rescan_at = None;
+                        this.docked = None;
+                        this.ws.alert = this.ws.plugins.command("reload");
+                        cx.notify();
+                    }
+                    if watcher
+                        .as_ref()
+                        .is_some_and(|(_, rx)| rx.try_recv().is_ok())
+                    {
+                        reload_at = Some(std::time::Instant::now() + Duration::from_millis(180));
+                    }
+                    if reload_at.is_some_and(|when| std::time::Instant::now() >= when) {
+                        reload_at = None;
+                        this.ws.apply_theme(&this.ws.theme.name.clone());
+                        if this.overlay == Some(Overlay::Themes) {
+                            this.theme_list = theme::names()
+                                .iter()
+                                .filter_map(|n| theme::load(n).ok())
+                                .collect();
+                        }
+                        cx.notify();
+                    }
+                    this.ws.focused = window.is_window_active();
+                    let now = std::time::Instant::now();
+                    if now >= next_art
+                        && this.overlay.is_none()
+                        && this.ws.results.is_none()
+                        && this.ws.focused
+                        && this.art_visible
+                        && this.ws.appearance.artwork
+                        && this.ws.appearance.motion
+                        && !cx.reduce_motion()
+                        && landscape::artwork_animates(&this.ws.theme)
+                    {
+                        this.art_frame = this.art_frame.wrapping_add(1);
+                        next_art = now + landscape::ART_FRAME_INTERVAL;
+                        cx.notify();
+                    }
+                    if this.ws.tick() {
+                        this.switched(old, window, cx);
+                        cx.notify();
+                    } else if this.animate_about(cx) {
+                        cx.notify();
+                    }
+                    this.poll_contacts(window, cx);
+                    this.poll_rooms(window, cx);
+                    this.poll_friends(window, cx);
+                    if this.applied_theme != Some(this.ws.theme_revision) {
+                        this.desktop_restore(cx);
+                        this.applied_theme = Some(this.ws.theme_revision);
+                    }
+                    if std::mem::take(&mut this.ws.flash) {
+                        #[cfg(any(target_os = "linux", target_os = "macos"))]
+                        crate::automation::notify_desktop();
+                        #[cfg(windows)]
                         {
-                            rescan_at =
-                                Some(std::time::Instant::now() + Duration::from_millis(400));
-                        }
-                        if rescan_at.is_some_and(|at| std::time::Instant::now() >= at) {
-                            rescan_at = None;
-                            this.docked = None;
-                            this.ws.alert = this.ws.plugins.command("reload");
-                            cx.notify();
-                        }
-                        if watcher
-                            .as_ref()
-                            .is_some_and(|(_, rx)| rx.try_recv().is_ok())
-                        {
-                            reload_at =
-                                Some(std::time::Instant::now() + Duration::from_millis(180));
-                        }
-                        if reload_at.is_some_and(|when| std::time::Instant::now() >= when) {
-                            reload_at = None;
-                            this.ws.apply_theme(&this.ws.theme.name.clone());
-                            if this.overlay == Some(Overlay::Themes) {
-                                this.theme_list = theme::names()
-                                    .iter()
-                                    .filter_map(|n| theme::load(n).ok())
-                                    .collect();
-                            }
-                            cx.notify();
-                        }
-                        this.ws.focused = window.is_window_active();
-                        let now = std::time::Instant::now();
-                        if now >= next_art
-                            && this.overlay.is_none()
-                            && this.ws.results.is_none()
-                            && this.ws.focused
-                            && this.art_visible
-                            && this.ws.appearance.artwork
-                            && this.ws.appearance.motion
-                            && !cx.reduce_motion()
-                            && landscape::artwork_animates(&this.ws.theme)
-                        {
-                            this.art_frame = this.art_frame.wrapping_add(1);
-                            next_art = now + landscape::ART_FRAME_INTERVAL;
-                            cx.notify();
-                        }
-                        if this.ws.tick() {
-                            this.switched(old, window, cx);
-                            cx.notify();
-                        } else if this.animate_about(cx) {
-                            cx.notify();
-                        }
-                        this.poll_contacts(window, cx);
-                        this.poll_rooms(window, cx);
-                        this.poll_friends(window, cx);
-                        if this.applied_theme != Some(this.ws.theme_revision) {
-                            this.desktop_restore(cx);
-                            this.applied_theme = Some(this.ws.theme_revision);
-                        }
-                        if std::mem::take(&mut this.ws.flash) {
-                            #[cfg(any(target_os = "linux", target_os = "macos"))]
-                            crate::automation::notify_desktop();
-                            #[cfg(windows)]
+                            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+                            if let Ok(handle) = window.window_handle()
+                                && let RawWindowHandle::Win32(win) = handle.as_raw()
                             {
-                                use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-                                if let Ok(handle) = window.window_handle()
-                                    && let RawWindowHandle::Win32(win) = handle.as_raw()
-                                {
-                                    crate::automation::flash_window(win.hwnd.get());
-                                }
+                                crate::automation::flash_window(win.hwnd.get());
                             }
                         }
-                        this.layout_tick(window, cx);
-                        for (scope, text) in this.ws.plugins.take_replies() {
-                            if this.ws.links.get(scope.key.0).is_some_and(|link| {
-                                link.endpoint == scope.network
-                                    && link
-                                        .session
-                                        .buffers
-                                        .get(scope.key.1)
-                                        .is_some_and(|b| b.name == scope.channel)
-                            }) && let Err(message) = this.ws.send_scoped(scope.key, &text)
-                            {
-                                this.ws.alert = message;
-                            }
-                            cx.notify();
+                    }
+                    this.layout_tick(window, cx);
+                    for (scope, text) in this.ws.plugins.take_replies() {
+                        if this.ws.links.get(scope.key.0).is_some_and(|link| {
+                            link.endpoint == scope.network
+                                && link
+                                    .session
+                                    .buffers
+                                    .get(scope.key.1)
+                                    .is_some_and(|b| b.name == scope.channel)
+                        }) && let Err(message) = this.ws.send_scoped(scope.key, &text)
+                        {
+                            this.ws.alert = message;
                         }
-                    })
-                    .is_err()
-                {
+                        cx.notify();
+                    }
+                }) {
                     break;
                 }
             }
