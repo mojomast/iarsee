@@ -19,6 +19,10 @@ impl Chat {
         (self.through, self.required, self.records.len())
     }
 
+    pub(super) fn missing(&self) -> usize {
+        total(self.required) - self.records.len()
+    }
+
     pub(super) fn compose(&self, me: usize, text: &str) -> Result<Vec<u8>, &'static str> {
         if self.records.len() != total(self.through) {
             return Err("missing chat history");
@@ -31,7 +35,16 @@ impl Chat {
         Ok([PREFIX, &stamp, text.as_bytes()].concat())
     }
 
-    pub(super) fn accept(&mut self, sender: usize, body: &[u8]) -> Result<(), &'static str> {
+    fn accept(&mut self, sender: usize, body: &[u8]) -> Result<(), &'static str> {
+        self.accept_with_space(sender, body, MAX - self.records.len())
+    }
+
+    pub(super) fn accept_with_space(
+        &mut self,
+        sender: usize,
+        body: &[u8],
+        remaining: usize,
+    ) -> Result<(), &'static str> {
         let (stamp, text) = body.split_first_chunk::<3>().ok_or("short chat header")?;
         let text = std::str::from_utf8(text).map_err(|_| "invalid UTF-8")?;
         let seq = stamp[sender];
@@ -49,6 +62,11 @@ impl Chat {
         let required = std::array::from_fn(|i| self.required[i].max(stamp[i]));
         if total(required) > MAX {
             return Err("chat dependencies exceed capacity");
+        }
+        // Include this line and all gaps in the shared chat/board budget.
+        // A missing predecessor can use its slot without growing `required`.
+        if total(required) - self.records.len() > remaining {
+            return Err("capacity");
         }
         // Check both directions, including when a prerequisite arrives late.
         // Cycles and omitted transitive dependencies are inconsistent history.

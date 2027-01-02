@@ -15,6 +15,7 @@ use std::{net::Ipv4Addr, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const LIMIT: usize = 16 * 1024;
+const HISTORY_LIMIT: usize = 256;
 const TOOL: Panel = Panel::Application(Application::PixelBoard);
 
 #[path = "poll.rs"]
@@ -127,7 +128,7 @@ impl Offline {
             .restore_with(&self.id, &pins[self.me], &pins.each_ref())
             .map_err(|_| "inconsistent checkpoint")?;
         let endpoint = Endpoint::restore(&saved.identity).map_err(|_| "invalid device")?;
-        if endpoint.fingerprint() != self.fingerprint || saved.history.len() > 256 {
+        if endpoint.fingerprint() != self.fingerprint || saved.history.len() > HISTORY_LIMIT {
             return Err("unexpected device or history");
         }
         let mut client =
@@ -159,6 +160,10 @@ impl Offline {
         }
         if client.chat.progress() != saved.chat_progress {
             return Err("inconsistent transcript");
+        }
+        // Older checkpoints may have filled the shared log despite held lines.
+        if client.chat.missing() > HISTORY_LIMIT - saved.history.len() {
+            return Err("capacity");
         }
         // The sealed pixels and reconstructed registers must agree before
         // local access or further edits are allowed.
@@ -236,16 +241,16 @@ impl Participant {
         }
     }
 
-    fn send(&mut self, body: Vec<u8>) -> Vec<u8> {
-        assert!(self.history.len() < 256);
-        self.accept(self.me, &body, Source::Live).unwrap();
+    fn send(&mut self, body: Vec<u8>) -> Result<Vec<u8>, &'static str> {
+        self.accept(self.me, &body, Source::Live)?;
         let wire = self.device.send(&mut self.group, &body);
         self.history.push((self.me, body));
-        wire
+        Ok(wire)
     }
 
     fn say(&mut self, text: &str) -> Vec<u8> {
         self.send(self.chat.compose(self.me, text).unwrap())
+            .unwrap()
     }
 
     fn paint(&mut self, x: u8, color: u8) -> Vec<u8> {
@@ -268,7 +273,7 @@ impl Participant {
         payload.extend_from_slice(&event.generation.to_be_bytes());
         payload.extend_from_slice(&event.stamp.counter.to_be_bytes());
         payload.extend(encode_action(&event.action).unwrap());
-        self.send(payload)
+        self.send(payload).unwrap()
     }
 
     fn apply(&mut self, pins: &[CredentialWithKey; 3], wire: &[u8]) -> Result<usize, &'static str> {
@@ -286,7 +291,7 @@ impl Participant {
         if pins != &self.roster.pins {
             return Err("roster changed");
         }
-        if self.history.len() >= 256 || wire.len() > LIMIT {
+        if self.history.len() >= HISTORY_LIMIT || wire.len() > LIMIT {
             return Err("capacity");
         }
         let group = &mut self.group;
@@ -316,8 +321,12 @@ impl Participant {
     fn accept(&mut self, sender: usize, bytes: &[u8], source: Source) -> Result<(), &'static str> {
         let actor = *self.roster.actors.get(sender).ok_or("unknown sender")?;
         let mut grant = self.grants[sender];
+        let remaining = HISTORY_LIMIT - self.history.len();
         if let Some(body) = bytes.strip_prefix(transcript::PREFIX) {
-            return self.chat.accept(sender, body);
+            return self.chat.accept_with_space(sender, body, remaining);
+        }
+        if remaining <= self.chat.missing() {
+            return Err("capacity");
         }
         let body = bytes.strip_prefix(b"board-v1").ok_or("wrong app")?;
         let body = body
@@ -532,6 +541,58 @@ async fn workspace_survives_alternating_disconnects_and_exports_only_the_layout(
         fresh.launch(Panel::Application(Application::Checklist)),
         Err(LaunchError::ReviewRequired)
     ));
+}
+
+#[test]
+fn combined_history_reserves_missing_chat_across_restart() {
+    let ([mut alice, mut bob, mut carol], pins) = group();
+    bob.grants[1].active = true;
+    carol.grants[1].active = true;
+    carol.grants[2].active = true;
+    for _ in 0..HISTORY_LIMIT - 3 {
+        carol.paint(0, 1);
+    }
+    let first = alice.say("first");
+    let second = alice.say("second");
+    alice.say("third");
+    let fourth = alice.say("fourth");
+    // Only three slots remain, so accepting line four would overcommit.
+    assert_eq!(carol.apply(&pins, &fourth), Err("capacity"));
+    carol.apply(&pins, &second).unwrap();
+    carol.apply(&pins, &bob.paint(1, 2)).unwrap();
+    let mut carol = carol
+        .suspend()
+        .resume(&pins, [None, Some(1), Some(1)], AppReview::Enabled)
+        .unwrap();
+
+    // The last slot belongs to Alice's first line, even after replay.
+    let local_edit = carol.history[0].1.clone();
+    assert_eq!(carol.send(local_edit), Err("capacity"));
+    assert_eq!(carol.apply(&pins, &bob.paint(1, 3)), Err("capacity"));
+    assert_eq!(carol.apply(&pins, &bob.say("unrelated")), Err("capacity"));
+    assert_eq!(carol.board.pixel(1, 2), Some(2));
+    assert_eq!(carol.history.len(), HISTORY_LIMIT - 1);
+    assert!(carol.chat.visible().is_empty());
+    assert_eq!(carol.apply(&pins, &first), Ok(0));
+    assert_eq!(carol.chat.visible(), [(0, "first"), (0, "second")]);
+    assert_eq!(carol.history.len(), HISTORY_LIMIT);
+}
+
+#[test]
+fn combined_history_rejects_overcommitted_checkpoint() {
+    let ([mut alice, mut bob, _], pins) = group();
+    bob.grants[1].active = true;
+    bob.paint(0, 1);
+    alice.say("missing");
+    bob.apply(&pins, &alice.say("held")).unwrap();
+    // Model previously accepted, idempotent board edits consuming the last slot.
+    bob.history.resize(HISTORY_LIMIT, bob.history[0].clone());
+    assert_eq!(
+        bob.suspend()
+            .resume(&pins, [None, Some(1), None], AppReview::Enabled)
+            .err(),
+        Some("capacity")
+    );
 }
 
 #[test]
