@@ -8,7 +8,11 @@ use ring::{
     rand::{SecureRandom, SystemRandom},
 };
 use serde::{Deserialize, Serialize};
-use std::{io::Write, path::PathBuf, process::ChildStdin};
+use std::{
+    io::{Read, Write},
+    path::PathBuf,
+    process::ChildStdin,
+};
 use zeroize::Zeroizing;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -62,11 +66,14 @@ fn scratch() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target")
 }
 
-impl Checkpoint {
-    pub(super) fn new() -> Self {
-        let scratch = scratch();
-        std::fs::create_dir_all(&scratch).unwrap();
-        let directory = tempfile::tempdir_in(scratch).unwrap();
+pub(super) fn checkpoint_directory() -> tempfile::TempDir {
+    let scratch = scratch();
+    std::fs::create_dir_all(&scratch).unwrap();
+    tempfile::tempdir_in(scratch).unwrap()
+}
+
+impl<D: AsRef<std::path::Path>> Checkpoint<D> {
+    fn empty(directory: D) -> Self {
         let mut key = Zeroizing::new([0; 32]);
         SystemRandom::new().fill(key.as_mut()).unwrap();
         Self {
@@ -77,19 +84,29 @@ impl Checkpoint {
         }
     }
 
-    // Move the only restore authority out of the parent before the first
-    // write. A failed transfer drops it too. Only the cleanup guard stays.
-    pub(super) fn handoff(
-        mut self,
-        pipe: &mut ChildStdin,
-    ) -> Result<(tempfile::TempDir, Handoff), RecoveryError> {
+    fn transfer(mut self, pipe: &mut impl Write) -> Result<(D, Handoff), RecoveryError> {
         let handoff = Handoff {
-            directory: self.directory.path().to_owned(),
+            directory: self.directory.as_ref().to_owned(),
             revision: self.revision,
             digest: self.witness.take().ok_or(MissingWitness)?,
         };
         pipe.write_all(self.key.as_ref()).map_err(|_| StoreFailed)?;
         Ok((self.directory, handoff))
+    }
+}
+
+impl Checkpoint {
+    pub(super) fn new() -> Self {
+        Self::empty(checkpoint_directory())
+    }
+
+    // Move the only restore authority out of the parent before the first
+    // write. A failed transfer drops it too. Only the cleanup guard stays.
+    pub(super) fn handoff(
+        self,
+        pipe: &mut ChildStdin,
+    ) -> Result<(tempfile::TempDir, Handoff), RecoveryError> {
+        self.transfer(pipe)
     }
 
     pub(super) fn save(&mut self, device: Device, group: MlsGroup) -> Result<(), RecoveryError> {
@@ -99,6 +116,17 @@ impl Checkpoint {
     // Bind application history and transport identity to the same atomic
     // snapshot and one-use freshness check as the OpenMLS provider.
     pub(super) fn save_with<S: Serialize>(
+        &mut self,
+        device: Device,
+        group: MlsGroup,
+        workspace: S,
+    ) -> Result<(), RecoveryError> {
+        self.persist(device, group, workspace)
+    }
+}
+
+impl<D: AsRef<std::path::Path>> Checkpoint<D> {
+    fn persist<S: Serialize>(
         &mut self,
         device: Device,
         group: MlsGroup,
@@ -132,7 +160,9 @@ impl Checkpoint {
         self.witness = Some(fingerprint(&bytes));
         Ok(())
     }
+}
 
+impl Checkpoint {
     pub(super) fn restore(
         &mut self,
         expected_group: &GroupId,
@@ -144,9 +174,60 @@ impl Checkpoint {
     }
 }
 
-// The child can only reopen the parent's temporary database. It cannot
-// create a checkpoint or save another revision through this handle.
 impl Checkpoint<PathBuf> {
+    // Save once into an empty scratch directory owned by the supervisor.
+    // The read end goes directly to the replacement process after reaping.
+    pub(super) fn save_for_successor(
+        directory: PathBuf,
+        device: Device,
+        group: MlsGroup,
+        pipe: &mut impl Write,
+    ) -> Result<(), RecoveryError> {
+        if directory.parent() != Some(scratch().as_path())
+            || directory.file_name().is_none()
+            || std::fs::read_dir(&directory)
+                .map_err(|_| StoreFailed)?
+                .next()
+                .is_some()
+        {
+            return Err(InvalidSnapshot);
+        }
+        let mut checkpoint = Self::empty(directory);
+        checkpoint.persist(device, group, ())?;
+        // No reader until this process exits. Keep the entire handoff at
+        // 72 bytes regardless of path length; the host supplies the path.
+        let (_, handoff) = checkpoint.transfer(pipe)?;
+        pipe.write_all(&handoff.revision.to_be_bytes())
+            .and_then(|()| pipe.write_all(&handoff.digest))
+            .and_then(|()| pipe.flush())
+            .map_err(|_| StoreFailed)
+    }
+
+    pub(super) fn from_predecessor(
+        directory: PathBuf,
+        pipe: &mut impl Read,
+    ) -> Result<Self, RecoveryError> {
+        let mut key = Zeroizing::new([0; 32]);
+        let mut revision = [0; 8];
+        let mut digest = [0; 32];
+        pipe.read_exact(key.as_mut())
+            .and_then(|()| pipe.read_exact(&mut revision))
+            .and_then(|()| pipe.read_exact(&mut digest))
+            .map_err(|_| MissingWitness)?;
+        if pipe.read(&mut [0]).map_err(|_| StoreFailed)? != 0 {
+            return Err(InvalidSnapshot);
+        }
+        Self::from_parent(
+            Handoff {
+                directory,
+                revision: u64::from_be_bytes(revision),
+                digest,
+            },
+            key,
+        )
+    }
+
+    // A reopened handle still has no public save operation.
     pub(super) fn from_parent(
         handoff: Handoff,
         key: Zeroizing<[u8; 32]>,
