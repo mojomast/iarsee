@@ -1,8 +1,8 @@
-name: Ritz release candidates
+name: Independence release candidates
 
 on:
   push:
-    branches: [feature/ritz]
+    branches: [integration/independence]
   workflow_dispatch:
 
 permissions:
@@ -40,6 +40,29 @@ jobs:
           cargo test --locked
           cargo test --locked --manifest-path sdk/Cargo.toml --all-targets
           cargo test --locked --manifest-path sdk/beacon/Cargo.toml
+      - name: Disposable Windows Credential Manager restart probe
+        if: runner.environment == 'github-hosted' && github.ref == 'refs/heads/integration/independence'
+        timeout-minutes: 5
+        env:
+          IARSEE_TEST_OUTBOX_VAULT: disposable
+          IARSEE_DATA_DIR: ${{ github.workspace }}/target/test-data
+        run: |
+          $probe = 'peers::identity::rooms::outbox::native_vault::disposable_outbox'
+          if ((Test-Path Env:IARSEE_OUTBOX_CHILD) -or (Test-Path Env:IARSEE_OUTBOX_DIR_NAME) -or
+              (Test-Path Env:IARSEE_OUTBOX_PROBE_REVISION)) {
+            throw 'Unexpected child configuration on the disposable runner.'
+          }
+          # Inspect the exit code explicitly. Never print credential target names.
+          $PSNativeCommandUseErrorActionPreference = $false
+          $result = cargo test --offline --locked --bin iarsee -- --ignored --exact $probe --show-output 2>&1
+          $exitCode = $LASTEXITCODE
+          $lines = @($result | ForEach-Object { "$_".Trim() })
+          $successes = @($lines -match '^test result: ok\. 1 passed;').Count
+          $markers = @($lines -ceq 'IARSEE_OUTBOX_PROBE_COMPLETE_V3').Count
+          if ($exitCode -ne 0 -or $successes -ne 1 -or $markers -ne 1) {
+            throw "Native vault probe incomplete: exit=$exitCode, passing summaries=$successes, cleanup markers=$markers."
+          }
+          "Windows Credential Manager on ${env:GITHUB_SHA}: one parent test passed; checked contention, restart, independent copies, layout and creator definitions, reviewed clears and six-credential cleanup." >> $env:GITHUB_STEP_SUMMARY
       - name: Build and collect notices
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
@@ -51,13 +74,17 @@ jobs:
           cargo about generate --frozen --fail -c about.toml -m sdk/Cargo.toml -o target/SDK-NOTICES.txt notices.hbs
           cargo about generate --frozen --fail -c about.toml -m sdk/beacon/Cargo.toml -o target/BEACON-NOTICES.txt notices.hbs
           python portable.py
-          python -B verify_portable.py iarsee-0.1.4-Ritz-Windows-x64.zip
+          python -B verify_portable.py iarsee-0.2.0-Independence-Windows-x64.zip
+      - name: Test the standalone SDK from the Windows ZIP offline
+        env:
+          RUSTUP_TOOLCHAIN: stable
+        run: python -B scripts/check_packaged_sdk.py iarsee-0.2.0-Independence-Windows-x64.zip
       - uses: actions/upload-artifact@v4
         with:
-          name: iarsee-0.1.4-Ritz-Windows-x64
+          name: iarsee-0.2.0-Independence-Windows-x64
           path: |
-            iarsee-0.1.4-Ritz-Windows-x64.zip
-            iarsee-0.1.4-Ritz-Windows-x64.zip.sha256
+            iarsee-0.2.0-Independence-Windows-x64.zip
+            iarsee-0.2.0-Independence-Windows-x64.zip.sha256
           if-no-files-found: error
           retention-days: 14
 
@@ -84,7 +111,12 @@ jobs:
           (cd dist/linux && sha256sum -c SHA256SUMS.txt)
           mkdir -p target/ci-deb
           dpkg-deb -x dist/linux/*.deb target/ci-deb
+          python3 -I -S -B scripts/check_linux_package.py target/ci-deb
           python3 check_desktop.py linux target/ci-deb/usr
+      - name: Test the standalone SDK from the extracted Debian package offline
+        env:
+          RUSTUP_TOOLCHAIN: stable
+        run: python3 -B scripts/check_packaged_sdk.py target/ci-deb/usr/share/iarsee/sdk
       - name: Exercise staged signed packages and Wasm
         shell: bash
         run: |
@@ -104,10 +136,11 @@ jobs:
           PY
       - uses: actions/upload-artifact@v4
         with:
-          name: iarsee-0.1.4-Ritz-linux-x86_64
+          name: iarsee-0.2.0-Independence-linux-x86_64
           path: |
             dist/linux/*.tar.gz
             dist/linux/*.deb
+            dist/linux/*.AppImage
             dist/linux/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 14
@@ -136,12 +169,17 @@ jobs:
             cargo fetch --locked --target "$target" --manifest-path sdk/beacon/Cargo.toml
           done
           python3 package_macos.py --arch universal
-          (cd dist/macos && shasum -a 256 -c iarsee-0.1.4-Ritz-macos-universal-SHA256SUMS.txt)
+          python3 -I -S -B scripts/check_macos_bundle.py dist/macos/iarsee.app --arch universal
+          (cd dist/macos && shasum -a 256 -c iarsee-0.2.0-Independence-macos-universal-SHA256SUMS.txt)
           codesign --verify --deep --strict --verbose=2 dist/macos/iarsee.app
           lipo dist/macos/iarsee.app/Contents/MacOS/iarsee -verify_arch arm64 x86_64
           for app in poll spark beacon; do
             lipo "dist/macos/iarsee.app/Contents/Resources/plugins/$app/$app" -verify_arch arm64 x86_64
           done
+      - name: Test the standalone SDK from the macOS bundle offline
+        env:
+          RUSTUP_TOOLCHAIN: stable
+        run: python3 -B scripts/check_packaged_sdk.py dist/macos/iarsee.app/Contents/Resources/sdk
       - name: Exercise signed packages and Wasm natively
         run: |
           python3 - <<'PY'
@@ -158,7 +196,7 @@ jobs:
           PY
       - uses: actions/upload-artifact@v4
         with:
-          name: iarsee-0.1.4-Ritz-macos-universal-adhoc
+          name: iarsee-0.2.0-Independence-macos-universal-adhoc
           path: |
             dist/macos/*.dmg
             dist/macos/*.zip

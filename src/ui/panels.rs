@@ -1,4 +1,5 @@
 use super::*;
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 
 impl Iarsee {
     pub(super) fn choices(&self, cx: &Context<Self>) -> Vec<(String, Choice)> {
@@ -13,6 +14,36 @@ impl Iarsee {
             let network = &self.ws.links[key.0].session.name;
             matches(&format!("{name} {network}")).then(|| (name.clone(), Choice::Switch(key)))
         });
+        let entry_points = [
+            (
+                "Create room",
+                "/room create host invite private LAN",
+                Choice::Room(rooms::Action::Create),
+            ),
+            (
+                "Join room",
+                "/room join invitation private LAN",
+                Choice::Room(rooms::Action::Join),
+            ),
+            (
+                "LAN rooms",
+                "/rooms native private chat saved restore device identity recover draft outbox messages workspace return",
+                Choice::Room(rooms::Action::Home),
+            ),
+            (
+                "Connect to IRC",
+                "/connect /server network",
+                Choice::Open(Overlay::Connect),
+            ),
+            (
+                "Explore the Lab",
+                "/demo offline iarsee lab",
+                Choice::Run("/demo".into()),
+            ),
+        ]
+        .into_iter()
+        .filter(|(title, keywords, _)| matches(&format!("{title} {keywords}")))
+        .map(|(title, _, choice)| (title.into(), choice));
         let tools = [
             (
                 "Getting started",
@@ -24,11 +55,21 @@ impl Iarsee {
                 "/channel /bans topic modes",
                 Overlay::Channel,
             ),
-            ("Connect to a server", "/connect /server", Overlay::Connect),
             ("Saved profiles", "/profiles networks", Overlay::Profiles),
             ("Join a channel", "/join /j", Overlay::Join),
             ("Channel browser", "/list directory", Overlay::Directory),
             ("Script Studio", "/studio debugger editor", Overlay::Studio),
+            (
+                "App Studio",
+                "/appstudio local remix poll builder",
+                Overlay::AppStudio,
+            ),
+            (
+                "Workspace Manager",
+                "/workspaces template friends creative",
+                Overlay::Workspaces,
+            ),
+            ("Sprite Editor", "/pixels draw pixel art", Overlay::Pixels),
             ("Friends", "/friends presence", Overlay::Friends),
             (
                 "Desktop & colors",
@@ -55,7 +96,7 @@ impl Iarsee {
             ),
             (
                 "Trusted contacts",
-                "/peers encrypted Tailcat files",
+                "/peers encrypted Tailcat pairing",
                 Overlay::Peers,
             ),
             (
@@ -65,7 +106,7 @@ impl Iarsee {
             ),
             (
                 "About iarsee",
-                "/about Ritz version credits changelog",
+                "/about Independence version credits changelog",
                 Overlay::About,
             ),
         ]
@@ -74,6 +115,8 @@ impl Iarsee {
         .map(|(title, _, overlay)| (title.into(), Choice::Open(overlay)));
         let actions = [
             ("Look up a nickname", "/whois"),
+            ("Paired apps and games", "/peerapps"),
+            ("File transfers", "/transfers"),
             ("Toggle split view", "/split"),
             ("Toggle member list", "/users"),
             ("Show recent history", "/history"),
@@ -81,7 +124,6 @@ impl Iarsee {
             ("Search mentions", "/mentions"),
             ("Next buffer", "/next"),
             ("Previous buffer", "/prev"),
-            ("Open iarsee Lab", "/demo"),
             ("Show IRC help", "/help"),
             ("Reload theme", "/reload"),
             ("Disconnect", "/disconnect"),
@@ -108,6 +150,7 @@ impl Iarsee {
             return buffers
                 .take(3)
                 .chain(apps.take(2))
+                .chain(entry_points.take(2))
                 .chain(tools)
                 .take(8)
                 .collect();
@@ -163,6 +206,8 @@ impl Iarsee {
                     "nextunread",
                     "mentions",
                     "peers",
+                    "peerapps",
+                    "transfers",
                     "app",
                     "theme",
                     "plugin",
@@ -189,6 +234,7 @@ impl Iarsee {
 
         exact
             .into_iter()
+            .chain(entry_points)
             .chain(apps)
             .chain(self.ws.profiles.iter().enumerate().filter_map(|(i, p)| {
                 let label = format!("{} · {}", p.address(), p.nick);
@@ -204,8 +250,36 @@ impl Iarsee {
             .collect()
     }
 
-    pub(super) fn dialog(&self, cx: &Context<Self>) -> AnyElement {
-        let t = &self.ws.theme;
+    pub(super) fn page_dialog(&self, key: &Keystroke, cx: &mut Context<Self>) -> bool {
+        if self.menu.is_some()
+            || (self.ws.results.is_none() && matches!(self.overlay, None | Some(Overlay::About)))
+            || key.modifiers.platform
+            || key.modifiers.control
+            || key.modifiers.shift
+            || key.modifiers.alt
+        {
+            return false;
+        }
+        let direction = match key.key.as_str() {
+            "pageup" => 1.,
+            "pagedown" => -1.,
+            _ => return false,
+        };
+        let handle = &self.dialog_scroll;
+        let end = handle.max_offset().y;
+        if end <= px(0.) {
+            return false;
+        }
+        let step = (handle.bounds().size.height - px(36.)).max(px(32.));
+        let y = (handle.offset().y + step * direction).clamp(-end, px(0.));
+        handle.set_offset(point(px(0.), y));
+        cx.notify();
+        true
+    }
+
+    pub(super) fn dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let height = window.viewport_size().height;
+        let available = (height - px(self.metric(34., 39.) + 24.)).min(px(720.));
         let (mark, title, subtitle, content, footer) =
             if let Some((scope, lines)) = &self.ws.results {
                 (
@@ -220,15 +294,22 @@ impl Iarsee {
                 let Some(panel) = self.overlay else {
                     return div().into_any_element();
                 };
-                self.panel_content(panel, cx)
+                self.panel_content(panel, window, cx)
             };
 
+        let t = &self.ws.theme;
         col()
             .w(px(
                 if matches!(
                     self.overlay,
                     Some(
-                        Overlay::Studio | Overlay::Directory | Overlay::Desktop | Overlay::Avatars
+                        Overlay::Studio
+                            | Overlay::Directory
+                            | Overlay::Desktop
+                            | Overlay::Avatars
+                            | Overlay::AppStudio
+                            | Overlay::Workspaces
+                            | Overlay::Pixels
                     )
                 ) {
                     670.
@@ -242,6 +323,8 @@ impl Iarsee {
                                 | Overlay::Links
                                 | Overlay::Unread
                                 | Overlay::Shortcuts
+                                | Overlay::Rooms
+                                | Overlay::Welcome
                         )
                     )
                 {
@@ -251,7 +334,7 @@ impl Iarsee {
                 },
             ))
             .max_w_full()
-            .max_h(px(510.))
+            .max_h(available)
             .overflow_hidden()
             .rounded(px(t.radius.min(self.metric(3., 8.))))
             .border_1()
@@ -296,13 +379,27 @@ impl Iarsee {
             )
             .child(
                 col()
-                    .id((title, self.ws.result_page()))
-                    .max_h(px(390.))
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .px(px(self.metric(12., 16.)))
-                    .py(px(self.metric(9., 12.)))
-                    .child(content),
+                    .relative()
+                    .overflow_hidden()
+                    .child(
+                        col()
+                            .id((title, self.ws.result_page()))
+                            .max_h(available - px(84.))
+                            .overflow_y_scroll()
+                            .track_scroll(&self.dialog_scroll)
+                            // Keep one full-height child. A shrinkable column
+                            // can hide its last rows from the scroll extent.
+                            .child(
+                                col()
+                                    .flex_none()
+                                    .w_full()
+                                    .pl(px(self.metric(12., 16.)))
+                                    .pr(px(self.metric(18., 20.)))
+                                    .py(px(self.metric(9., 12.)))
+                                    .child(content),
+                            ),
+                    )
+                    .child(Scrollbar::vertical(&self.dialog_scroll).mode(ScrollbarMode::Always)),
             )
             .child(
                 row()
@@ -319,7 +416,11 @@ impl Iarsee {
                             .gap_2()
                             .flex_none()
                             .child(self.panel_key("Esc"))
-                            .child(self.panel_note("Close")),
+                            .child(self.panel_note(if self.overlay == Some(Overlay::Rooms) {
+                                self.room_close_label()
+                            } else {
+                                "Close"
+                            })),
                     )
                     .child(footer),
             )
@@ -327,28 +428,21 @@ impl Iarsee {
     }
 
     fn panel_content(
-        &self,
+        &mut self,
         panel: Overlay,
-        cx: &Context<Self>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> (Glyph, &'static str, String, AnyElement, AnyElement) {
         let buffer = &self.ws.buffer(self.ws.active).name;
         match panel {
             Overlay::Welcome => (
                 Glyph::Mark,"Welcome to iarsee", format!("{}  /  {}",crate::VERSION,crate::CODENAME),
-                col().gap_2()
-                    .child(self.panel_note("Start in the offline Lab. You can try the apps here before joining a real server."))
-                    .children([
-                        ("01","Explore #lounge","Practice chat, /me waves and nickname menus.",Choice::Run("/demo".into())),
-                        ("02","Try a channel app","Make a quiz or dock a live signal monitor.",Choice::Open(Overlay::Demos)),
-                        ("03","Join a network","Set up TLS, a nickname and an optional saved login.",Choice::Open(Overlay::Connect)),
-                        ("04","Make it yours","Change the pixel fonts, animation and effects.",Choice::Open(Overlay::Appearance)),
-                    ].into_iter().map(|(number,title,hint,action)|self.tap(title,action,cx)
-                        .p_3().gap_3().bg(rgb(self.ws.theme.bg))
-                        .child(self.display(number,self.ws.theme.accent,16.))
-                        .child(col().flex_1().child(tag(title,self.ws.theme.text)).child(self.panel_note(hint)))
-                        .child(self.icon(Glyph::ChevronRight,13.,self.ws.theme.secondary))))
-                    .into_any_element(),
+                self.welcome_panel(cx).into_any_element(),
                 self.panel_action("What's new",Choice::Open(Overlay::About),true,cx).into_any_element()
+            ),
+            Overlay::Rooms => (
+                Glyph::MessagesSquare,"LAN rooms","Private chat for two devices".into(),
+                self.room_panel(cx).into_any_element(), self.room_footer(cx)
             ),
             Overlay::Channel => (
                 Glyph::Hash,"Channel manager",buffer.clone(),self.channel_panel(cx).into_any_element(),
@@ -362,7 +456,22 @@ impl Iarsee {
             Overlay::Studio => (
                 Glyph::SquareTerminal,"Script Studio", format!("{}  /  Local routines and debugger",buffer),
                 self.studio_panel(cx).into_any_element(),
-                self.panel_note("Incoming chat is never executed.").into_any_element()
+                self.panel_action("App Studio",Choice::Open(Overlay::AppStudio),false,cx).into_any_element()
+            ),
+            Overlay::AppStudio => (
+                Glyph::Puzzle,"App Studio","Local projects and synthetic participants".into(),
+                self.creator_panel(panel,window,cx).into_any_element(),
+                self.file_footer(cx).into_any_element()
+            ),
+            Overlay::Workspaces => (
+                Glyph::LayoutGrid,"Workspace Manager","Local copies · Nothing is shared with rooms".into(),
+                self.creator_panel(panel,window,cx).into_any_element(),
+                self.file_footer(cx).into_any_element()
+            ),
+            Overlay::Pixels => (
+                Glyph::Palette,"Sprite Editor","Creative Studio · Local 16 × 16 canvas".into(),
+                self.creator_panel(panel,window,cx).into_any_element(),
+                self.file_footer(cx).into_any_element()
             ),
             Overlay::Friends => (
                 Glyph::Users,"Friends","Presence in shared conversations".into(),
@@ -695,6 +804,7 @@ impl Iarsee {
                 Choice::Invoke(..) => (Glyph::Puzzle, "Local app".into()),
                 Choice::LoadProfile(_) => (Glyph::Radio, "Profile".into()),
                 Choice::Draft(_) => (Glyph::ArrowUp, "Compose".into()),
+                Choice::Room(_) => (Glyph::MessagesSquare, "LAN room".into()),
                 Choice::Open(p) => (
                     match p {
                         Overlay::Connect => Glyph::Radio,

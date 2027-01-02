@@ -1,3 +1,32 @@
+## iarsee 0.2.0 · Independence — unreleased
+
+The integration branch adds a welcome panel with a shortcut to saved
+messages and device management, private direct
+LAN rooms, an independent device identity and two consent-based room apps.
+If a connection breaks while both clients are open, the same two devices can
+[reconnect](GUIDE.md#reconnect-after-an-interruption) with a fresh invitation.
+The interrupted chat and draft stay read-only. Each new session needs fresh
+app approvals. You can also save separate encrypted chat and draft copies
+for offline review. The optional [protected outbox](GUIDE.md#queue-text-for-delivery-after-restart)
+lets two saved devices queue text offline and exchange it after restarting.
+Each person reviews a fresh connection and can send the first queued
+message or receive only. Ordinary live chat still ends on exit.
+
+Create and simulate a poll in [App Studio](docs/app-studio.md), customize
+a [workspace](docs/workspace-manager.md) or draw a sprite. Each tool
+can exchange unencrypted JSON files. A saved device can keep one encrypted
+project and one template through an explicit save and review. Two matching
+clients can offer a compact Studio poll or counter in a verified room and
+exchange custom tab layouts. Each new session requires fresh approval.
+Interrupted Studio sessions can recover in memory while both clients remain
+open. Both people must renew sharing and explicitly sync their earlier edits.
+
+The Tailcat preview includes resumable transfers and paired definitions.
+The three-person MLS and asynchronous mailbox experiments remain isolated
+from the desktop. See [privacy and delivery](docs/privacy-and-delivery.md),
+[setup](GUIDE.md#private-lan-rooms) and the [release gates](docs/independence.md).
+No public Independence build has been issued.
+
 ## iarsee 0.1.4 · Ritz — desktop preview
 
 [Download Ritz](https://github.com/mojomast/iarsee/releases/tag/v0.1.4) for Windows, Linux or macOS. Start offline in **iarsee Lab**, then use **Ctrl+N** (**⌘N** on macOS) to connect when you're ready.

@@ -1,0 +1,33 @@
+[package]
+name = "irc-mailbox"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[lib]
+path = "lib.rs"
+
+[[bin]]
+name = "mailbox"
+path = "main.rs"
+
+[dependencies]
+openmls = "=0.10.0"
+openmls_basic_credential = "=0.7.0"
+openmls_rust_crypto = "=0.7.0"
+iarsee-direct = { path = "../../crates/direct" }
+tokio = { version = "1", features = ["rt", "macros", "io-util", "time"] }
+iarsee-private-store = { path = "../../crates/private-store" }
+ring = "0.17"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+zeroize = "1.9"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.dev]
+debug = 0
+incremental = false

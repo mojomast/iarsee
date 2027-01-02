@@ -4,8 +4,8 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT"
 
-VERSION="0.1.4"
-CODENAME="Ritz"
+VERSION="0.2.0"
+CODENAME="Independence"
 DEB_VERSION="${VERSION}-1"
 ARCH="$(uname -m)"
 DEB_ARCH="$(dpkg --print-architecture)"
@@ -62,7 +62,7 @@ PREFIX="$STAGE/$RELEASE_BASE"
 RESOURCES="$PREFIX/share/iarsee"
 mkdir -p \
   "$PREFIX/bin" \
-  "$RESOURCES"/{assets,themes,plugins,sdk/beacon,demos/duet,docs/screenshots,catalog/maple} \
+  "$RESOURCES"/{assets,themes,plugins,sdk/beacon,demos/duet,demos/ready-board,docs/screenshots,catalog/maple} \
   "$PREFIX/share"/{applications,metainfo,icons/hicolor/scalable/apps}
 
 install -m 0755 target/release/iarsee "$PREFIX/bin/iarsee"
@@ -97,17 +97,19 @@ install -m 0644 "$RESOURCES/plugins/beacon/plugin.toml" "$RESOURCES/sdk/beacon/p
 # Duet remains source-only; Go is not required to build the desktop package.
 install -m 0644 demos/duet/{README.md,go.mod,go.sum} demos/duet/*.go "$RESOURCES/demos/duet/"
 stage_native_manifest demos/duet/plugin.toml "$RESOURCES/demos/duet/plugin.toml" duet
+install -m 0644 demos/ready-board/{README.md,gravity.json,ready.json,switches.json,pixel.json} "$RESOURCES/demos/ready-board/"
 
-# Mirror tracked documentation and screenshots, including newly added files.
+# Mirror tracked documentation, screenshots and SDK integration tests.
 python3 - "$RESOURCES" <<'PY'
 from pathlib import Path
 import shutil
 import subprocess
 import sys
+from package_macos import check_sdk_resources
 
 destination = Path(sys.argv[1])
 tracked = subprocess.check_output(
-    ["git", "ls-files", "-z", "--", "*.md", "docs/screenshots"]
+    ["git", "ls-files", "-z", "--", "*.md", "docs/screenshots", "sdk/tests"]
 ).decode().split("\0")
 for name in filter(None, tracked):
     source = Path(name)
@@ -116,6 +118,7 @@ for name in filter(None, tracked):
     target = destination / source
     target.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(source, target)
+check_sdk_resources(destination)
 PY
 install -m 0644 assets/iarsee.png assets/OFL.txt "$RESOURCES/assets/"
 install -m 0644 assets/OFL.txt "$RESOURCES/docs/OFL.txt"

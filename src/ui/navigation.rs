@@ -28,6 +28,9 @@ impl Iarsee {
             12 => Choice::Run("/mentions".into()),
             13 => Choice::Open(Overlay::Avatars),
             14 => Choice::Open(Overlay::Appearance),
+            15 => Choice::Open(Overlay::AppStudio),
+            16 => Choice::Open(Overlay::Workspaces),
+            17 => Choice::Open(Overlay::Pixels),
             _ => return None,
         })
     }

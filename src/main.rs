@@ -24,9 +24,10 @@ mod ui;
 mod workspace;
 
 use gpui_kit::{component::TitleBar, *};
+use iarsee_native as native;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const CODENAME: &str = "Ritz";
+const CODENAME: &str = "Independence";
 
 fn spawn_main_window(handle: tokio::runtime::Handle, cx: &mut App) {
     let bounds = ui::layout::startup_bounds(cx)
@@ -164,6 +165,9 @@ fn install_macos_menus(cx: &mut App) {
                 MenuItem::action("Extensions", Plugins),
                 MenuItem::action("Plugin Marketplace…", Marketplace),
                 MenuItem::action("Script Studio…", ScriptStudio),
+                MenuItem::action("App Studio…", AppStudio),
+                MenuItem::action("Workspace Manager…", Workspaces),
+                MenuItem::action("Sprite Editor…", Pixels),
                 MenuItem::separator(),
                 MenuItem::action("About iarsee", About),
             ],
@@ -214,6 +218,7 @@ fn main() {
     });
     app.run(move |cx| {
         init(cx);
+        ui::bind_room_keys(cx);
         #[cfg(target_os = "macos")]
         install_macos_menus(cx);
         cx.text_system()

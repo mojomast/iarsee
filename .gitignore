@@ -6,6 +6,8 @@ __pycache__/
 /*.zip
 /*.zip.sha256
 /iarsee-*.png
+/iarsee-poster.svg
+/iarsee-tailcat.svg
 *.exe
 *.pdb
 *.sqlite3*

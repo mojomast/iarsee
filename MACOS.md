@@ -60,7 +60,7 @@ python3 check_desktop.py macos dist/macos/iarsee.app
 codesign --verify --deep --strict --verbose=2 dist/macos/iarsee.app
 codesign -d --entitlements :- dist/macos/iarsee.app
 lipo -archs dist/macos/iarsee.app/Contents/MacOS/iarsee
-(cd dist/macos && shasum -a 256 -c iarsee-0.1.4-Ritz-macos-universal-SHA256SUMS.txt)
+(cd dist/macos && shasum -a 256 -c iarsee-0.2.0-Independence-macos-universal-SHA256SUMS.txt)
 ```
 
 The checksum entries are relative to `dist/macos`. Verify the native plugin

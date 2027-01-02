@@ -102,7 +102,7 @@ impl Iarsee {
             .spawn(async move { packages::catalog(&PathBuf::from(folder)) });
         cx.spawn_in(window, async move |weak, cx| {
             let result = task.await;
-            let _ = weak.update_in(cx, |this, _, cx| {
+            Self::update_host(&weak, cx, |this, _, cx| {
                 this.catalog.busy = false;
                 match result {
                     Ok((entries, errors)) => {
@@ -136,7 +136,7 @@ impl Iarsee {
             let result = task
                 .await
                 .unwrap_or_else(|_| Err("Marketplace check stopped.".into()));
-            let _ = weak.update_in(cx, |this, _, cx| {
+            Self::update_host(&weak, cx, |this, _, cx| {
                 this.catalog.busy = false;
                 this.catalog.status = match result {
                     Ok((entries, errors)) => {
@@ -173,7 +173,7 @@ impl Iarsee {
             let result = task
                 .await
                 .unwrap_or_else(|_| Err("Screenshot request stopped.".into()));
-            let _ = weak.update_in(cx, |this, _, cx| {
+            Self::update_host(&weak, cx, |this, _, cx| {
                 this.catalog.busy = false;
                 match result {
                     Ok(mut pixels) => {
@@ -248,7 +248,7 @@ impl Iarsee {
         });
         cx.spawn_in(window, async move |weak, cx| {
             let result = task.await;
-            let _ = weak.update_in(cx, |this, _, cx| {
+            Self::update_host(&weak, cx, |this, _, cx| {
                 this.catalog.busy = false;
                 this.docked = None;
                 this.ws.plugins.command("reload");

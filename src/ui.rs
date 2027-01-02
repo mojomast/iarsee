@@ -18,6 +18,7 @@ use gpui_kit::{
 use std::{collections::HashMap, time::Duration};
 
 mod about;
+mod app_studio;
 mod app_window;
 mod avatars;
 mod catalog;
@@ -25,15 +26,23 @@ mod channel;
 mod chat_window;
 mod chrome;
 mod contacts;
+mod creator_files;
+mod creator_storage;
 mod desktop;
 mod directory;
 mod friends;
 mod links;
 mod navigation;
+mod project_source;
+mod rooms;
+mod simulation_lab;
+mod workspace_apps;
 use navigation::whois_target;
 pub(crate) mod layout;
 mod script_studio;
+mod sprite_editor;
 mod widgets;
+mod workspace_manager;
 use chrome::{Glyph, Menu};
 mod connection;
 mod nick_menu;
@@ -42,6 +51,12 @@ mod phosphor;
 mod pixel_icons;
 mod shell;
 mod timeline;
+mod welcome;
+
+pub(crate) fn bind_room_keys(cx: &mut App) {
+    rooms::bind_room_keys(cx);
+    welcome::bind_keys(cx);
+}
 
 pub mod menu_actions {
     gpui_kit::actions!(
@@ -82,6 +97,9 @@ pub mod menu_actions {
             NextUnread,
             Marketplace,
             ScriptStudio,
+            AppStudio,
+            Workspaces,
+            Pixels,
             Plugins
         ]
     );
@@ -102,9 +120,13 @@ enum Overlay {
     Plugins,
     Catalog,
     Peers,
+    Rooms,
     Directory,
     Friends,
     Studio,
+    AppStudio,
+    Workspaces,
+    Pixels,
     Desktop,
     Avatars,
     Links,
@@ -114,6 +136,12 @@ enum Overlay {
     Review,
     LocalApp,
     About,
+}
+
+impl Overlay {
+    fn creator(self) -> bool {
+        matches!(self, Self::AppStudio | Self::Workspaces | Self::Pixels)
+    }
 }
 
 #[derive(Clone)]
@@ -135,9 +163,11 @@ enum Choice {
     PopApp,
     PopChat,
     Peer(contacts::Action),
+    Room(rooms::Action),
     Directory(directory::Action),
     Friend(friends::Action),
     Studio(script_studio::Action),
+    DefinitionFile(bool),
     Desktop(desktop::Action),
     Avatar(avatars::Action),
     Link(links::Action),
@@ -178,6 +208,15 @@ fn app_command(input: &str) -> Option<(&str, &str)> {
     Some(rest.split_once(char::is_whitespace).unwrap_or((rest, "")))
 }
 
+fn room_command(command: &str) -> Option<rooms::Action> {
+    match command.trim().to_ascii_lowercase().as_str() {
+        "/rooms" | "/room" => Some(rooms::Action::Home),
+        "/room create" => Some(rooms::Action::Create),
+        "/room join" => Some(rooms::Action::Join),
+        _ => None,
+    }
+}
+
 struct Floating {
     x: f32,
     y: f32,
@@ -192,12 +231,21 @@ pub struct Iarsee {
     directory: directory::Directory,
     friends: friends::Friends,
     studio: script_studio::Studio,
+    app_studio: app_studio::Studio,
+    project_source: project_source::Source,
+    simulation_lab: simulation_lab::Lab,
+    workspace_apps: workspace_apps::Apps,
+    workspace_manager: workspace_manager::Manager,
+    sprite_editor: sprite_editor::Editor,
+    creator_files: creator_files::Files,
+    creator_storage: creator_storage::Storage,
     desktop: desktop::Desktop,
     applied_theme: Option<u64>,
     avatars: avatars::Avatars,
     links: links::Links,
     catalog: catalog::Catalog,
     contacts: contacts::Contacts,
+    rooms: rooms::Rooms,
     art_frame: u64,
     art_visible: bool,
     reel: about::Reel,
@@ -219,6 +267,8 @@ pub struct Iarsee {
     forget: Option<usize>,
     overlay: Option<Overlay>,
     panel_focus: FocusHandle,
+    welcome_focus: FocusHandle,
+    dialog_scroll: ScrollHandle,
     menu: Option<Menu>,
     choice: usize,
     drafts: HashMap<Key, String>,
@@ -261,6 +311,21 @@ fn name_color(s: &str, t: &Theme) -> u32 {
 }
 
 impl Iarsee {
+    // A companion may be the most recent window to render this entity.
+    // WeakEntity::update_in follows that association, which disappears when
+    // the companion closes. Use the actual window captured by spawn_in.
+    fn update_host(
+        weak: &WeakEntity<Self>,
+        cx: &mut AsyncWindowContext,
+        update: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>),
+    ) -> bool {
+        let Some(host) = weak.upgrade() else {
+            return false;
+        };
+        cx.update(|window, app| host.update(app, |this, cx| update(this, window, cx)))
+            .is_ok()
+    }
+
     fn metric(&self, compact: f32, spacious: f32) -> f32 {
         if self.ws.compact { compact } else { spacious }
     }
@@ -329,7 +394,14 @@ impl Iarsee {
             })
             .detach();
         }
-        composer.update(cx, |s, cx| s.focus(window, cx));
+        let welcome = !crate::platform::database_path().exists();
+        let panel_focus = cx.focus_handle();
+        let welcome_focus = cx.focus_handle();
+        if welcome {
+            window.focus(&welcome_focus, cx);
+        } else {
+            composer.update(cx, |s, cx| s.focus(window, cx));
+        }
         cx.spawn_in(window, async move |weak, cx| {
             let watcher = theme::watch();
             let mut reload_at = None;
@@ -340,99 +412,95 @@ impl Iarsee {
                 cx.background_executor()
                     .timer(Duration::from_millis(40))
                     .await;
-                if weak
-                    .update_in(cx, |this, window, cx| {
-                        let old = this.ws.active;
-                        if plugins
-                            .as_ref()
-                            .is_some_and(|(_, rx)| rx.try_recv().is_ok())
+                if !Self::update_host(&weak, cx, |this, window, cx| {
+                    let old = this.ws.active;
+                    if plugins
+                        .as_ref()
+                        .is_some_and(|(_, rx)| rx.try_recv().is_ok())
+                    {
+                        rescan_at = Some(std::time::Instant::now() + Duration::from_millis(400));
+                    }
+                    if rescan_at.is_some_and(|at| std::time::Instant::now() >= at) {
+                        rescan_at = None;
+                        this.docked = None;
+                        this.ws.alert = this.ws.plugins.command("reload");
+                        cx.notify();
+                    }
+                    if watcher
+                        .as_ref()
+                        .is_some_and(|(_, rx)| rx.try_recv().is_ok())
+                    {
+                        reload_at = Some(std::time::Instant::now() + Duration::from_millis(180));
+                    }
+                    if reload_at.is_some_and(|when| std::time::Instant::now() >= when) {
+                        reload_at = None;
+                        this.ws.apply_theme(&this.ws.theme.name.clone());
+                        if this.overlay == Some(Overlay::Themes) {
+                            this.theme_list = theme::names()
+                                .iter()
+                                .filter_map(|n| theme::load(n).ok())
+                                .collect();
+                        }
+                        cx.notify();
+                    }
+                    this.ws.focused = window.is_window_active();
+                    let now = std::time::Instant::now();
+                    if now >= next_art
+                        && this.overlay.is_none()
+                        && this.ws.results.is_none()
+                        && this.ws.focused
+                        && this.art_visible
+                        && this.ws.appearance.artwork
+                        && this.ws.appearance.motion
+                        && !cx.reduce_motion()
+                        && landscape::artwork_animates(&this.ws.theme)
+                    {
+                        this.art_frame = this.art_frame.wrapping_add(1);
+                        next_art = now + landscape::ART_FRAME_INTERVAL;
+                        cx.notify();
+                    }
+                    if this.ws.tick() {
+                        this.switched(old, window, cx);
+                        cx.notify();
+                    } else if this.animate_about(cx) {
+                        cx.notify();
+                    }
+                    this.poll_contacts(window, cx);
+                    this.poll_rooms(window, cx);
+                    this.poll_friends(window, cx);
+                    if this.applied_theme != Some(this.ws.theme_revision) {
+                        this.desktop_restore(cx);
+                        this.applied_theme = Some(this.ws.theme_revision);
+                    }
+                    if std::mem::take(&mut this.ws.flash) {
+                        #[cfg(any(target_os = "linux", target_os = "macos"))]
+                        crate::automation::notify_desktop();
+                        #[cfg(windows)]
                         {
-                            rescan_at =
-                                Some(std::time::Instant::now() + Duration::from_millis(400));
-                        }
-                        if rescan_at.is_some_and(|at| std::time::Instant::now() >= at) {
-                            rescan_at = None;
-                            this.docked = None;
-                            this.ws.alert = this.ws.plugins.command("reload");
-                            cx.notify();
-                        }
-                        if watcher
-                            .as_ref()
-                            .is_some_and(|(_, rx)| rx.try_recv().is_ok())
-                        {
-                            reload_at =
-                                Some(std::time::Instant::now() + Duration::from_millis(180));
-                        }
-                        if reload_at.is_some_and(|when| std::time::Instant::now() >= when) {
-                            reload_at = None;
-                            this.ws.apply_theme(&this.ws.theme.name.clone());
-                            if this.overlay == Some(Overlay::Themes) {
-                                this.theme_list = theme::names()
-                                    .iter()
-                                    .filter_map(|n| theme::load(n).ok())
-                                    .collect();
-                            }
-                            cx.notify();
-                        }
-                        this.ws.focused = window.is_window_active();
-                        let now = std::time::Instant::now();
-                        if now >= next_art
-                            && this.overlay.is_none()
-                            && this.ws.results.is_none()
-                            && this.ws.focused
-                            && this.art_visible
-                            && this.ws.appearance.artwork
-                            && this.ws.appearance.motion
-                            && !cx.reduce_motion()
-                            && landscape::artwork_animates(&this.ws.theme)
-                        {
-                            this.art_frame = this.art_frame.wrapping_add(1);
-                            next_art = now + landscape::ART_FRAME_INTERVAL;
-                            cx.notify();
-                        }
-                        if this.ws.tick() {
-                            this.switched(old, window, cx);
-                            cx.notify();
-                        } else if this.animate_about(cx) {
-                            cx.notify();
-                        }
-                        this.poll_contacts(window, cx);
-                        this.poll_friends(window, cx);
-                        if this.applied_theme != Some(this.ws.theme_revision) {
-                            this.desktop_restore(cx);
-                            this.applied_theme = Some(this.ws.theme_revision);
-                        }
-                        if std::mem::take(&mut this.ws.flash) {
-                            #[cfg(any(target_os = "linux", target_os = "macos"))]
-                            crate::automation::notify_desktop();
-                            #[cfg(windows)]
+                            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+                            if let Ok(handle) = window.window_handle()
+                                && let RawWindowHandle::Win32(win) = handle.as_raw()
                             {
-                                use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-                                if let Ok(handle) = window.window_handle()
-                                    && let RawWindowHandle::Win32(win) = handle.as_raw()
-                                {
-                                    crate::automation::flash_window(win.hwnd.get());
-                                }
+                                crate::automation::flash_window(win.hwnd.get());
                             }
                         }
-                        this.layout_tick(window, cx);
-                        for (scope, text) in this.ws.plugins.take_replies() {
-                            if this.ws.links.get(scope.key.0).is_some_and(|link| {
-                                link.endpoint == scope.network
-                                    && link
-                                        .session
-                                        .buffers
-                                        .get(scope.key.1)
-                                        .is_some_and(|b| b.name == scope.channel)
-                            }) && let Err(message) = this.ws.send_scoped(scope.key, &text)
-                            {
-                                this.ws.alert = message;
-                            }
-                            cx.notify();
+                    }
+                    this.layout_tick(window, cx);
+                    for (scope, text) in this.ws.plugins.take_replies() {
+                        if this.ws.links.get(scope.key.0).is_some_and(|link| {
+                            link.endpoint == scope.network
+                                && link
+                                    .session
+                                    .buffers
+                                    .get(scope.key.1)
+                                    .is_some_and(|b| b.name == scope.channel)
+                        }) && let Err(message) = this.ws.send_scoped(scope.key, &text)
+                        {
+                            this.ws.alert = message;
                         }
-                    })
-                    .is_err()
-                {
+                        cx.notify();
+                    }
+                }) {
                     break;
                 }
             }
@@ -440,10 +508,19 @@ impl Iarsee {
         .detach();
         Self {
             contacts: contacts::Contacts::new(&runtime, window, cx),
+            rooms: rooms::Rooms::new(&runtime, window, cx),
             runtime: runtime.clone(),
             directory: directory::Directory::new(window, cx),
             friends: friends::Friends::new(window, cx),
             studio: script_studio::Studio::new(window, cx),
+            app_studio: app_studio::Studio::new(window, cx),
+            project_source: project_source::Source::new(window, cx),
+            simulation_lab: Default::default(),
+            workspace_apps: workspace_apps::Apps::new(window, cx),
+            workspace_manager: workspace_manager::Manager::new(),
+            sprite_editor: Default::default(),
+            creator_files: Default::default(),
+            creator_storage: Default::default(),
             desktop: desktop::Desktop::new(window, cx),
             applied_theme: None,
             avatars: avatars::Avatars::new(window, cx),
@@ -469,8 +546,10 @@ impl Iarsee {
             floating: None,
             tls: true,
             forget: None,
-            overlay: None,
-            panel_focus: cx.focus_handle(),
+            overlay: welcome.then_some(Overlay::Welcome),
+            panel_focus,
+            welcome_focus,
+            dialog_scroll: ScrollHandle::default(),
             menu: None,
             choice: 0,
             drafts: HashMap::new(),
@@ -582,10 +661,19 @@ impl Iarsee {
     }
 
     fn leave_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overlay == Some(Overlay::AppStudio) {
+            self.app_studio.click_token = std::rc::Rc::new(());
+        } else if self.overlay == Some(Overlay::Workspaces) {
+            self.workspace_manager.invalidate();
+        }
+        self.creator_files = Default::default();
+        self.creator_storage = Default::default();
+        self.dialog_scroll = ScrollHandle::default();
         match self.overlay {
             Some(Overlay::Directory) => self.ws.channel.directory.clear(),
             Some(Overlay::Friends) => self.friends.hide(window, cx),
             Some(Overlay::Peers) => self.contacts.hide(window, cx),
+            Some(Overlay::Rooms) => self.rooms.hide(window, cx),
             Some(Overlay::Connect) => self.clear_password(window, cx),
             Some(Overlay::Links) => self.links.cancel(),
             _ => {}
@@ -657,6 +745,8 @@ impl Iarsee {
                 Overlay::Connect | Overlay::Palette | Overlay::Join | Overlay::Search
             ) {
                 s.focus(window, cx);
+            } else if panel == Overlay::Welcome {
+                window.focus(&self.welcome_focus, cx);
             } else {
                 // Keep typing in a dialog from modifying the draft behind it.
                 window.focus(&self.panel_focus, cx);
@@ -667,7 +757,7 @@ impl Iarsee {
         } else if panel == Overlay::Catalog {
             self.open_catalog(window, cx);
         } else if panel == Overlay::Peers {
-            self.contacts.unread = false;
+            self.contacts.open();
         } else if panel == Overlay::Directory {
             self.open_directory(nick, window, cx);
         } else if panel == Overlay::Friends {
@@ -684,6 +774,14 @@ impl Iarsee {
     }
 
     fn act(&mut self, action: Choice, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overlay.is_some_and(Overlay::creator)
+            && matches!(
+                action,
+                Choice::Run(_) | Choice::NextUnread | Choice::Draft(_) | Choice::Submit
+            )
+        {
+            return;
+        }
         let old = self.ws.active;
         let menu = self.menu.take();
         self.ws.alert.clear();
@@ -694,7 +792,20 @@ impl Iarsee {
                 self.choice = 0;
             }
             Choice::Dismiss => {}
+            Choice::DefinitionFile(save) => self.pick_definition(save, window, cx),
             Choice::Peer(action) => self.peer_action(action, window, cx),
+            Choice::Room(action) => {
+                if self.overlay != Some(Overlay::Rooms) {
+                    if !matches!(
+                        action,
+                        rooms::Action::Home | rooms::Action::Create | rooms::Action::Join
+                    ) {
+                        return;
+                    }
+                    self.open(Overlay::Rooms, window, cx);
+                }
+                self.room_action(action, window, cx);
+            }
             Choice::Directory(action) => self.directory_action(action, window, cx),
             Choice::Friend(action) => self.friend_action(action, window, cx),
             Choice::Studio(action) => self.studio_action(action, window, cx),
@@ -707,7 +818,10 @@ impl Iarsee {
             }
             Choice::Bind(slot, forward) => self.ws.change_binding(slot, forward),
             Choice::ResetKeys => self.ws.reset_bindings(),
-            Choice::Page(older) => self.ws.search_page(older),
+            Choice::Page(older) => {
+                self.dialog_scroll = ScrollHandle::default();
+                self.ws.search_page(older);
+            }
             Choice::RefineSearch => {
                 let text = self.ws.search_text().to_owned();
                 self.open(Overlay::Search, window, cx);
@@ -808,7 +922,12 @@ impl Iarsee {
             }
             Choice::Run(cmd) => {
                 self.close(window, cx);
-                if let Some(nick) = whois_target(&cmd) {
+                if let Some(action) = room_command(&cmd) {
+                    self.act(Choice::Room(action), window, cx);
+                } else if let Some(page) = contacts::Page::command(&cmd) {
+                    self.open(Overlay::Peers, window, cx);
+                    self.peer_action(contacts::Action::Page(page), window, cx);
+                } else if let Some(nick) = whois_target(&cmd) {
                     self.show_whois(nick, window, cx);
                 } else if let Err(err) = self.ws.submit(&cmd) {
                     self.ws.alert = err
@@ -968,6 +1087,9 @@ impl Iarsee {
                     "/peers" => Some(Overlay::Peers),
                     "/list" => Some(Overlay::Directory),
                     "/studio" => Some(Overlay::Studio),
+                    "/appstudio" => Some(Overlay::AppStudio),
+                    "/workspaces" => Some(Overlay::Workspaces),
+                    "/pixels" => Some(Overlay::Pixels),
                     "/desktop" => Some(Overlay::Desktop),
                     "/avatars" => Some(Overlay::Avatars),
                     "/friends" => Some(Overlay::Friends),
@@ -981,7 +1103,14 @@ impl Iarsee {
                     _ => None,
                 };
                 let app = app_command(&input);
-                let result = if let Some(nick) = whois_target(&input) {
+                let result = if let Some(action) = room_command(&lower) {
+                    self.act(Choice::Room(action), window, cx);
+                    Ok(())
+                } else if let Some(page) = contacts::Page::command(&lower) {
+                    self.open(Overlay::Peers, window, cx);
+                    self.peer_action(contacts::Action::Page(page), window, cx);
+                    Ok(())
+                } else if let Some(nick) = whois_target(&input) {
                     self.show_whois(nick, window, cx);
                     Ok(())
                 } else if let Some(id) = lower.strip_prefix("/demos ") {
@@ -1049,6 +1178,14 @@ impl Iarsee {
 
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let k = &event.keystroke;
+        if self.page_dialog(k, cx)
+            || self.room_key(k, window, cx)
+            || self.welcome_key(k, window, cx)
+        {
+            cx.stop_propagation();
+            window.prevent_default();
+            return;
+        }
         let key = k.key.as_str();
         let primary = crate::platform::primary_modifier(&k.modifiers);
         if let Some(m) = self.menu
@@ -1095,6 +1232,10 @@ impl Iarsee {
         cx: &mut Context<Self>,
     ) {
         let key = k.key.as_str();
+        if self.overlay.is_some_and(Overlay::creator) && key != "escape" {
+            // Editable project fields and the pixel grid own their keystrokes.
+            return;
+        }
         let action = match (primary, key) {
             (_, "f10") => Choice::Menu(Menu::Iarsee),
             (_, "f1") => Choice::Open(Overlay::About),
@@ -1205,6 +1346,16 @@ impl Iarsee {
 #[cfg(test)]
 mod tests {
     use super::app_command;
+
+    #[test]
+    fn room_commands_are_local_and_exact() {
+        use super::{room_command, rooms::Action};
+        assert!(matches!(room_command(" /ROOM join "), Some(Action::Join)));
+        assert!(matches!(room_command("/room create"), Some(Action::Create)));
+        assert!(matches!(room_command("/rooms"), Some(Action::Home)));
+        assert!(room_command("/join #irc").is_none());
+        assert!(room_command("/room join extra").is_none());
+    }
 
     #[test]
     fn local_app_arguments_are_preserved() {

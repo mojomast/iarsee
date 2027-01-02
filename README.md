@@ -5,18 +5,36 @@
 <h1 align="center">iarsee</h1>
 
 <p align="center">
-  An IRC client for Windows, Linux and macOS, written in Rust.<br>
+  Private LAN rooms and desktop IRC for Windows, Linux and macOS, written in Rust.<br>
   Movable conversations, hand-drawn pixel type and apps that work through ordinary chat.
 </p>
 
 <p align="center">
-  <strong>0.1.4 · Ritz</strong><br>
+  <strong>0.2.0 · Independence — development branch</strong><br>
   <a href="https://github.com/mojomast/iarsee/releases/tag/v0.1.4">Download Ritz</a> ·
   <a href="RELEASE.md">Release notes</a> ·
   <a href="GUIDE.md">User guide</a> ·
   <a href="plugins/README.md">Build an app</a> ·
   <a href="PLAN.md">Roadmap</a>
 </p>
+
+**Your conversations. Your applications. Your rules.** In this development
+build, open `/rooms` for direct two-person LAN chat, Pixel Board and Checklist.
+Two saved devices can also [queue text for delivery after restart](GUIDE.md#queue-text-for-delivery-after-restart).
+You can [save a personal room layout](GUIDE.md#save-a-personal-room-layout)
+locally and apply it manually without restoring app permissions. To suggest
+a starting view to someone else, [copy a bundled template](GUIDE.md#share-a-starting-view)
+during setup. It excludes personal window positions and private room data.
+See the [room walkthrough](GUIDE.md#private-lan-rooms), [verification
+ledger](docs/independence.md) and [roadmap](PLAN.md). The published Ritz
+download predates these features.
+
+Try the [offline creator tools](GUIDE.md#local-creator-tools-in-independence)
+without a developer toolchain. Use `/appstudio` to edit a poll and try it
+with synthetic participants. Use `/workspaces` to customize a template or
+`/pixels` to draw a sprite. [Review what gets saved and shared](docs/privacy-and-delivery.md)
+before exporting a file. In a verified two-device room, [run a poll together](docs/app-studio.md#run-a-project-together)
+or [share a custom tab layout](docs/workspace-manager.md#use-and-share-a-custom-room-layout).
 
 ![Ritz in the offline iarsee Lab with pixel portraits and the channel switchbar](docs/screenshots/ritz-workspace.png)
 
@@ -60,6 +78,14 @@ In the offline Lab, press **F4** to browse channels. Try `/whois fern` for a nic
 | [Desktop & colors](DESKTOP.md) | Ritz · **F1** |
 | --- | --- |
 | ![Theme editor in the offline Lab](docs/screenshots/ritz-desktop.png) | ![Ritz title artwork and release reel](docs/screenshots/ritz.png) |
+
+## Tailcat development preview
+
+These changes are on `feature/tailcat`, after the 0.1.4 release. Use this build on **both** devices for one-to-one sessions. Ordinary IRC works independently.
+
+- `/friends` → **Trusted devices** lets you save and manually restore your own key using the system credential store. Fresh temporary keys remain the default.
+- `/transfers` shows queued files and progress. Pause, resume or cancel a transfer. After a connection loss, an identical re-offer can resume an interrupted download for up to ten minutes while iarsee stays open.
+- `/peerapps` lets you try **Orbit Drop**, **Twin Switches**, **Ready Lights** and **Pixel Together** offline. Pair via `/peers` to play together. Both people approve each round. [Write a paired app](demos/ready-board/README.md) · [Pairing and limits](PEERS.md).
 
 ## Also available in Vermont
 
@@ -137,7 +163,7 @@ Try `/demos quiz` in **#lounge**. Choose **Ask**, review the question and send i
 
 **Build an app.** Use [host-rendered widgets](WIDGETS.md), request a 1 KiB snapshot, and try `/plugin reload` or `--watch-plugins` while editing. Rescanning expires all grants. [Signed local installs and updates](PACKAGES.md) pin the publisher key you verify independently.
 
-The Tailcat examples request draft access only. Keep peer invitations out of IRC, including private messages. Beacon tests a local connection. Duet’s public relay and cross-network behavior are still unverified. Read the [trusted-contact design](PEERS.md) before experimenting.
+Beacon and Duet request draft access only. Keep peer invitations out of IRC, including private messages. Beacon tests a local connection. Duet’s public relay and cross-network behavior are still unverified. Read the [trusted-contact design](PEERS.md) before experimenting.
 
 ## How it works
 
@@ -174,6 +200,7 @@ The source checkout includes seven Wasm examples and the optional Maple package.
 | [0.1.2 · Supernintendo Chalmers](https://github.com/mojomast/iarsee/releases/tag/v0.1.2-windows.1) | Channel management, opt-in logins, layout restoration, scoped app automation and separate app windows. |
 | [0.1.3 · Vermont](https://github.com/mojomast/iarsee/releases/tag/v0.1.3-windows.1) | Local catalog, scripting, detached chats, trusted contacts, seasonal artwork and desktop ports. |
 | [0.1.4 · Ritz](https://github.com/mojomast/iarsee/releases/tag/v0.1.4) | Windows, Linux and macOS downloads, channel browser, Script Studio, marketplace, friends, group chat, desktop customization and unread navigation. |
+| **0.2.0 · Independence (in development)** | Private LAN messaging, manual reconnect, protected outbox and shared apps. Windows Credential Manager passed a hosted restart probe. Physical LAN and macOS/Linux vault checks remain open. |
 | **Next** | Broader server and bouncer testing, keyboard access, versioned SDK tooling and scripting compatibility tests. |
 | **Validation** | Multi-monitor focus and scaling, real-device peer transfers, native packaging and signing. |
 

@@ -1,5 +1,12 @@
 # iarsee roadmap
 
+**Your conversations. Your applications. Your rules.**
+
+The long-term aim is *iarsee — A programmable private internet for you
+and your friends.* People should be able to assemble a shared desktop
+while keeping personal settings, local data and permissions under their
+own control. See the [comparison of existing platforms](docs/competitive.md).
+
 This roadmap covers the desktop previews. The order reflects priorities, with
 acceptance criteria for deciding when a feature is ready. There are no
 committed dates for later milestones.
@@ -56,7 +63,81 @@ for the tests and packaging process.
   plus explicit HTTPS link review and image previews.
 - [Desktop preview](https://github.com/mojomast/iarsee/releases/tag/v0.1.4) for Windows x64, Linux x86_64 and universal macOS. See [native verification](PORTING.md).
 
-## Next · everyday use
+## Independence through 1.0
+
+Development is on one integration line for **0.2.0 · Independence**.
+Each row below is a release gate. A tested component can ship earlier once
+its desktop integration and failure cases pass. See the [integration
+ledger](docs/independence.md) for evidence and open work.
+
+| Target | What users should be able to do | Evidence required |
+| --- | --- | --- |
+| **0.2 Independence** | Choose Create Room, Join Room, IRC or Lab. Exchange private messages directly on a LAN with no accounts or internet. | Two processes, then two desktop machines with internet blocked. Confirm the destination, keys, expiry, leave and delivery states. Time ten fresh setups; target median under 60 seconds. |
+| **0.3 Identity** | Keep a device, recognize a contact and notice a replacement. Choose a portrait or scan an invitation. | Test vault denial, lost devices, revocation, local encryption, migration and recovery on each OS. Inspect journals and backups. |
+| **0.4 Everywhere** | Recover from a broken connection and see which messages arrived. Opt into remote routes. | Crash at each write boundary; reconnect with bounded retries, gaps and duplicates. Separately test non-overlapping uptime via an authenticated ciphertext mailbox with quotas, expiry and deletion. |
+| **0.5 Playground** | Draw and maintain a list or poll together. | Three clients converge after concurrent edits, loss and replay; revoking access stops queued effects. Restore protected app state after restart. |
+| **0.6 Workshop** | Modify a starter locally, simulate multiple participants and inspect permissions. | An unfamiliar developer completes a change in ten minutes. Test version negotiation, quotas, isolation, stale output and existing v3 apps. Evaluate Script Studio against synthetic events only. |
+| **0.7 Community** | Invite, remove, leave and block in private groups. | Authenticated membership changes survive contention. Three members keep communicating when the creator leaves. Rejoining requires current authorization. |
+| **0.8 Pocket** | Use the same messaging engine without the desktop shell. | Headless interoperability fixtures, mobile compilation and lifecycle study, background and memory budgets. |
+| **0.9 Trust** | Understand privacy limits, recover safely and verify an installation. | Start now: threat model, dependency and permission reviews, data-loss drills, platform measurements, reproducible test instructions and packaging checks. |
+| **1.0 Public release** | Rely on supported clients for daily conversations. | Independent security assessment and retest, zero unresolved critical/high findings or known data-loss defects, 30 days of daily use on all three OSes, complete keyboard journeys and screen-reader/scaling checks, signed packages, notarized macOS distribution, verifiable updates and documented limitations. |
+
+The full acceptance run uses Alice, Bob and Charlie. Bob goes offline
+while the other two edit, catches up, then continues with Charlie after
+Alice exits. Alice must catch up on return. Record every service used.
+The legacy trusted-host rooms cannot pass the creator-offline test.
+
+### Rooms as workspaces
+
+- **0.2, first priority:** direct private messaging, device continuity,
+  protected storage, delivery and recovery. The preview supports manual
+  reconnect, offline draft and chat copies, and reviewed delivery from a
+  separate protected outbox after restart. Both devices must be reachable.
+  Personal room layouts now save a starting view and two window rectangles
+  under a separate key. Verify restart on each platform and changes of
+  display before relying on placement. Fresh Create and Join can review
+  one of four bundled templates for this setup. Validate the handoff on
+  two physical machines and confirm each app needs separate approval.
+- **0.3–0.5:** extend protected recovery to app state, introduce
+  versioned resources and revocable transfers. Bring the isolated sprite
+  handoff and SDK poll into reviewed room apps. Add personal notes,
+  dashboards and tasks. Separate saved edits from transient presence.
+- **0.2 creator preview:** [App Studio](docs/app-studio.md) and
+  [Workspace Manager](docs/workspace-manager.md) support local editing,
+  consent review, synthetic simulation, and portable definitions. Complete
+   keyboard-only operation and multi-platform storage testing. Two-device
+   live polls and counters now bind both decisions to the room and exact
+   version. Next, recover values after independent restart and reapproval.
+- **0.6:** extend the graphical tools with the SDK starter workflow.
+  The source checkout's offline CLI can compare two validated
+  projects. Review source and licenses before remixing;
+  preserve lineage and issue new identities. Extend signed packages with
+  inspect, disable, update, rollback, export, deletion and uninstall.
+  Keep receipt, installation, trust, grants and execution distinct.
+- **0.7–0.9:** before enabling groups on the desktop, test durable
+  freshness, crash recovery after MLS processing, membership contention
+  and authenticated catch-up across independent processes. The experimental
+  mailbox can promote an authenticated staged body after restart. Close
+  the earlier gap between MLS processing and protected staging before
+  enabling delivery through a self-hosted service.
+  Then add verified communities, shared launchers, documents, games
+  and dashboards. Templates suggest layouts, themes and tools. Test
+  Friends, Arcade, Personal and Music Room after their components work.
+  Keep notifications, network, automation, typography, contrast, motion
+  and windows local. Profile performance and review cross-app data flows.
+- **1.0 acceptance extension:** repeat the creator-offline journey in
+  Creative Studio. Transfer a sprite with approval, remix a poll and
+  review it on another device. Rejoin, converge and export the workspace.
+  Import on a fresh device with zero private data or inherited privileges.
+- **Beyond 1.0:** assess webxdc compatibility, Wasm Component Model
+  bindings, JavaScript/TypeScript tooling, portable skins and sounds,
+  more mobile targets, collaborative games, tile editors and sequencers.
+  Consider `/build` only with an explicit provider choice, a preview of
+  exactly what leaves the device, validation against the public schema,
+  isolated execution and ordinary grant review. No model receives room
+  history, credentials or authority to expand its own permissions.
+
+## Continuing IRC and desktop work
 
 | Work | What would demonstrate readiness |
 | --- | --- |

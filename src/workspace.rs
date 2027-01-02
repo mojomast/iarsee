@@ -16,7 +16,8 @@ pub type Key = (usize, usize);
 
 pub const PAGE_SIZE: usize = 25;
 const DEFAULT_BINDINGS: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
-pub const KEY_LABELS: [&str; 15] = [
+// Saved function-key bindings use these indices. Append new choices only.
+pub const KEY_LABELS: [&str; 18] = [
     "Unassigned",
     "Next unread",
     "Unread inbox",
@@ -32,6 +33,9 @@ pub const KEY_LABELS: [&str; 15] = [
     "Mentions",
     "Pixel portraits",
     "Type & effects",
+    "App Studio",
+    "Workspace Manager",
+    "Sprite Editor",
 ];
 
 pub struct Link {

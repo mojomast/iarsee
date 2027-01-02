@@ -149,6 +149,12 @@ impl Menu {
             ],
             Menu::Chat => vec![
                 (
+                    MessagesSquare,
+                    "Private LAN rooms",
+                    "/rooms",
+                    Choice::Room(rooms::Action::Home),
+                ),
+                (
                     Hash,
                     "Join channel",
                     if mac { "⌘T" } else { "Ctrl T" },

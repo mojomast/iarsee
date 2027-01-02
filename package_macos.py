@@ -9,12 +9,13 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 
-VERSION = "0.1.4"
-BUILD_VERSION = "0.1.4"
-CODENAME = "Ritz"
-CODENAME_SLUG = "Ritz"
+VERSION = "0.2.0"
+BUILD_VERSION = "0.2.0"
+CODENAME = "Independence"
+CODENAME_SLUG = "Independence"
 BUNDLE_ID = "com.mojomast.iarsee"
 BASE_NAME = f"iarsee-{VERSION}-{CODENAME_SLUG}-macos"
 
@@ -300,6 +301,8 @@ def copy_tracked_resources(resources_dir: Path) -> None:
     )
     # Required release inputs may not yet be tracked in a development checkout.
     required = (
+        *(f"demos/ready-board/{name}" for name in
+          ("README.md", "gravity.json", "ready.json", "switches.json", "pixel.json")),
         "themes/vermont.json", "themes/ritz.json", "catalog/maple/package.toml",
         "catalog/maple/plugin.toml", "catalog/maple/maple.wat",
         "MACOS.md", "PORTING.md", "UNIX-WORKERS.md", "CHAT-WINDOWS.md",
@@ -313,6 +316,41 @@ def copy_tracked_resources(resources_dir: Path) -> None:
         dst = resources_dir / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, dst)
+
+
+NATIVE_MANIFESTS = {
+    "poll": Path("sdk/poll.toml"),
+    "spark": Path("sdk/spark.toml"),
+    "beacon": Path("sdk/beacon/plugin.toml"),
+}
+
+
+def check_sdk_resources(resources_dir: Path) -> None:
+    """Check the staged standalone SDK before packaging on Linux or macOS."""
+    required = (
+        "Cargo.toml", "Cargo.lock", "README.md",
+        "src/lib.rs", "src/shared.rs", "src/shared/poll.rs", "src/shared/sequencer.rs",
+        "src/shared/checklist.rs", "src/shared/pixel_board.rs",
+        "examples/poll.rs", "examples/spark.rs", "examples/shared_poll.rs",
+        "examples/shared_sequencer.rs", "examples/shared_dashboard.rs",
+        "tests/shared.rs", "tests/checkpoints.rs",
+        "spark/README.md", "spark/LICENSE.md",
+        "beacon/Cargo.toml", "beacon/Cargo.lock", "beacon/README.md", "beacon/LICENSE",
+        "beacon/THIRD_PARTY_NOTICES.md", "beacon/DEPENDENCY_LICENSES.txt",
+        "beacon/src/main.rs", "beacon/src/relay.rs", "beacon/src/wire.rs",
+    )
+    for name in required:
+        path = resources_dir / "sdk" / name
+        if path.is_symlink() or not path.is_file() or not path.stat().st_size:
+            raise ValueError(f"Missing, empty or linked SDK resource: {path}")
+    for app, manifest in NATIVE_MANIFESTS.items():
+        sdk = resources_dir / manifest
+        installed = resources_dir / "plugins" / app / "plugin.toml"
+        if sdk.is_symlink() or not sdk.is_file() or sdk.read_bytes() != installed.read_bytes():
+            raise ValueError(f"SDK manifest missing or differs from installed plugin: {sdk}")
+        spec = tomllib.loads(sdk.read_text(encoding="utf-8"))
+        if spec.get("id") != app or spec.get("component") != app:
+            raise ValueError(f"Unexpected Unix SDK component in {sdk}")
 
 
 def sign_bundle(app_bundle: Path, identity: str, entitlements: Path) -> None:
@@ -339,15 +377,27 @@ def sign_bundle(app_bundle: Path, identity: str, entitlements: Path) -> None:
     )
 
 
+def build_image(command: list[str]) -> None:
+    """Retry only the transient source-volume contention seen on hosted macOS."""
+    for delay in (2, 5, None):
+        result = subprocess.run(command, stderr=subprocess.PIPE, text=True)
+        if result.stderr:
+            sys.stderr.write(result.stderr)
+        if result.returncode == 0:
+            return
+        if delay is None or "hdiutil: create failed - Resource busy" not in result.stderr.splitlines():
+            result.check_returncode()
+        time.sleep(delay)
+
+
 def create_dmg(app_bundle: Path, dmg_path: Path, volname: str) -> None:
-    if dmg_path.exists():
-        dmg_path.unlink()
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory(dir=dmg_path.parent) as tmp:
+        candidate = Path(tmp) / dmg_path.name
         stage = Path(tmp) / "dmg-stage"
         stage.mkdir()
         subprocess.run(["ditto", str(app_bundle), str(stage / "iarsee.app")], check=True)
         (stage / "Applications").symlink_to("/Applications")
-        subprocess.run(
+        build_image(
             [
                 "hdiutil",
                 "create",
@@ -360,10 +410,10 @@ def create_dmg(app_bundle: Path, dmg_path: Path, volname: str) -> None:
                 "UDZO",
                 "-imagekey",
                 "zlib-level=9",
-                str(dmg_path),
-            ],
-            check=True,
+                str(candidate),
+            ]
         )
+        candidate.replace(dmg_path)
 
 
 def create_zip(app_bundle: Path, zip_path: Path) -> None:
@@ -433,12 +483,7 @@ def main() -> None:
     copy_tracked_resources(resources_dir)
 
     # Native macOS plugin binaries + macOS-adjusted plugin.toml
-    native_manifests = {
-        "poll": Path("sdk/poll.toml"),
-        "spark": Path("sdk/spark.toml"),
-        "beacon": Path("sdk/beacon/plugin.toml"),
-    }
-    for app, manifest_src in native_manifests.items():
+    for app, manifest_src in NATIVE_MANIFESTS.items():
         plugin_dir = resources_dir / "plugins" / app
         plugin_dir.mkdir(parents=True, exist_ok=True)
         exe_dst = plugin_dir / app
@@ -450,6 +495,9 @@ def main() -> None:
             raise ValueError(f"Unexpected native component in {manifest_src}")
         manifest_text = manifest_text.replace(old, f'component = "{app}"')
         (plugin_dir / "plugin.toml").write_text(manifest_text, encoding="utf-8")
+        (resources_dir / manifest_src).write_text(manifest_text, encoding="utf-8")
+
+    check_sdk_resources(resources_dir)
 
     # Dependency notices
     generate_notices(resources_dir, f"macOS ({args.arch})", ARCH_TARGETS[args.arch])

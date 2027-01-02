@@ -105,7 +105,7 @@ impl Iarsee {
                 cx.background_executor()
                     .timer(deadline.saturating_duration_since(std::time::Instant::now()))
                     .await;
-                let _ = weak.update_in(cx, |this, _, cx| {
+                Self::update_host(&weak, cx, |this, _, cx| {
                     if this.overlay == Some(Overlay::Directory) {
                         cx.notify();
                     }

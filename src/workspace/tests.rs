@@ -373,6 +373,9 @@ fn detached_composer_stays_bound_when_main_selection_changes() {
         "/quit",
         "/msg elsewhere hello",
         "iarsee-peer-v1.example",
+        "iarsee-device-v1.example",
+        "iarsee-room-v1.example",
+        "iarsee-outbox-v1.example",
         "bad\r\nline",
     ] {
         assert!(ws.send_chat_message(dock, input).is_err());

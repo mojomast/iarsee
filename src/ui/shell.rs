@@ -428,6 +428,35 @@ impl Iarsee {
             .border_t_1()
             .border_color(rgb(t.border))
             .bg(rgb(t.surface))
+            .when_some(self.hidden_room_status(), |bar, status| {
+                bar.child(
+                    self.tap("return-to-room", Choice::Open(Overlay::Rooms), cx)
+                        .flex_none()
+                        .h_full()
+                        .px_2()
+                        .gap_2()
+                        .bg(dim(t.accent, 24))
+                        .border_r_1()
+                        .border_color(rgb(t.border))
+                        .child(self.icon(Glyph::MessagesSquare, 14., t.accent))
+                        .child(tag("Private room", t.text))
+                        .child(tag(status, t.secondary))
+                        .child(tag("Return", t.accent))
+                        .child(self.icon(Glyph::ChevronRight, 12., t.accent))
+                        .tooltip({
+                            let colors = (t.raised, t.border, t.text, t.accent);
+                            move |_, cx| {
+                                cx.new(|_| {
+                                    chrome::Hint(
+                                        "Return to manage or leave the room   /rooms",
+                                        colors,
+                                    )
+                                })
+                                .into()
+                            }
+                        }),
+                )
+            })
             .child(tabs)
             .child(
                 self.tap("status", Choice::Switch((n, 0)), cx)
@@ -671,6 +700,15 @@ impl Render for Iarsee {
             .on_action(cx.listener(|this, _: &menu_actions::ScriptStudio, w, cx| {
                 this.act(Choice::Open(Overlay::Studio), w, cx);
             }))
+            .on_action(cx.listener(|this, _: &menu_actions::AppStudio, w, cx| {
+                this.act(Choice::Open(Overlay::AppStudio), w, cx);
+            }))
+            .on_action(cx.listener(|this, _: &menu_actions::Workspaces, w, cx| {
+                this.act(Choice::Open(Overlay::Workspaces), w, cx);
+            }))
+            .on_action(cx.listener(|this, _: &menu_actions::Pixels, w, cx| {
+                this.act(Choice::Open(Overlay::Pixels), w, cx);
+            }))
             .on_action(cx.listener(|this, _: &menu_actions::About, w, cx| {
                 this.act(Choice::Open(Overlay::About), w, cx);
             }))
@@ -813,10 +851,14 @@ impl Render for Iarsee {
             app = app.child(self.dropdown(menu, window.is_fullscreen(), cx));
         }
         if self.overlay.is_some() || self.ws.results.is_some() {
-            let layer = row()
+            let layer = self
+                .room_traversal(row(), cx)
                 .track_focus(&self.panel_focus)
                 .absolute()
                 .inset_0()
+                // Match chrome::title on every platform, including during reveal.
+                .top(px(self.metric(34., 39.)))
+                .overflow_hidden()
                 .justify_center()
                 .child(
                     div()
@@ -833,7 +875,7 @@ impl Render for Iarsee {
                         .child(if self.overlay == Some(Overlay::About) {
                             self.about(cx).into_any_element()
                         } else {
-                            self.dialog(cx)
+                            self.dialog(window, cx)
                         }),
                 );
             app = if cx.reduce_motion() || duration.is_zero() {

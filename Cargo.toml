@@ -1,13 +1,24 @@
 [package]
 name = "iarsee"
-version = "0.1.4"
-description = "Desktop IRC client with pixel typography and channel apps for WebAssembly and native code"
+version = "0.2.0"
+description = "Private LAN rooms and desktop IRC with pixel typography and programmable apps"
 repository = "https://github.com/mojomast/iarsee"
 edition = "2024"
 publish = false
 
 [dependencies]
+iarsee-direct = { path = "crates/direct" }
+irc-mailbox = { path = "experiments/mailbox" }
+irc-mls-feasibility = { path = "experiments/mls" }
+openmls = "=0.10.0"
+iarsee-native = { path = "crates/native" }
+iarsee-delivery = { path = "crates/delivery" }
+iarsee-room-core = { path = "crates/room-core" }
+iarsee-workspaces = { path = "crates/workspaces" }
+iarsee-private-store = { path = "crates/private-store" }
 iarsee-sdk = { path = "sdk" }
+iarsee-studio = { path = "crates/studio" }
+tempfile = "3.27"
 gpui-kit = "=1.2.0"
 fontdue = "0.9"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
@@ -25,12 +36,16 @@ rusqlite = { version = "0.37", features = ["bundled"] }
 chrono = "0.4"
 base64 = "0.22"
 sha2 = "0.10.9"
+zeroize = "1.9"
 ring = "0.17"
 raw-window-handle = "0.6.2"
 wasmtime = { version = "48.0.12", default-features = false, features = ["std", "runtime", "cranelift", "component-model", "wat"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+secret-service = { version = "5.1", features = ["rt-async-io-crypto-rust"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = [
@@ -45,6 +60,7 @@ windows-sys = { version = "0.61.2", features = [
 
 # The local Tailcat relay is a test fixture. Production never uses it.
 [dev-dependencies]
+openmls_basic_credential = "=0.7.0"
 anyhow = "1"
 tracing = "0.1"
 rcgen = "0.14"

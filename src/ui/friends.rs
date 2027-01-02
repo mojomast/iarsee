@@ -4,6 +4,7 @@ use crate::{
     peers::{
         Invitation,
         group::{GroupEvent, GroupEvents, GroupInvitation, GroupService},
+        identity::{Operation as IdentityOperation, Outcome as IdentityOutcome, PendingIdentity},
         social::{Book, Friend, LocalBook, same_nick},
     },
     workspace::Link,
@@ -23,6 +24,11 @@ pub(super) enum Action {
     SaveFriend,
     ForgetFriend(i64),
     CopyKey,
+    SaveIdentity,
+    RestoreIdentity,
+    AskForgetIdentity,
+    ConfirmForgetIdentity,
+    CancelForgetIdentity,
     TrustDevice,
     ForgetDevice(i64),
     SelectGuest(i64),
@@ -60,6 +66,9 @@ pub(super) struct Friends {
     lines: VecDeque<(String, String)>,
     status: String,
     unread: bool,
+    identity_pending: Option<PendingIdentity>,
+    identity_saved: bool,
+    confirm_forget_identity: bool,
 }
 
 impl Friends {
@@ -91,6 +100,9 @@ impl Friends {
             lines: VecDeque::new(),
             status: String::new(),
             unread: false,
+            identity_pending: None,
+            identity_saved: false,
+            confirm_forget_identity: false,
         }
     }
 
@@ -105,6 +117,7 @@ impl Friends {
     }
 
     pub(super) fn hide(&mut self, window: &mut Window, cx: &mut Context<Iarsee>) {
+        self.confirm_forget_identity = false;
         self.invitation
             .update(cx, |s, cx| *s = InputState::new(window, cx).masked(true));
         self.message
@@ -165,6 +178,7 @@ impl Iarsee {
     }
 
     pub(super) fn poll_friends(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.poll_friend_identity(window, cx);
         let friends = &mut self.friends;
         for _ in 0..16 {
             let Some(event) = friends
@@ -206,6 +220,81 @@ impl Iarsee {
         }
     }
 
+    fn poll_friend_identity(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let friends = &mut self.friends;
+        let Some(result) = friends
+            .identity_pending
+            .as_mut()
+            .and_then(|pending| self.contacts.service.poll_identity(pending))
+        else {
+            return;
+        };
+        let changed = matches!(
+            result,
+            Ok(IdentityOutcome::Restored { changed: true } | IdentityOutcome::Forgotten)
+        );
+        if changed {
+            // An in-flight vault operation held the shared network lease.
+            // Discard local reviews and any old identity-bearing group handle.
+            self.contacts.hide(window, cx);
+            friends.hide(window, cx);
+            friends.group = Some(self.contacts.group_service());
+            friends.selected.clear();
+        }
+        friends.identity_pending = None;
+        friends.status = match result {
+            Ok(IdentityOutcome::Saved) => {
+                friends.identity_saved = true;
+                "Current identity saved. Restore it here after restarting iarsee.".into()
+            }
+            Ok(IdentityOutcome::Restored { .. }) => {
+                friends.identity_saved = true;
+                "Saved identity restored. It will be used for new invitations and sessions.".into()
+            }
+            Ok(IdentityOutcome::Forgotten) => {
+                friends.identity_saved = false;
+                "Saved identity removed. Share and verify the new temporary public key.".into()
+            }
+            Err(error) => error.to_string(),
+        };
+        cx.notify();
+    }
+
+    fn identity_controls_available(&self) -> bool {
+        self.contacts.is_idle()
+            && self.friends.indicator().is_none()
+            && self.friends.identity_pending.is_none()
+    }
+
+    fn friend_identity_action(&mut self, action: Action, cx: &mut Context<Self>) {
+        if self.friends.tab != Tab::Devices {
+            return;
+        }
+        self.friends.status.clear();
+        if !self.identity_controls_available() {
+            self.friends.status = "Finish or close the contact or group session first.".into();
+            self.friends.confirm_forget_identity = false;
+            cx.notify();
+            return;
+        }
+        let operation = match action {
+            Action::SaveIdentity => Some(IdentityOperation::Save),
+            Action::RestoreIdentity => Some(IdentityOperation::Restore),
+            Action::ConfirmForgetIdentity if self.friends.confirm_forget_identity => {
+                Some(IdentityOperation::Forget)
+            }
+            _ => None,
+        };
+        self.friends.confirm_forget_identity = matches!(action, Action::AskForgetIdentity);
+        if let Some(operation) = operation {
+            match self.contacts.service.begin_identity(operation) {
+                Ok(pending) => self.friends.identity_pending = Some(pending),
+                Err(error) => self.friends.status = error.to_string(),
+            }
+        }
+        cx.notify();
+    }
+
     pub(super) fn friend_action(
         &mut self,
         action: Action,
@@ -213,6 +302,17 @@ impl Iarsee {
         cx: &mut Context<Self>,
     ) {
         if self.overlay != Some(Overlay::Friends) {
+            return;
+        }
+        if matches!(
+            action,
+            Action::SaveIdentity
+                | Action::RestoreIdentity
+                | Action::AskForgetIdentity
+                | Action::ConfirmForgetIdentity
+                | Action::CancelForgetIdentity
+        ) {
+            self.friend_identity_action(action, cx);
             return;
         }
         let friends = &mut self.friends;
@@ -266,6 +366,9 @@ impl Iarsee {
                         device.id == id && friends.participants.contains(&device.key)
                     });
                     friends.store.forget_device(id)?;
+                    if let Some(device) = friends.book.devices.iter().find(|d| d.id == id) {
+                        self.contacts.revoke_device(&device.key)?;
+                    }
                     if in_room && friends.indicator().is_some() {
                         friends.end(window, cx);
                     }
@@ -276,7 +379,12 @@ impl Iarsee {
                         friends.selected.remove(index);
                     } else if friends.selected.len() == 3 {
                         return Err("A room supports up to three guests.".into());
-                    } else if friends.book.devices.iter().any(|device| device.id == id) {
+                    } else if friends
+                        .book
+                        .devices
+                        .iter()
+                        .any(|device| device.id == id && device.key != own)
+                    {
                         friends.selected.push(id);
                     }
                 }
@@ -401,8 +509,11 @@ impl Iarsee {
                     }))
             }
             Tab::Devices => panel
-                .child(self.panel_note("Compare the entire key through a separate authenticated channel. Pins stay on this machine. iarsee creates a new key every time it starts; verify a changed key again."))
+                .when(!p.status.is_empty(), |s| s.child(self.panel_note(p.status.clone()).text_color(rgb(t.warning))))
+                .child(self.panel_note("Compare the entire key through a separate authenticated channel. Device pins stay in this profile; verify a changed key again."))
+                .child(self.panel_note(self.contacts.public_key()).text_color(rgb(t.secondary)))
                 .child(button("Copy my current key", Action::CopyKey, false))
+                .child(self.identity_controls(cx))
                 .child(self.panel_field("Device label", None, &p.label))
                 .child(self.panel_field("Independently verified public key", None, &p.key))
                 .child(button("Key matches · save locally", Action::TrustDevice, true))
@@ -414,9 +525,56 @@ impl Iarsee {
                 })),
             Tab::Group => self.ritz_room(panel, cx),
         };
-        panel.when(!p.status.is_empty(), |panel| {
+        panel.when(p.tab != Tab::Devices && !p.status.is_empty(), |panel| {
             panel.child(self.panel_note(p.status.clone()).text_color(rgb(t.warning)))
         })
+    }
+
+    fn identity_controls(&self, cx: &Context<Self>) -> Div {
+        let p = &self.friends;
+        let button =
+            |label, action, primary| self.panel_action(label, Choice::Friend(action), primary, cx);
+        let panel = col().flex_none().gap_1().child(self.panel_note(if p.identity_saved {
+            "Using an identity saved in the system vault. Restore it manually after restarting."
+        } else {
+            "Using a temporary key. To keep it, save it in the system vault for this profile and restore it manually after restarting."
+        }));
+        if p.identity_pending.is_some() {
+            panel.child(self.panel_note("Waiting for the system vault…"))
+        } else if !self.identity_controls_available() {
+            panel.child(
+                self.panel_note(
+                    "Finish or close Contacts and Group chat before changing identity.",
+                ),
+            )
+        } else if p.confirm_forget_identity {
+            panel
+                .child(self.panel_note("Delete this profile’s saved identity from the vault and start using a new temporary key? Contacts must verify the new key."))
+                .child(button("Delete saved identity", Action::ConfirmForgetIdentity, true))
+                .child(button("Cancel", Action::CancelForgetIdentity, false))
+        } else {
+            panel.child(
+                row()
+                    .flex_none()
+                    .flex_wrap()
+                    .gap_1()
+                    .child(button(
+                        "Save my current identity",
+                        Action::SaveIdentity,
+                        false,
+                    ))
+                    .child(button(
+                        "Restore saved identity",
+                        Action::RestoreIdentity,
+                        false,
+                    ))
+                    .child(button(
+                        "Forget saved identity…",
+                        Action::AskForgetIdentity,
+                        false,
+                    )),
+            )
+        }
     }
 
     fn ritz_room(&self, panel: Div, cx: &Context<Self>) -> Div {
@@ -431,7 +589,7 @@ impl Iarsee {
         match &p.room {
             Room::Idle => panel
                 .child(self.panel_note("Host with two or three verified guest devices. Share each invitation privately with its intended guest. Keep invitations out of IRC."))
-                .children(p.book.devices.iter().map(|device| {
+                .children(p.book.devices.iter().filter(|device| device.key != own).map(|device| {
                     let selected = p.selected.contains(&device.id);
                     col().id(("ritz-guest", device.id as usize)).flex_none().gap_1()
                         .child(tag(device.label.clone(), t.accent))

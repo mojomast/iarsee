@@ -7,8 +7,13 @@
 Wasm plugin runs in its own helper process. V3 [channel apps](plugins/app.wit)
 get separate host event queues; native v3 apps use the same events over
 [JSON Lines](sdk/README.md). The [plugin guide](plugins/README.md) is the
-current contract. The two Tailcat demos use their own native code; the host has
-no shared peer API.
+current contract. Beacon and Duet use their own native code.
+
+**Tailcat development build:** [Paired apps](demos/ready-board/README.md)
+use local declarative JSON and a host-rendered view. The host binds a round
+to a verified contact and a digest of the versioned definition. A peer can
+only choose a valid action for the current turn. See [consent, limits and
+design references](PEERS.md). Native and Wasm package APIs remain unchanged.
 
 | First-party precedent | What iarsee should take, and the tradeoff |
 | --- | --- |

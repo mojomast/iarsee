@@ -1,7 +1,10 @@
 //! Explicit contact sessions and local social records owned by the desktop host.
 pub mod group;
+pub mod identity;
+pub mod play;
 mod session;
 pub mod social;
+mod transfer;
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ring::rand::{SecureRandom, SystemRandom};
@@ -20,21 +23,42 @@ use tailcat_rust::{
 };
 use tokio::{
     runtime::Handle,
-    sync::{mpsc, oneshot},
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot},
     time::{Instant, timeout, timeout_at},
 };
 
 pub const MAX_CHAT_BYTES: usize = 4096;
+pub const MAX_APP_BYTES: usize = 4096;
 pub const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
+/// Maximum local outgoing transfers, including the one currently being offered or sent.
+pub const MAX_QUEUED_FILES: usize = 4;
 const INVITE_LIFETIME: Duration = Duration::from_secs(120);
 const SESSION_LIFETIME: Duration = Duration::from_secs(30 * 60);
 const SETUP_TIMEOUT: Duration = Duration::from_secs(20);
 const RELAY_REGION: i64 = 301;
 const VIRTUAL_PORT: u16 = 4433;
 const INVITE_PREFIX: &str = "iarsee-peer-v1";
+const MAX_INVITE_BYTES: usize = 4096;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct OfferId(u64);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FileDirection {
+    Incoming,
+    Outgoing,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FilePhase {
+    Queued,
+    AwaitingConsent,
+    Transferring,
+    Paused,
+    Finishing,
+    Cancelled,
+    Failed(PeerError),
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PeerError {
@@ -49,11 +73,14 @@ pub enum PeerError {
     ConnectionFailed,
     WrongPeer,
     InvalidChat,
+    InvalidApp,
     InvalidFile,
     FileLimit,
     FileIo,
     DestinationExists,
     UnknownOffer,
+    CannotResume,
+    InvalidTransferState,
     TransferDeclined,
     TransferFailed,
     Protocol,
@@ -75,11 +102,14 @@ impl fmt::Display for PeerError {
             Self::ConnectionFailed => "Could not establish the encrypted contact session.",
             Self::WrongPeer => "The peer did not match the verified public key.",
             Self::InvalidChat => "Chat must be non-empty text of at most 4096 bytes.",
+            Self::InvalidApp => "App messages may contain at most 4096 bytes.",
             Self::InvalidFile => "Select a regular file or a valid destination path.",
             Self::FileLimit => "The file or session transfer limit was exceeded.",
             Self::FileIo => "The selected file could not be read or saved.",
             Self::DestinationExists => "That destination already exists.",
             Self::UnknownOffer => "That file offer is no longer pending.",
+            Self::CannotResume => "There is no matching interrupted download to resume.",
+            Self::InvalidTransferState => "That action is no longer available for this transfer.",
             Self::TransferDeclined => "The contact declined the file.",
             Self::TransferFailed => "The contact could not save the file.",
             Self::Protocol => "The contact sent incompatible or invalid session data.",
@@ -137,10 +167,21 @@ pub enum PeerEvent {
     ChatReceived {
         text: String,
     },
+    App(Vec<u8>),
     FileOffered {
         id: OfferId,
         name: String,
         bytes: u64,
+        /// Bytes available via explicit `resume_download` consent (zero for a new file).
+        resume_bytes: u64,
+    },
+    /// Phase changes and periodic, best-effort byte updates.
+    FileProgress {
+        id: OfferId,
+        direction: FileDirection,
+        phase: FilePhase,
+        transferred: u64,
+        total: Option<u64>,
     },
     /// Emitted locally after publication, and on the sender after receipt confirmation.
     FileFinished {
@@ -172,6 +213,7 @@ struct Active {
     end: Option<oneshot::Sender<()>>,
     online: Arc<AtomicBool>,
     cancelled: Arc<AtomicBool>,
+    outgoing_slots: Arc<Semaphore>,
 }
 
 pub struct PeerService {
@@ -181,6 +223,7 @@ pub struct PeerService {
     active: Arc<Mutex<Option<Active>>>,
     network_in_use: Arc<AtomicBool>,
     relay: Relay,
+    partial: transfer::PartialCache,
 }
 
 struct NetworkLease(Arc<AtomicBool>);
@@ -222,9 +265,12 @@ impl Relay {
 
 enum Command {
     Chat(String),
-    Offer(PathBuf),
-    Accept(OfferId, PathBuf),
+    App(Vec<u8>),
+    Offer(OfferId, PathBuf, OwnedSemaphorePermit),
+    Accept(OfferId, PathBuf, bool),
     Decline(OfferId),
+    Pause(OfferId, bool),
+    Cancel(OfferId),
 }
 
 enum Start {
@@ -241,7 +287,7 @@ struct JoinInvitation {
 
 impl JoinInvitation {
     fn parse(text: &str, relay: &Relay) -> Result<Self, PeerError> {
-        if text.len() > 4096 {
+        if text.len() > MAX_INVITE_BYTES {
             return Err(PeerError::InvalidInvitation);
         }
         let mut parts = text.trim().split('.');
@@ -274,6 +320,19 @@ impl JoinInvitation {
         Ok(invitation)
     }
 
+    fn parse_contact(text: &str, relay: &Relay) -> Result<Self, PeerError> {
+        if text.len() > MAX_INVITE_BYTES {
+            return Err(PeerError::InvalidInvitation);
+        }
+        // The suffix selects the 1:1 wire version up front. Keep the common
+        // envelope prefix so existing invitation-redaction rules still apply.
+        let envelope = text
+            .trim()
+            .strip_suffix(".v2")
+            .ok_or(PeerError::InvalidInvitation)?;
+        Self::parse(envelope, relay)
+    }
+
     fn remaining(&self) -> Result<Duration, PeerError> {
         let seconds = self
             .expires
@@ -289,7 +348,7 @@ impl JoinInvitation {
 
 /// Parse an invitation offline so the user can compare the host key before joining.
 pub fn invitation_peer(invitation: &str) -> Result<String, PeerError> {
-    let invitation = JoinInvitation::parse(invitation, &Relay::Public)?;
+    let invitation = JoinInvitation::parse_contact(invitation, &Relay::Public)?;
     Ok(format_key(invitation.address.peer_key()))
 }
 
@@ -333,6 +392,7 @@ impl PeerService {
                 active: Arc::default(),
                 network_in_use: Arc::default(),
                 relay: Relay::Public,
+                partial: transfer::PartialCache::default(),
             },
             PeerEvents { rx },
         )
@@ -360,7 +420,7 @@ impl PeerService {
     }
 
     pub fn join(&self, invitation: &str) -> Result<(), PeerError> {
-        let invitation = JoinInvitation::parse(invitation, &self.relay)?;
+        let invitation = JoinInvitation::parse_contact(invitation, &self.relay)?;
         if invitation.recipient != self.identity.public_key() {
             return Err(PeerError::WrongRecipient);
         }
@@ -375,18 +435,63 @@ impl PeerService {
         self.command(Command::Chat(text))
     }
 
+    /// Send a binary app message on the active 1:1 session.
+    pub fn send_app(&self, bytes: Vec<u8>) -> Result<(), PeerError> {
+        if bytes.len() > MAX_APP_BYTES {
+            return Err(PeerError::InvalidApp);
+        }
+        self.command(Command::App(bytes))
+    }
+
+    #[cfg(test)]
     pub fn offer_file(&self, path: PathBuf) -> Result<(), PeerError> {
+        self.queue_file(path).map(|_| ())
+    }
+
+    /// Queue a local file for a new offer. Re-offer the same file to let the receiver
+    /// explicitly resume a matching interrupted download.
+    pub fn queue_file(&self, path: PathBuf) -> Result<OfferId, PeerError> {
         session::validate_path(&path)?;
-        self.command(Command::Offer(path))
+        let active = self.active.lock().unwrap();
+        let active = Self::online(active.as_ref())?;
+        let slot = active
+            .outgoing_slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| PeerError::QueueFull)?;
+        let id = transfer::next_id();
+        Self::send_command(active, Command::Offer(id, path, slot))?;
+        Ok(id)
     }
 
     pub fn accept_file(&self, id: OfferId, destination: PathBuf) -> Result<(), PeerError> {
         session::validate_path(&destination)?;
-        self.command(Command::Accept(id, destination))
+        self.command(Command::Accept(id, destination, false))
+    }
+
+    /// Explicit consent to resume into a newly selected local destination.
+    pub fn resume_download(&self, id: OfferId, destination: PathBuf) -> Result<(), PeerError> {
+        session::validate_path(&destination)?;
+        self.command(Command::Accept(id, destination, true))
     }
 
     pub fn decline_file(&self, id: OfferId) -> Result<(), PeerError> {
         self.command(Command::Decline(id))
+    }
+
+    /// Pause a transfer after consent. Bytes already in flight may still arrive.
+    pub fn pause_file(&self, id: OfferId) -> Result<(), PeerError> {
+        self.command(Command::Pause(id, true))
+    }
+
+    /// Release a local pause; the other peer may still have its own pause in force.
+    pub fn resume_file(&self, id: OfferId) -> Result<(), PeerError> {
+        self.command(Command::Pause(id, false))
+    }
+
+    /// Cancel a queued or active transfer before its final save/receipt step.
+    pub fn cancel_file(&self, id: OfferId) -> Result<(), PeerError> {
+        self.command(Command::Cancel(id))
     }
 
     pub fn end(&self) -> Result<(), PeerError> {
@@ -401,10 +506,18 @@ impl PeerService {
 
     fn command(&self, command: Command) -> Result<(), PeerError> {
         let active = self.active.lock().unwrap();
-        let active = active.as_ref().ok_or(PeerError::NotConnected)?;
+        Self::send_command(Self::online(active.as_ref())?, command)
+    }
+
+    fn online(active: Option<&Active>) -> Result<&Active, PeerError> {
+        let active = active.ok_or(PeerError::NotConnected)?;
         if active.cancelled.load(Ordering::Acquire) || !active.online.load(Ordering::Acquire) {
             return Err(PeerError::NotConnected);
         }
+        Ok(active)
+    }
+
+    fn send_command(active: &Active, command: Command) -> Result<(), PeerError> {
         active
             .commands
             .try_send(command)
@@ -435,12 +548,14 @@ impl PeerService {
             online: Arc::default(),
             cancelled: Arc::default(),
             relay: self.relay.clone(),
+            partial: self.partial.clone(),
         };
         *active = Some(Active {
             commands,
             end: Some(end),
             online: work.online.clone(),
             cancelled: work.cancelled.clone(),
+            outgoing_slots: Arc::new(Semaphore::new(MAX_QUEUED_FILES)),
         });
         let active = self.active.clone();
         self.runtime.spawn(async move {
@@ -468,6 +583,7 @@ struct Work {
     online: Arc<AtomicBool>,
     cancelled: Arc<AtomicBool>,
     relay: Relay,
+    partial: transfer::PartialCache,
 }
 
 fn emit(events: &mpsc::Sender<PeerEvent>, event: PeerEvent) -> Result<(), EndReason> {
@@ -519,7 +635,7 @@ impl Work {
             let deadline = Instant::now() + INVITE_LIFETIME;
             let expires = unix_seconds()? + INVITE_LIFETIME.as_secs();
             let secret = format!(
-                "{INVITE_PREFIX}.{expires}.{}.{}.{}",
+                "{INVITE_PREFIX}.{expires}.{}.{}.{}.v2",
                 format_key(expected),
                 URL_SAFE_NO_PAD.encode(token),
                 address.encode()
@@ -538,7 +654,7 @@ impl Work {
             drop(listener);
             timeout_at(
                 deadline.min(Instant::now() + SETUP_TIMEOUT),
-                session::host_hello(&mut stream, token),
+                session::contact_host_hello(&mut stream, token),
             )
             .await
             .map_err(|_| EndReason::InvitationExpired)??;
@@ -585,7 +701,7 @@ impl Work {
             if stream.peer_key() != expected {
                 return Err(PeerError::WrongPeer.into());
             }
-            session::client_hello(&mut stream, invitation.token).await?;
+            session::contact_client_hello(&mut stream, invitation.token).await?;
             Ok(stream)
         };
         let stream = tokio::select! {
@@ -623,6 +739,8 @@ impl Work {
             &self.events,
             &mut self.commands,
             self.cancelled.clone(),
+            self.partial.clone(),
+            self.identity.public_key(),
         );
         tokio::select! {
             biased;
@@ -682,3 +800,5 @@ fn map_setup<T>(
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::{next_event, paired_contacts};

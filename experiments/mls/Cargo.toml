@@ -1,0 +1,37 @@
+[package]
+name = "irc-mls-feasibility"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+openmls = "=0.10.0"
+openmls_basic_credential = "=0.7.0"
+openmls_traits = "=0.7.0"
+openmls_rust_crypto = "=0.7.0"
+iarsee-direct = { path = "../../crates/direct" }
+iarsee-private-store = { path = "../../crates/private-store" }
+tokio = { version = "1", features = ["rt", "macros", "io-util", "time"] }
+zeroize = "1.9"
+
+[dev-dependencies]
+openmls_basic_credential = "=0.7.0"
+openmls_rust_crypto = "=0.7.0"
+
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+iarsee-room-apps = { path = "../../crates/room-apps" }
+iarsee-room-core = { path = "../../crates/room-core" }
+iarsee-sdk = { path = "../../sdk" }
+iarsee-workspaces = { path = "../../crates/workspaces" }
+ring = "0.17"
+tempfile = "3"
+
+[profile.dev]
+debug = 0
+incremental = false

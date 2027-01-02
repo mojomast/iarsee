@@ -1,0 +1,27 @@
+[package]
+name = "iarsee-workspaces"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+getrandom = { version = "0.4", features = ["std"] }
+zeroize = "1.9"
+
+[dev-dependencies]
+iarsee-room-apps = { path = "../room-apps" }
+tempfile = "3"
+
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"
+
+[workspace]
+
+[profile.dev]
+debug = 0
+incremental = false

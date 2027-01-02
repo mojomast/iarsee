@@ -1,8 +1,8 @@
 name: Desktop checks
 on:
   push:
-    branches: [feature/vermont, feature/ritz]
-    paths: ['src/**', 'sdk/**', 'themes/**', 'catalog/**', 'marketplace/**', 'plugins/**', 'assets/**', 'Cargo.*', 'build.rs', 'verify_portable.py', 'portable.py', '.github/workflows/**', 'scripts/linux/**', 'packaging/linux/**', '*_macos.py', 'check_desktop.py']
+    branches: [feature/vermont, feature/ritz, integration/independence]
+    paths: ['src/**', 'crates/**', 'experiments/**', 'sdk/**', 'themes/**', 'catalog/**', 'marketplace/**', 'plugins/**', 'assets/**', 'Cargo.*', 'build.rs', 'verify_portable.py', 'portable.py', '.github/workflows/**', 'scripts/**', 'packaging/linux/**', '*_macos.py', 'check_desktop.py']
   workflow_dispatch:
 
 permissions:
@@ -13,6 +13,26 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  independence:
+    if: github.ref == 'refs/heads/integration/independence'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Standalone protocols, applications and workspace tests
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustup override set stable
+          python3 -I -S -B scripts/test_lan_evidence.py
+          python3 -I -S -B scripts/test_packaged_sdk.py
+          python3 -I -S -B scripts/test_portable_core.py
+          python3 -I -S -B scripts/test_linux_package.py
+          python3 -I -S -B scripts/test_macos_bundle.py
+          python3 -B scripts/check_independence.py
+          cargo fetch --locked --manifest-path crates/room-apps/Cargo.toml
+          python3 -I -S -B scripts/check_portable_core.py --target x86_64-unknown-linux-gnu
   verify:
     strategy:
       fail-fast: false

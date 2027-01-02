@@ -1,0 +1,22 @@
+[package]
+name = "iarsee-native"
+version = "0.2.0"
+publish = false
+edition = "2024"
+
+[dependencies]
+iarsee-room-core = { path = "../room-core" }
+iarsee-room-apps = { path = "../room-apps" }
+zeroize = "1"
+iarsee-direct = { path = "../direct" }
+iarsee-delivery = { path = "../delivery" }
+iarsee-studio = { path = "../studio" }
+iarsee-workspaces = { path = "../workspaces" }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt", "macros", "io-util", "time", "sync"] }
+
+[dev-dependencies]
+iarsee-sdk = { path = "../../sdk" }
+iarsee-private-store = { path = "../private-store" }
+tempfile = "3"

@@ -4,6 +4,7 @@ mod apps;
 mod launcher;
 mod native;
 pub(crate) mod packages;
+pub mod peer;
 mod snapshot;
 pub(crate) mod wasm_worker;
 pub use apps::Scope;

@@ -1,5 +1,140 @@
 # Trusted contacts and peer-to-peer transport
 
+## Independence private LAN rooms
+
+Use [the room walkthrough](GUIDE.md#private-lan-rooms) for `/rooms`.
+This two-device preview has its own identity, composer and in-memory
+live history. A public device card (`iarsee-device-v1.`) and one-use invitation
+(`iarsee-room-v1.`) establish a direct TLS 1.3 connection after fingerprint
+review. The invitation discloses the host endpoint and device information.
+Only manual private, link-local or loopback IPv4 is supported. There is no
+automatic discovery, relay fallback or native connection to IRC.
+
+Manual reconnect is available while both clients retain the same interrupted
+session. Each checks a fresh invitation against the original device pins.
+Inside the new mutually authenticated TLS connection, both must identify
+the same interrupted session before chat opens. This links the sessions
+for the two participants. A normal join cannot complete a reconnect.
+The new session has independent receipts and app grants. No pending live text,
+board edits or checklist data is replayed.
+
+Saving the device protects its private key with a separate OS-vault-backed
+store. It does not save peer trust, chats or app contents. A profile backup
+alone is insufficient to restore the device; an older valid snapshot may
+still be accepted. Compare both fingerprints again when pairing.
+Explicit draft and chat saves each use a separate encrypted database and
+fresh vault key. Each copy records the full SHA-256 digest of that session's invitation
+and both authenticated device pins. A new invitation creates a different
+session. Recovery is offline, requires manual review and restores no grants.
+The chat copy holds up to 128 messages and their historical delivery labels.
+It omits display names, the composer, queues, app data and permissions.
+The profile reveals the presence and approximate size of each saved copy.
+Deleting a copy removes its key first; an interruption can leave an encrypted
+file blocking a new save. Backups and clipboard history can retain copies.
+
+The [protected outbox](GUIDE.md#queue-text-for-delivery-after-restart)
+uses a dedicated encrypted database and vault key. Set it up in a live
+chat using a private `iarsee-outbox-v1.` code. Each side stores the same
+random outbox ID and both device fingerprints. After restart, restore
+the device manually. Both devices must be reachable for each reviewed
+exchange. Each can send one queued message or receive only. A lost
+receipt leaves the same message available for an explicit retry.
+The Contacts commands below use different keys, invitations and transports.
+
+## Tailcat development build
+
+**Use an updated build on both sides.** One-to-one invitations now carry
+a `.v2` suffix and use a matching v2 session handshake. Older one-to-one
+invitations are rejected. Group rooms keep the Ritz protocol. This has no
+effect on normal IRC connections. The Lab starts offline, and opening any
+of these panels does not contact a relay.
+
+### Remember your own device
+
+1. Open `/friends` → **Trusted devices**. Every launch starts with a new
+   temporary key. To keep it, choose **Save my current identity**. An
+   existing vault entry cannot be overwritten.
+2. After restarting, choose **Restore saved identity** before creating or
+   accepting an invitation. Verify the displayed public key. If another
+   person's key changes, compare it independently before updating their pin.
+3. **Forget saved identity…** asks for confirmation. Deletion starts a new
+   temporary identity. Tell your contacts to verify the new key. Finish
+   pending invitations, sessions and rooms before changing your identity.
+
+The key is scoped to the canonical data directory. Moving a portable
+installation or changing `IARSEE_DATA_DIR` can select a different account.
+Restore or remove an old entry using its original directory. Storage uses
+[Windows Credential Manager](https://learn.microsoft.com/en-us/windows/win32/api/wincred/nf-wincred-credwritew),
+[macOS Keychain](https://developer.apple.com/documentation/security/keychain-services)
+or the Linux [Secret Service](https://specifications.freedesktop.org/secret-service-spec/latest-single/)
+with an unlocked, persistent default collection. A locked or unavailable
+vault leaves the current key unchanged. There is no plaintext fallback.
+Use a trusted OS account: software with access to the same vault may be
+able to read the key.
+
+Saving another person's public key is separate. In `/peers`, choose
+**Invite a contact** to select a saved device or enter a verified key.
+When joining, a matching pin is identified during review. Always compare
+the complete key through a separate authenticated channel. Forgetting a
+device ends a matching active or pending connection in this client.
+
+### File manager
+
+Open `/transfers` after pairing. Queue up to four files including the
+current upload. Files are read when their turn arrives; keep them in a
+trusted local directory and leave them unchanged. One file in each
+direction can be active. Each offer shares its basename, size and SHA-256
+digest. The recipient must select a new absolute local destination for
+each accepted offer. The host verifies the full digest before publishing
+by a no-overwrite hard link. Use a local filesystem with hard-link support.
+
+The manager shows byte progress, consent, pause, completion and errors.
+Either side can pause; both must release any pause they set. Data already
+in flight can arrive after pausing. Cancel before final publication or
+receipt confirmation. The limits are **16 MiB per file, eight offers and
+64 MiB per direction**. An outstanding offer times out the session after
+about three minutes, including time spent paused.
+
+After an unexpected disconnect, one partial download can remain in RAM
+for ten minutes. The original save path and permission are discarded.
+Pair again using the same two keys. Re-offer the identical file (name,
+size and digest). Choose a new destination and **Accept and resume**, or
+**Start over** to download from zero. The sender learns the accepted byte
+offset. Use **Discard download** in `/transfers` while disconnected to
+clear it early. Changing identity, quitting or cancelling the transfer
+also discards its partial data. There is no unattended reconnect or disk
+checkpoint. This protocol runs inside the existing encrypted session;
+it does not send [DCC](https://modern.ircdocs.horse/dcc.html) requests.
+
+### Paired apps
+
+Open `/peerapps` to play both roles offline or review a live app with a
+verified contact. Choose **Allow and invite** and have the other person
+choose **Allow this round** within 90 seconds. **End app** revokes the
+round without closing chat. Hiding a live panel keeps the session active.
+Disconnecting clears round state and grants. Every new round requires
+new approval, including a rematch with a pinned device.
+
+The [example definitions and authoring guide](demos/ready-board/README.md)
+cover Orbit Drop, Ready Lights, Twin Switches and Pixel Together. Load
+custom JSON separately on each computer. Even whitespace matters. The host
+matches a digest covering the protocol, app ID, version and exact definition
+bytes. A match establishes consistency, not authorship. Use trusted local
+files. No app definition, remote UI, executable code or arbitrary chat text
+is accepted through the app channel. The host renders local labels and
+enforces turns, valid actions and sequence numbers. IRC, filesystem and
+socket access are unavailable to these definitions.
+
+One round can be active at a time. A session tracks up to 16 app invitations.
+Limits include 255 moves per round, 256 bytes per move, 12 incoming app
+packets per second and 4 KiB per encrypted app payload. Each direction
+allows at most 4,096 app frames and 4 MiB per session. Malformed or
+out-of-order actions end the round. The JSON parser applies size and schema
+limits consistent with [RFC 8259 §9](https://www.rfc-editor.org/rfc/rfc8259#section-9).
+The [Tailcat transport](https://docs.rs/tailcat-rust/0.2.2/) uses the fixed
+NYC relay described below; relay operators see IP addresses and timing.
+Testing on separate physical devices and public relays remains open.
+
 ## Ritz: friends, trusted devices, and group chat
 
 Open **Friends** with `/friends`. The **Friend list** saves an IRC nickname
@@ -13,8 +148,8 @@ behind a nickname. The demo and disconnected sessions do not count.
 Under **Trusted devices**, copy your current public key and compare full keys
 with each participant through a separate authenticated channel. A local label
 and **Key matches · save locally** pin that exact key. IRC nicknames and
-saved friends never establish device trust. iarsee's private identity stays
-in memory and changes every time it starts. Verify and save a restarted
+saved friends never establish device trust. In the released Ritz build,
+the private identity changes every time it starts. Verify and save a restarted
 device's new key explicitly, and forget its old pin. Saving a pin does not
 connect to anyone or change `/peers` pairing and file consent.
 
@@ -112,7 +247,10 @@ Contacts protocol are outside the preview.
 
 Direct paths typically have lower latency and avoid relay bandwidth bottlenecks; they are not guaranteed across restrictive NATs or firewalls. Relay fallback adds a dependency and potentially significant cost at scale. A full mesh of *n* peers requires up to n(n−1)/2 connections, so start with one-to-one sessions and measure before considering groups. None of these transports by itself supplies IRC channel semantics, offline delivery, moderation, or authenticated binding between an IRC nickname and a peer key.
 
-## Future design for plugin-mediated peer sessions
+## Research notes for future executable plugin sessions
+
+The following proposals go beyond the declarative paired apps available
+in this branch. Native and Wasm channel plugins have no Tailcat session API.
 
 Tailcat's [threat model](https://github.com/tailscale/tailcat/blob/main/SECURITY.md) describes an experimental wrapper originally designed for one person controlling both ends. Limit the first release to a private preview. Even a friend can have a compromised device. Treat a plugin, its data, and its author as separate trust decisions.
 
