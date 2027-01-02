@@ -16,6 +16,7 @@ mod companion;
 mod identity;
 mod keys;
 mod outbox;
+mod personal;
 pub(crate) use keys::bind_room_keys;
 mod view;
 
@@ -54,6 +55,7 @@ pub(super) enum Action {
     SaveDraft,
     SaveChat,
     Outbox(outbox::Op),
+    Layout(personal::Op),
     Recover(Slot),
     RevealCopy,
     ChatPage(usize),
@@ -326,6 +328,8 @@ pub(super) struct Rooms {
     runtime: tokio::runtime::Handle,
     outbox: Option<Box<outbox::Screen>>,
     unconfirmed_save: Option<outbox::LocalWrite>,
+    layout_review: Option<personal::Review>,
+    preferred_view: Option<([u8; 32], BundledTemplate)>,
     identity: identity::Identity,
     binding: Option<Binding>,
     retry_peer: Option<String>,
@@ -415,6 +419,8 @@ impl Rooms {
             runtime: runtime.clone(),
             outbox: None,
             unconfirmed_save: None,
+            layout_review: None,
+            preferred_view: None,
             identity: identity::Identity::new(runtime),
             binding: None,
             retry_peer: None,
@@ -499,6 +505,7 @@ impl Rooms {
 
     fn reset(&mut self, window: &mut Window, cx: &mut Context<Iarsee>) {
         self.outbox = None;
+        self.layout_review = None;
         self.identity.discard_result();
         self.binding = None;
         self.retry_peer = None;
@@ -581,6 +588,9 @@ impl Rooms {
                 _ => {}
             }
             return Ok(());
+        }
+        if self.layout_review.is_some() || matches!(action, Action::Layout(_)) {
+            return self.layout_action(action);
         }
         if self.outbox.is_some() || matches!(action, Action::Outbox(_)) {
             let remembered = self.identity.offline_review.remembered().is_some();
@@ -680,6 +690,7 @@ impl Rooms {
             }
             (Action::Create | Action::Join, Stage::Home) => {
                 self.reset(window, cx);
+                self.preset = self.starting_view();
                 self.stage = if action == Action::Create {
                     Stage::Create
                 } else {
@@ -856,6 +867,7 @@ impl Iarsee {
         if stage != std::mem::discriminant(&self.rooms.stage)
             || tab != self.rooms.apps.tab
             || matches!(action, Action::Outbox(op) if op != outbox::Op::Toggle)
+            || matches!(action, Action::Layout(op) if !matches!(op, personal::Op::Select(_)))
             || matches!(
                 action,
                 Action::ChatPage(_)
@@ -885,10 +897,16 @@ impl Iarsee {
                 || (rooms.identity.active_copy().is_some()
                     && matches!(rooms.stage, Stage::Chat(_) | Stage::Disconnected { .. })));
         let awaited = rooms.identity.busy().is_some();
+        let device_before = awaited.then(|| rooms.service.device_pin());
         let stored = rooms
             .identity
             .poll(&mut rooms.service, &mut rooms.status, current);
-        let mut changed = stored;
+        if stored && device_before.is_some_and(|old| old != rooms.service.device_pin()) {
+            rooms.apps.placements = companion::Placements::default();
+            rooms.preferred_view = None;
+            rooms.layout_review = None;
+        }
+        let mut changed = rooms.poll_layout(visible) || stored;
         let outbox_changed = rooms.poll_outbox(visible, window, cx);
         if outbox_changed {
             self.dialog_scroll = ScrollHandle::default();

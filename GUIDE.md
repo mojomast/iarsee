@@ -165,6 +165,32 @@ key after confirmation. Your peer and backups may retain copies. Replacing
 one side with an old backup can disrupt delivery. Start a fresh outbox on
 both devices if their histories disagree.
 
+### Save a personal room layout
+
+After you save or restore your device, open `/rooms` and choose **Personal
+layout** on the home screen. This reads the local layout only when requested.
+You can do this offline. If you are in a live room, finish it first. Leaving
+discards live chat and the current draft.
+
+1. Choose the starting view for new rooms. Review the last normal positions
+   and sizes of the Pixel Board and Checklist windows. An unopened window
+   uses its default position.
+2. Choose **Review save…** and then **Confirm save**. This replaces the
+   profile's encrypted layout after checking the revision you reviewed.
+3. Choose **Use saved layout this launch** to apply it. After restarting,
+   restore your device and repeat this step in **Personal layout**. You can
+   override the starting view during setup. Reconnect uses Classic.
+   Both people must approve an app before you can reopen its window manually.
+4. To remove the saved settings, choose **Clear saved layout…** and
+   **Confirm clear**. This writes an empty record. The database, separate
+   vault key and current launch settings remain. Backups may retain older
+   settings. Stopping a write can leave its outcome uncertain; open
+   **Personal layout** again to check it.
+
+The layout contains one preset and up to two rectangles. It excludes room
+history, participant information, app data and permissions. It is separate
+from IRC `/layout` and from exported workspace templates.
+
 ### Room apps and keyboard controls
 
 Classic and Friends start in chat, Creative Studio opens the Pixel Board consent

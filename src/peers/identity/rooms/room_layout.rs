@@ -4,6 +4,7 @@ use super::*;
 use iarsee_workspaces::PersonalLayout;
 
 const FILE: &str = "native-room-layout.sqlite3";
+const PENDING: &str = "native-room-layout.pending.sqlite3";
 const TAG: &[u8; 32] = b"iarsee-native-layout-store-key-1";
 const EMPTY: &[u8] = b"IRPL\x01\x00";
 const PRESENT: &[u8] = b"IRPL\x01\x01";
@@ -85,7 +86,10 @@ fn encode(layout: Option<PersonalLayout>) -> Result<Zeroizing<Vec<u8>>, String> 
 
 // Reject even a hot journal before SQLite has an opportunity to recover it.
 fn checked_len(directory: &Path) -> Result<Option<u64>, String> {
-    if has_sidecars(directory, FILE)? {
+    if has_sidecars(directory, FILE)?
+        || file_len(&directory.join(PENDING))?.is_some()
+        || has_sidecars(directory, PENDING)?
+    {
         return Err(INVALID.into());
     }
     file_len(&directory.join(FILE))
@@ -130,13 +134,14 @@ fn operate(
         None => {
             // Only a clean slot at reviewed revision zero reaches this point.
             // A partial first save leaves evidence; never reuse an orphaned key or file.
+            let staging = directory.join(PENDING);
             let entry = tagged_entry(TAG)?;
+            File::create_new(&staging)
+                .and_then(|file| file.sync_all())
+                .map_err(|_| UNCERTAIN)?;
+            sync_directory(directory).map_err(|_| UNCERTAIN)?;
             vault.save_new(p, &entry).map_err(|_| UNCERTAIN)?;
-            if checked_len(directory)?.is_some() {
-                return Err(UNCERTAIN.into());
-            }
-            File::create_new(&path).map_err(|_| UNCERTAIN)?;
-            open_with_key(&path, &entry).map_err(|_| UNCERTAIN)?
+            open_with_key(&staging, &entry).map_err(|_| UNCERTAIN)?
         }
     };
     let next = store
@@ -147,6 +152,15 @@ fn operate(
         })?;
     drop(store);
     if revision == 0 {
+        let staging = directory.join(PENDING);
+        if file_len(&path)?.is_some()
+            || has_sidecars(directory, FILE)?
+            || has_sidecars(directory, PENDING)?
+            || !matches!(file_len(&staging)?, Some(1..))
+        {
+            return Err(UNCERTAIN.into());
+        }
+        publish(&staging, &path).map_err(|_| UNCERTAIN)?;
         sync_directory(directory).map_err(|_| UNCERTAIN)?;
     }
     Ok((next, layout))
@@ -273,6 +287,29 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_publication_never_promotes_or_discards_an_unreviewed_layout() {
+        let dir = TestDirectory::new();
+        let p = profile(&dir.profile().directory).unwrap();
+        let vault = FakeVault::default();
+        let staging = p.directory.join(PENDING);
+        File::create_new(&staging).unwrap();
+        blocked(&vault, &p);
+        assert!(matches!(vault.load(&p), Err(IdentityError::Missing)));
+        let key = tagged_entry(TAG).unwrap();
+        vault.save_new(&p, &key).unwrap();
+        let record = encode(Some(PersonalLayout::default())).unwrap();
+        open_with_key(&staging, &key)
+            .unwrap()
+            .commit(0, &record)
+            .unwrap();
+        let bytes = fs::read(&staging).unwrap();
+        blocked(&vault, &p);
+        assert!(!p.directory.join(FILE).exists());
+        assert!(fs::read(&staging).unwrap() == bytes);
+        assert!(*vault.load(&p).unwrap() == *key);
+    }
+
+    #[test]
     fn authenticated_but_unrecognized_records_cannot_be_cleared_or_replaced() {
         let records: &[&[u8]] = &[
             b"",
@@ -310,8 +347,11 @@ mod tests {
             }
             let before = fs::read(&path).ok();
             let key = vault.load(&p).ok();
-            for suffix in ["-journal", "-wal", "-shm"] {
-                let sidecar = p.directory.join(format!("{FILE}{suffix}"));
+            for (file, suffix) in [FILE, PENDING]
+                .into_iter()
+                .flat_map(|file| ["-journal", "-wal", "-shm"].map(|suffix| (file, suffix)))
+            {
+                let sidecar = p.directory.join(format!("{file}{suffix}"));
                 fs::write(&sidecar, b"preserve").unwrap();
                 blocked(&vault, &p);
                 assert_eq!(fs::read(&sidecar).unwrap(), b"preserve");

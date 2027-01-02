@@ -21,6 +21,8 @@
 **Your conversations. Your applications. Your rules.** In this development
 build, open `/rooms` for direct two-person LAN chat, Pixel Board and Checklist.
 Two saved devices can also [queue text for delivery after restart](GUIDE.md#queue-text-for-delivery-after-restart).
+You can [save a personal room layout](GUIDE.md#save-a-personal-room-layout)
+locally and apply it manually without restoring app permissions.
 See the [room walkthrough](GUIDE.md#private-lan-rooms), [verification
 ledger](docs/independence.md) and [roadmap](PLAN.md). The published Ritz
 download predates these features.

@@ -183,6 +183,12 @@ impl Rooms {
     }
 
     pub(super) fn focus_order(&self) -> FocusOrder {
+        if let Some(review) = &self.layout_review {
+            return FocusOrder {
+                targets: review.actions().into_iter().map(Target::Button).collect(),
+                opener: Some(Target::Button(Action::Layout(review.back()))),
+            };
+        }
         if let Some(transcript) = self.transcript() {
             return transcript.focus_order();
         }
@@ -199,6 +205,11 @@ impl Rooms {
         };
         if let Some(op) = control {
             order.push(Target::Button(Action::Outbox(op)));
+        }
+        if order.contains(&Target::Button(Action::Outbox(outbox::Op::Open)))
+            && matches!(self.stage, Stage::Home)
+        {
+            order.push(Target::Button(Action::Layout(personal::Op::Open)));
         }
         FocusOrder {
             targets: order,
@@ -370,6 +381,8 @@ impl Iarsee {
         if let Target::Button(action) = target {
             use super::Action::*;
             let y = match action {
+                Layout(personal::Op::Use) => Some(px(0.)),
+                Layout(_) => Some(-self.dialog_scroll.max_offset().y),
                 Outbox(op) => Some(if op.at_top(self.rooms.outbox.as_deref()) {
                     px(0.)
                 } else {
@@ -431,7 +444,9 @@ impl Iarsee {
             return;
         }
         let target = match (action, &self.rooms.stage) {
-            (Action::Cancel, _) if before.opener.is_some() => before.back_target(&order),
+            (Action::Cancel | Action::Layout(personal::Op::Use), _) if before.opener.is_some() => {
+                before.back_target(&order)
+            }
             (Action::Create | Action::HostAgain, Stage::Create)
             | (Action::Join | Action::JoinAgain, Stage::Join) => Some(Target::Input(Field::Name)),
             (Action::Edit, Stage::Create) => Some(Target::Input(Field::Card)),

@@ -43,6 +43,9 @@ impl Iarsee {
         if let Some(screen) = &rooms.outbox {
             return self.outbox_panel(panel, screen, cx);
         }
+        if let Some(review) = &rooms.layout_review {
+            return self.personal_layout_panel(panel, review, cx);
+        }
         if let Some(review) = &rooms.chat_review {
             let kind = if matches!(rooms.stage, Stage::Chat(_)) {
                 ChatCopy::Live
@@ -153,6 +156,8 @@ impl Iarsee {
                         .child(note("One protected outbox per profile. Set it up in live chat, then open it here to review, queue or exchange text. Exchanges start in receive-only mode."))
                         .child(button("Open protected outbox", Action::Outbox(outbox::Op::Open), false))
                         .when(rooms.identity.offline_review.remembered().is_some(), |p| p.child(self.outbox_review_option(outbox::Op::Forget, cx)))
+                        .child(note("Review your saved starting view and read-only window positions on this device."))
+                        .child(button("Personal layout", Action::Layout(personal::Op::Open), false))
                 )),
             Stage::Create => panel
                 .when(!retry, |panel| panel.child(templates())
@@ -483,6 +488,9 @@ impl Iarsee {
         }
         let (label, action) = match self.rooms.stage {
             Stage::Home if self.rooms.identity.busy().is_some() => ("Stop waiting", Action::Cancel),
+            Stage::Home if let Some(review) = &self.rooms.layout_review => {
+                (review.cancel_label(), Action::Cancel)
+            }
             Stage::Home if self.rooms.identity.recovery.is_some() => {
                 ("Back to rooms", Action::Cancel)
             }
