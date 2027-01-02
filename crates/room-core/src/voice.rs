@@ -4,6 +4,7 @@
 
 pub mod devices;
 pub mod levels;
+pub mod synthetic;
 pub mod timing;
 
 use crate::{Error, InstanceId, MemberId, Room};
@@ -147,7 +148,10 @@ impl VoiceCall {
 
     /// Mute affects only local transmission. Deafen blocks both directions.
     pub fn may_play(&self, source: MemberId, session: InstanceId) -> bool {
-        self.check(source, session).is_ok() && self.phase == Phase::Answered && !self.deafened
+        self.check(source, session).is_ok()
+            && self.phase == Phase::Answered
+            && self.permitted
+            && !self.deafened
     }
 
     /// Recheck once per output frame. Never fall back to the system default.
@@ -330,6 +334,10 @@ mod tests {
         inventory.select_output(sink).unwrap();
         assert_eq!(call.playback_target(PEER, CALL, &inventory), Some(sink));
         assert_eq!(call.playback_target(PEER, OTHER, &inventory), None);
+        call.controls(false, true, false);
+        assert_eq!(call.playback_target(PEER, CALL, &inventory), None);
+        call.controls(true, true, true);
+        assert_eq!(call.playback_target(PEER, CALL, &inventory), Some(sink));
         call.set_deafened(true);
         assert_eq!(call.playback_target(PEER, CALL, &inventory), None);
         inventory.refresh(&[]).unwrap();
