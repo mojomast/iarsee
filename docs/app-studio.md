@@ -66,6 +66,8 @@ All actors and permissions are synthetic.
 ## Run a project together
 
 1. Save the [poll you tried locally](screenshots/independence-studio-votes.png).
+   If you want to allow remixing, read **Review CC0 offer** and only agree
+   if you have the rights and intend to offer your contribution under CC0.
    Leave the project on the canvas. Pair through [LAN Rooms](../GUIDE.md#private-lan-rooms).
 2. Choose **Live Studio** in the room. From an open Studio canvas you can
    also choose **Review in live room…**. Check every label and attribution

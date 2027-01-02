@@ -228,7 +228,7 @@ It contains no names, device keys, addresses, conversations, window
 positions, app contents or grants. You can pass it to another person as
 text or save it for the [workspace example](crates/workspaces/README.md).
 
-To use a suggestion, copy the JSON and choose **Review template from
+To use a suggestion, copy the JSON and choose **Review preset from
 clipboard** in your own setup. Check the proposed starting view. Choose
 **Keep current view** to go back unchanged or **Use for this setup** to
 select it once. Esc cancels the entire setup and clears the entered details.
