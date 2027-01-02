@@ -62,34 +62,43 @@ exercises a losing invitation and a winning removal with a trusted sequencer.
 ### Native child process regression
 
 ```sh
-cargo test --offline --locked -j1 --manifest-path experiments/mls/Cargo.toml --test group journey::process::child_reopens_checkpoint -- --exact
+cargo test --offline --locked -j1 --manifest-path experiments/mls/Cargo.toml --test group journey::process::
 ```
 
-Alice, Bob and Charlie each send one chat line. The parent suspends Bob,
-then Alice sends a second line in the same epoch. A second copy of the native
-test binary restores Bob from the encrypted checkpoint, verifies all three
-roster pins and checks the original three lines. Bob authenticates and applies
-Alice's missed MLS ciphertext before composing his reply. The child checks
-the five-line transcript and drops Bob. Both peers authenticate his reply.
-Charlie receives Bob's reply before Alice's question and must keep the reply
-hidden until he applies Alice's original ciphertext. His transcript then
-matches Alice's and the five lines checked in the child.
+Alice, Bob and Charlie each send one chat line. The original parent suspends
+Bob, then Alice sends two more lines in the same epoch. The first child
+restores Bob, verifies the roster and three-line transcript, authenticates
+Alice's question and encrypts Bob's reply. It consumes Bob again, returning
+the reply and a fresh five-line checkpoint to its own test driver. This
+creates a new encrypted database with new keys and a new one-use witness.
 
-The parent keeps Alice and Charlie running and holds their verified roster,
-the pending ciphertext for Charlie and the temporary directory for cleanup.
-Through private stdin it sends Bob's one-use revision and digest, fixture
-metadata, random store and launcher keys and a copy of Alice's ciphertext.
-Only the encrypted checkpoint goes on disk. The command line selects the
-test and an environment flag selects the child role. The parent accepts one
-MLS ciphertext through a second pipe only after successful child exit. A
-failed or ambiguous transfer ends the test without retrying or resuming Bob
-in the parent.
+The first child launches a second child and hands it the new checkpoint.
+The second child verifies the five lines and progress, rejects a replay of
+Alice's question through OpenMLS, applies her follow-up and sends Bob's
+next reply. The original Alice and Charlie authenticate both replies. Charlie
+holds the first reply until he receives the question. All three agree on
+seven ordered lines and per-author counts of 3, 3 and 1.
 
-This regression uses no sockets. Both processes trust each other and share
-one OS profile and filesystem. The parent remains alive throughout; separate
-profiles, restart after parent loss, durable rollback protection and recovery
-after the child's send remain open. The original single-process loopback and
-restart tests still run independently.
+Each restore checks all three pins and requires a fresh local app review.
+Alice's original board write grant lapses at the first restore. The first
+child explicitly approves only Bob at generation 2. The second child checks
+that no grant is active and that the minimum generations are 2, 2 and 3.
+The separate `failed_application_restore_consumes_the_witness` test uses
+a disposable checkpoint: a wrong-device attempt leaves no witness for a
+subsequent attempt with the correct device.
+
+**Parent-held state:** The original parent keeps both peers live, their
+verified roster and Alice's pending ciphertexts. Each launching process
+keeps its temporary directory alive for cleanup and passes the revision,
+digest, fixture metadata, store and launcher keys and ciphertexts through
+private stdin. Only the encrypted checkpoints go on disk. Each handoff
+consumes the sending handle. Only reply ciphertexts travel back, accepted
+after successful child exit. An ambiguous transfer stops the test.
+
+All three processes trust each other and share an OS profile and filesystem.
+Both launching processes remain alive while their children run. This tests
+clean handoffs without sockets. It does not cover parent loss, independent
+freshness, crash-safe delivery or recovery after Bob's final send.
 
 ### Transcript and application checks
 
