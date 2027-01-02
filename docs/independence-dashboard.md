@@ -1,7 +1,7 @@
 # Independence · integration dashboard
 
 **Distribution HOLD.** Draft [#5](https://github.com/mojomast/iarsee/pull/5)
-targets `feature/ritz`. The Windows development archive at `776a863` predates
+targets `feature/ritz`. The verified Windows development archive at `1d24d01` predates
 the changes below. See [evidence](independence.md) and
 [versioned boundaries](independence-contracts.md). A verified test applies
 only to its scenario. No initiative is release ready.
@@ -10,12 +10,23 @@ only to its scenario. No initiative is release ready.
 | --- | --- | --- |
 | C11 · A1 reducer, A2 room, A3 reviews, A4 SDK | `473f768`, `4977f1a`, `dff3c9e`. Two loopback processes used a poll and counter, stopped, remixed and re-paired. A separate timeout run recovered values with reversed roles and explicit consent. | Graphical two-person journey, keyboard walkthrough and independent restart. |
 | C12 · W1 activation, W2 inspection, W3 transfer, W4 naming | `594eeb4`. Two processes exchanged layouts, made independent app decisions and edited a shared board. Synthetic file selection covered fresh-profile re-export separately. | Native picker journey, graphical joint use and saved placement across displays. Theme and widgets are still suggestions. |
-| C13 · G1 policy, G2 persistence, G3 recovery, G4 status | EXPERIMENTAL `8b0d2a9`. Reconciliation checks the supplied policy head, device, group, protected record revision and roles. Missing authority stops recovery. | Desktop groups BLOCKED on independent authority, ordering, freshness and crash-safe ratchet state. An older valid database cannot establish its own freshness. |
-| C14 · M1 listener, M2 queue, M3 client, M4 operations | EXPERIMENTAL `d0a3429`, `92398c7`. [Sequential clients](../experiments/mailbox/README.md#four-sequential-client-processes) exchange messages through pinned loopback services. The native library supports explicit health and peek requests. See [operator instructions](../experiments/mailbox/service.md). | Production provisioning, durable private KeyPackages and interrupted Opening remain blocked. |
+| C13 · G1 policy, G2 persistence, G3 recovery, G4 status | EXPERIMENTAL `f2fab5d`. Encrypted provider transactions preserve real MLS ratchets across reopen. The [pinned operator](../experiments/mls/ordering.md) orders a bounded transition history independently of the creator. | Combine both paths with durable independent revision custody and authenticated desktop provisioning. Equal-revision forks, joint rollback and power loss remain unqualified. |
+| C14 · M1 listener, M2 queue, M3 client, M4 operations | EXPERIMENTAL `143c7a4`. Separate processes generated and reopened their own endpoint identities and private publications. Each direction used its own [reviewed operator route](../experiments/mailbox/service.md). | Confirm repeated deliveries, interrupted session replacement, host custody and graphical activation. The service is still loopback-only. |
 | C15 · R1 restart, R2 retry, R3 lifecycle, R4 app recovery | `cf8298d`. A scheduled host can distinguish a disconnect between frames after sending from a truncated reply. An observed ACK blocks another attempt. Eight sequential protected-delivery launches and Studio history replay have separate coverage. | Retry timing is caller-managed. No unattended connection. Recheck macOS lock contention on hosted runners. |
 | C16 · Q1 Windows, Q2 Linux, Q3 macOS, Q4 physical | `6211e37`, `689ad64`, `b2b93d9`, `a19b592`. Package validators and [operator matrix](platform-qualification.md). Windows tests use synthetic profiles. | Run exact-head candidates, verify disposable credentials, native pickers, mixed DPI, X11/Wayland, Keychain and physical offline LAN. |
 
 ## Process evidence
+
+- `143c7a4` — the sender sealed locally and exited. Later processes submitted
+  and retried the same ciphertext. The recipient accepted, restarted and
+  recovered the receipt. After intentionally discarding the ACK result, a
+  new process observed an empty queue and retained the accepted text.
+  The parent supplied storage keys over pipes and ran the operator. This
+  demonstrates non-overlap on one Windows host; it does not qualify a LAN.
+- `f2fab5d` — separate focused checks exercised process exits around a
+  ratchet write, rollback refusal against a supplied revision, encrypted
+  creator removal and independent operator restart. No combined desktop
+  recovery or operator equivocation protection is claimed.
 
 - `e3e8f6a`, `24cee48` · withholding the independent witness after creator
   removal stopped recovery. In a separate run both survivors exited before
@@ -27,7 +38,8 @@ only to its scenario. No initiative is release ready.
 - `63604c3` · the [mailbox library](../experiments/mailbox/README.md#native-client-library)
   seals once, retries identical bytes, accepts into a protected inbox and
   recovers an ACK from a matching receipt. All 64 mailbox tests passed on
-  Windows Rust 1.101.0. Typed private publication restoration remains test-only.
+  Windows Rust 1.101.0. The later persistent endpoint API supersedes the
+  earlier fixture-only publication restoration.
 - `2e669a9` · a confirmed manual host sent only the reviewed first message
   to a receive-only loopback client. The consumed invitation became unavailable.
   Physical LAN and graphical retry qualification remain open.
