@@ -52,7 +52,7 @@ def main():
     evidence.mkdir()
     print(f"Private desktop evidence: {evidence}", flush=True)
     desktop = win32service.CreateDesktop(name, 0, win32con.GENERIC_ALL, None)
-    job = win32job.CreateJobObject(None, None)
+    job = win32job.CreateJobObject(None, name + "-processes")
     try:
         info = win32job.QueryInformationJobObject(job, win32job.JobObjectExtendedLimitInformation)
         info["BasicLimitInformation"]["LimitFlags"] |= win32job.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE

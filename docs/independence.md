@@ -72,6 +72,93 @@ See [roadmap](../PLAN.md) and [existing platform procedure](../PORTING.md).
 
 ### C5 and C6 integration
 
+#### Review checkpoint `d50f2a1` · distribution HOLD
+
+- **Desktop:** `51bbcfd`, `8de3478`, `2fa03b3` and `f9646b5` add retained
+  room navigation, explicit unread review, stable snapshots and keyboard
+  paging for current, previous and saved transcripts. `c1dcfc1` keeps
+  unconfirmed outgoing lines within the 128-line cap. At 64 outstanding
+  messages, a rejected send keeps the draft. A late receipt frees a slot.
+  `cd4eefb` shows the host address, port and fingerprint on both invitation
+  paths and checks expiry again before copying.
+- **Protected delivery:** `637be5d` and `c1dcfc1` retain the original
+  request in zeroizing memory across Stop waiting. Reopening checks the
+  binding, sequence, attempt and body against pending messages or retained
+  receipts. Retry requires the original revision and a fresh lease.
+  A changed queue can be inspected read-only. A different binding hides
+  the retained text. Never infer delivery from a missing or expired record.
+  Closing the process loses a request that did not reach disk.
+- **Failure tests:** `c2db92b` and `d8fd5b6` deny SQLite journal writes
+  on Windows over loopback. Failed inbound persistence withholds the ACK.
+  Failed sender receipt persistence leaves the submitted item pending,
+  and retry after simulated restart produces no second copy. `cd4eefb`
+  distinguishes conflicting history, confirmed inbound saves, missing ACKs
+  and unconfirmed receipt writes. `db4a610` simulates successful key removal
+  reported as failure. Ciphertext remains inaccessible and blocks reuse;
+  device, draft and transcript slots survive. No automatic orphan deletion.
+- **Workspace:** `f8a503e` reconciles consent separately per app. `91864a3`
+  and `ff95438` protect companion lifetime, add checklist scrolling and
+  remember normal bounds separately per app for this launch. Placement on
+  missing, negative and small displays has unit coverage. Mixed-DPI hardware
+  and durable personal layouts remain open. `68d8350` tests template isolation
+  after encrypted reload. A scripted Sprite Studio transfer rendered color 7
+  at (2, 1) in the read-only viewer after both approvals.
+- **Group experiment:** `2fa03b3` and `13c5164` cover fixed-roster chat
+  reordering, missing predecessors across clean suspension, conflict rejection
+  and shared history capacity. The 23 group tests include the three-person
+  journey. See [assumptions](../experiments/mls/README.md#three-person-workspace-journey).
+  Missing ciphertext is provided manually. Rejection after MLS processing may
+  consume a message. Production groups, crash-safe recovery and independent
+  freshness checks are open. `2633da7` covers mailbox retry before MLS opening;
+  failure between opening and durable inbox commit remains unresolved.
+- **Local verification:** 219 desktop tests with the disposable credential
+  test excluded, 211 standard tests across eleven manifests, two additional
+  native timeout tests: **432 distinct Rust tests**. Formatting, strict
+  Clippy and three frozen notice generations passed. Eight synthetic LAN
+  evidence tests passed. No physical LAN result is inferred.
+- **Hosted evidence at `be46943`:** [Credential Manager probe](https://github.com/mojomast/iarsee/actions/runs/53223684182/job/164820224650)
+  passed on the disposable Windows runner. Linux and macOS candidate jobs
+  passed. Ubuntu and standalone checks passed; the initial macOS desktop
+  job failed to acquire a runner and was retried. `641151c` and `fa89586`
+  require a subsequent probe to verify lock contention, fresh-process
+  absence of all credentials and directory cleanup before reporting success.
+- **Private desktop fixture `8a00b69` on `c2db92b`:** four loopback scenarios
+  passed with 103 nonblank screenshots; 105 original screenshot hashes
+  retained. The guest opened, closed and reopened a companion. Remember,
+  Forget, unread review, lost save completion and dropped ACK were exercised.
+  An additional host-companion variant timed out twice at identity restore
+  after six seconds. Recheck this path before claiming reliable restoration.
+- **Windows development ZIP:** `target/iarsee-d50f2a1.zip`, 151 files,
+  29,878,292 bytes, SHA-256
+  `1bf2526a584969bc06935eca33c7affe99054af23e2a235c1c1d94a37d6abab2`.
+  Extracted `target/Independence-1BF2526A/iarsee-windows-dev/iarsee.exe`,
+  SHA-256 `9da8ab7011db5f0fd464e52813f2dca31ad4c5475ff2b0f0256584f681e3fd51`.
+  Unsigned. `d50f2a1` separates exact SDK paths from case-insensitive
+  Windows collision detection. Archive and eight Wasm workers, wrong key,
+  signed plugin installation, tamper rejection and update passed. The 29
+  extracted SDK files passed 20 tests plus the poll and silent sequencer
+  examples offline. These SDK tests repeat part of the standalone total.
+- **Private desktop smoke:** `python -B scripts/windows_preview.py target/iarsee-windows-dev.zip`
+  ran caption hit tests and 840 × 560 dialog scroll checks, saving 13
+  screenshots and `metrics.json` under `target/iarsee-qa-59619e6b38ff4335b70f9ef99495cf2d`.
+  The harness checks ownership and desktop, keeps the test processes in a
+  kill-on-close job and never switches the interactive desktop. One local
+  trial with a disposable profile and packaged resources reached a visible,
+  responsive window in 0.850 s. Working set 128,315,392 bytes; private
+  101,945,344 bytes; 1.719% of one logical CPU over ten seconds. This is
+  a single dispatch measurement with no external network isolation. The
+  packaged resource directory differs from the earlier C4 measurement.
+  The new preview and prior C4 client were both responsive after launch.
+
+**Next assignments:** paired fixture owner and desktop reviewer to diagnose
+host-side restore after companion closure; coordinator to integrate verified
+fixes and monitor hosted candidates. Follow with protected personal layout
+storage (no app contents or grants), explicit group recovery after processing
+failure, and the [two-device LAN checks](physical-lan.md). Keep group and
+mailbox code isolated from the desktop.
+
+#### Earlier integration evidence
+
 - `d5798c4`: 191 standard standalone tests passed. The public SDK poll
   runs over the three-member fixture with delayed delivery and revocation.
   `67d1fa8` binds a deferred snapshot to the recipient's exact grant.

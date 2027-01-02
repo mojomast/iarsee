@@ -99,9 +99,16 @@ def run(exe, args, cwd=None, check_scroll=False, evidence=Path("target")):
 
         windows = []
         def collect(handle, _):
-            if gui.IsWindowVisible(handle) and owned(handle):
+            if win32process.GetWindowThreadProcessId(handle)[1] == process.pid and gui.IsWindowVisible(handle):
                 windows.append(handle)
-            return True
+
+        def enumerate_windows():
+            # Avoid querying desktop handles inside EnumWindows callbacks.
+            # pywin32 may otherwise propagate a stale desktop error.
+            ctypes.windll.kernel32.SetLastError(0)
+            gui.EnumWindows(collect, None)
+            if any(not owned(handle) for handle in windows):
+                raise RuntimeError("App window is on a different desktop")
         deadline = time.monotonic() + 30
         while not hwnd:
             if process.poll() is not None:
@@ -109,7 +116,7 @@ def run(exe, args, cwd=None, check_scroll=False, evidence=Path("target")):
             if time.monotonic() >= deadline:
                 raise TimeoutError("No iarsee window on the expected desktop")
             windows.clear()
-            gui.EnumWindows(collect, None)
+            enumerate_windows()
             hwnd = next((h for h in windows if "iarsee" in gui.GetWindowText(h)), None)
             if not hwnd:
                 time.sleep(.1)
@@ -148,7 +155,7 @@ def run(exe, args, cwd=None, check_scroll=False, evidence=Path("target")):
                 raise RuntimeError("Window ownership changed during smoke checks")
             if command in ("POPOUT", "DETACHED"):
                 windows.clear()
-                gui.EnumWindows(collect, None)
+                enumerate_windows()
                 popout = next(h for h in windows if h != main_window and "iarsee" in gui.GetWindowText(h))
                 if command == "DETACHED":
                     hwnd = popout
