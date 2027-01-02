@@ -1,9 +1,9 @@
-//! A private application inbox for one pinned route. The queue never receives
-//! the inbox key or plaintext. Only accepted records can authorize an ACK.
+//! Queue adapters, fault injection and child processes for the receipt tests.
 use super::{TIMEOUT, Writer, database, finish_restart, secret, timed_io};
+use crate::receipt::*;
 use crate::{
     mls::{Device, Envelope, Pin, Session},
-    queue::{MAX_BYTES, MAX_ITEMS, Mailbox, valid_size},
+    queue::{MAX_ITEMS, Mailbox},
 };
 use iarsee_private_store::Store;
 use serde::{Deserialize, Serialize};
@@ -13,10 +13,7 @@ use std::{
     process::{Command, Stdio},
     time::Instant,
 };
-use zeroize::{Zeroize, Zeroizing};
-
-const MAX_ENCODED: usize = MAX_BYTES * 8 + 4096;
-const VERSION: u8 = 3;
+use zeroize::Zeroizing;
 
 #[path = "interruption.rs"]
 mod interruption;
@@ -25,149 +22,18 @@ mod lifetimes;
 #[path = "round_trip.rs"]
 mod round_trip;
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Record {
-    wire: Envelope,
-    body: Vec<u8>,
-}
-
-impl Drop for Record {
-    fn drop(&mut self) {
-        self.body.zeroize();
-    }
-}
-
-// A required field: an older snapshot without the guard must not imply Ready.
-#[derive(Clone, Serialize, Deserialize)]
-enum Receive {
-    Ready,
-    Opening(Envelope),
-    // Only a successful Device::open may replace Opening with this result.
-    // A pending record consumes one slot but cannot authorize an ACK.
-    Pending(Record),
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Inbox {
-    version: u8,
-    sender: Pin,
-    recipient: Pin,
-    records: Vec<Record>,
-    receive: Receive,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum Failure {
-    Storage,
-    Invalid,
-    Route,
-    Conflict,
-    Unknown,
-    Full,
-    NeedsNewSession,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum Decision {
-    RetryAck,
-    Gone,
-}
-
-// A raw queue head or an Opening marker is insufficient to stage an ACK.
+// Test-only wire value used by the broker and child exit-code fixtures.
 #[derive(PartialEq, Eq)]
 struct AckRequest(Envelope);
 
-// Retain independent evidence across an uncertain staging or acceptance write.
-struct PendingAcceptance {
-    sender: Pin,
-    recipient: Pin,
-    expected: Record,
-}
-
 impl PendingAcceptance {
     fn confirm(&self, path: &Path, key: &[u8; 32]) -> Result<AckRequest, Failure> {
-        match Inbox::recover(
-            path,
-            key,
-            &self.sender,
-            &self.recipient,
-            Evidence::Opened(&self.expected),
-            Inbox::commit,
-        )? {
-            Decision::RetryAck => Ok(AckRequest(self.expected.wire.clone())),
-            Decision::Gone => Err(Failure::Conflict),
-        }
+        self.confirmed(path, key)
+            .map(|_| AckRequest(self.expected.wire.clone()))
     }
-}
-
-enum Evidence<'a> {
-    Opened(&'a Record),
-    Restart(Option<&'a Envelope>),
 }
 
 impl Inbox {
-    fn validate(&self, sender: &Pin, recipient: &Pin) -> Result<(), Failure> {
-        if &self.sender != sender || &self.recipient != recipient || sender == recipient {
-            return Err(Failure::Route);
-        }
-        // Version 2 had the same guard but no authenticated intermediate state.
-        match self.version {
-            VERSION => {}
-            2 if !matches!(self.receive, Receive::Pending(_)) => {}
-            _ => return Err(Failure::Invalid),
-        }
-        let (opening, pending) = match &self.receive {
-            Receive::Ready => (None, None),
-            Receive::Opening(wire) => (Some(wire), None),
-            Receive::Pending(record) => (None, Some(record)),
-        };
-        if self.records.len() + usize::from(!matches!(self.receive, Receive::Ready)) > MAX_ITEMS {
-            return Err(Failure::Full);
-        }
-        let mut previous = 0;
-        let mut bytes = 0;
-        let records = self.records.iter().chain(pending);
-        if records.clone().any(|r| r.body.len() > r.wire.message.len()) {
-            return Err(Failure::Invalid);
-        }
-        for wire in records.map(|r| &r.wire).chain(opening) {
-            if wire.id <= previous || !valid_size(wire) {
-                return Err(Failure::Invalid);
-            }
-            previous = wire.id;
-            bytes += wire.size();
-        }
-        if bytes > MAX_BYTES {
-            return Err(Failure::Full);
-        }
-        Ok(())
-    }
-
-    fn commit(&self, store: &mut Store, revision: u64) -> Result<u64, Failure> {
-        self.validate(&self.sender, &self.recipient)?;
-        let bytes = Zeroizing::new(serde_json::to_vec(self).map_err(|_| Failure::Invalid)?);
-        if bytes.len() > MAX_ENCODED {
-            return Err(Failure::Full);
-        }
-        store.commit(revision, &bytes).map_err(|_| Failure::Storage)
-    }
-
-    fn read(store: &Store, sender: &Pin, recipient: &Pin) -> Result<(u64, Self), Failure> {
-        let (revision, bytes) = store
-            .read()
-            .map_err(|_| Failure::Storage)?
-            .ok_or(Failure::Unknown)?;
-        let bytes = Zeroizing::new(bytes);
-        if bytes.len() > MAX_ENCODED {
-            return Err(Failure::Invalid);
-        }
-        let inbox: Self = serde_json::from_slice(&bytes).map_err(|_| Failure::Invalid)?;
-        inbox.validate(sender, recipient)?;
-        Ok((revision, inbox))
-    }
-
     fn reconcile(
         path: &Path,
         key: &[u8; 32],
@@ -175,72 +41,13 @@ impl Inbox {
         recipient: &Pin,
         head: Option<&Envelope>,
     ) -> Result<Decision, Failure> {
-        Self::recover(
-            path,
-            key,
-            sender,
-            recipient,
-            Evidence::Restart(head),
-            Self::commit,
-        )
-    }
-
-    // Neither recovery path has an MLS provider. Never resume Opening, even
-    // after expiry. Pending can be promoted once at its authenticated revision.
-    fn recover(
-        path: &Path,
-        key: &[u8; 32],
-        sender: &Pin,
-        recipient: &Pin,
-        evidence: Evidence<'_>,
-        write: impl FnOnce(&Self, &mut Store, u64) -> Result<u64, Failure>,
-    ) -> Result<Decision, Failure> {
-        let open = || Store::open_existing(path, *key).map_err(|_| Failure::Storage);
-        let mut store = open()?;
-        let (revision, mut inbox) = Self::read(&store, sender, recipient)?;
-        let latest = match &inbox.receive {
-            Receive::Opening(_) => return Err(Failure::NeedsNewSession),
-            Receive::Pending(record) => record,
-            Receive::Ready => inbox.records.last().ok_or(Failure::Unknown)?,
-        };
-        let matches_head = match evidence {
-            Evidence::Opened(record) if record != latest => return Err(Failure::Conflict),
-            Evidence::Opened(_) => true,
-            Evidence::Restart(Some(head)) if head == &latest.wire => true,
-            Evidence::Restart(Some(head)) if head.id <= latest.wire.id => {
-                return Err(Failure::Conflict);
+        match crate::receipt::reconcile(path, key, sender, recipient, head)? {
+            Some(ack) => {
+                ack.into_id(sender, recipient, head.ok_or(Failure::Conflict)?)?;
+                Ok(Decision::RetryAck)
             }
-            // Expiry or a newer head cannot undo an authenticated delivery.
-            Evidence::Restart(_) => false,
-        };
-        if let Receive::Pending(record) = inbox.receive {
-            inbox.receive = Receive::Ready;
-            inbox.records.push(record);
-            // Even a lost reply can mean success. Close the writer and check
-            // the entire accepted history independently before returning.
-            match write(&inbox, &mut store, revision) {
-                Ok(_) | Err(Failure::Storage) => {}
-                Err(error) => return Err(error),
-            }
-            drop(store);
-            let (saved_revision, saved) = Self::read(&open()?, sender, recipient)?;
-            match saved.receive {
-                Receive::Opening(_) => return Err(Failure::NeedsNewSession),
-                Receive::Pending(_) => return Err(Failure::Storage),
-                Receive::Ready => {}
-            }
-            if saved_revision != revision + 1
-                || saved.version != inbox.version
-                || saved.records != inbox.records
-            {
-                return Err(Failure::Conflict);
-            }
+            None => Ok(Decision::Gone),
         }
-        Ok(if matches_head {
-            Decision::RetryAck
-        } else {
-            Decision::Gone
-        })
     }
 
     fn attempt(
@@ -251,60 +58,6 @@ impl Inbox {
     ) -> Result<PendingAcceptance, Failure> {
         let head = queue.peek(device.caller()).map_err(|_| Failure::Route)?;
         Self::attempt_head(store, &queue.sender, head, device, write)
-    }
-
-    // The authenticated transport supplies the head. The expected sender
-    // comes from the independently registered route, never from the envelope.
-    fn attempt_head(
-        mut store: Store,
-        sender: &Pin,
-        head: Option<&Envelope>,
-        device: &Device,
-        write: impl FnOnce(&Self, &mut Store, u64) -> Result<u64, Failure>,
-    ) -> Result<PendingAcceptance, Failure> {
-        let (revision, mut inbox) = Self::read(&store, sender, &device.pin())?;
-        if matches!(inbox.receive, Receive::Opening(_)) {
-            return Err(Failure::NeedsNewSession);
-        }
-        let head = head.ok_or(Failure::Unknown)?;
-        if matches!(inbox.receive, Receive::Ready)
-            && inbox
-                .records
-                .last()
-                .is_none_or(|saved| saved.wire.id < head.id)
-        {
-            // Only the caller that successfully commits the exact head may
-            // touch the one-time MLS state. Validation includes its quota.
-            inbox.version = VERSION;
-            inbox.receive = Receive::Opening(head.clone());
-            let marked = inbox.commit(&mut store, revision)?;
-            let Receive::Opening(wire) = inbox.receive else {
-                unreachable!()
-            };
-            let body = device
-                .open(&inbox.sender, &wire)
-                .map_err(|_| Failure::NeedsNewSession)?;
-            inbox.receive = Receive::Pending(Record { wire, body });
-            // A storage error may arrive on either side of the durable commit.
-            // In both cases close the writer and require independent evidence.
-            match write(&inbox, &mut store, marked) {
-                Ok(_) | Err(Failure::Storage) => {}
-                Err(error) => return Err(error),
-            }
-        }
-        let expected = match inbox.receive {
-            Receive::Pending(record) => record,
-            Receive::Ready => inbox.records.pop().ok_or(Failure::Unknown)?,
-            Receive::Opening(_) => return Err(Failure::NeedsNewSession),
-        };
-        if &expected.wire != head {
-            return Err(Failure::Conflict);
-        }
-        Ok(PendingAcceptance {
-            sender: inbox.sender,
-            recipient: inbox.recipient,
-            expected,
-        })
     }
 
     fn accept(
@@ -356,6 +109,43 @@ fn stage_ack(
 
 const CHILD: &str = "IARSEE_MAILBOX_TEST_INBOX";
 const TEXT: &[u8] = b"accepted once before acknowledgement";
+
+#[test]
+fn confirmed_ack_requires_an_existing_inbox_and_the_exact_ordered_route_and_head() {
+    let (_dir, path) = database();
+    let key = secret();
+    let alice = Device::new("alice");
+    let bob = Device::new("bob");
+    let (from, to) = (alice.pin(), bob.pin());
+    let wire = alice.seal(&to, &bob.publish().unwrap(), 1, TEXT).unwrap();
+    let accept = || accept_head(&path, &key, &from, &to, &wire, &bob);
+    let retry = || reconcile(&path, &key, &from, &to, Some(&wire));
+    assert!(matches!(accept(), Err(Failure::Storage)));
+    assert!(matches!(retry(), Err(Failure::Storage)));
+    assert!(!path.try_exists().unwrap());
+    initialize_route(&path, &key, &from, &to);
+    assert!(matches!(retry(), Err(Failure::Unknown)));
+    assert!(matches!(
+        accept_head(&path, &key, &from, &to, &wire, &alice),
+        Err(Failure::Route)
+    ));
+    assert_eq!(
+        accept().unwrap().into_id(&to, &from, &wire),
+        Err(Failure::Route)
+    );
+    drop(bob);
+    let mut changed = wire.clone();
+    changed.message[0] ^= 1;
+    assert_eq!(
+        retry().unwrap().unwrap().into_id(&from, &to, &changed),
+        Err(Failure::Conflict)
+    );
+    assert_eq!(
+        retry().unwrap().unwrap().into_id(&from, &to, &wire),
+        Ok(wire.id)
+    );
+    assert!(reconcile(&path, &key, &from, &to, None).unwrap().is_none());
+}
 
 // The child sees the independent inbox key, expected pins and the
 // presented queue head. The exit codes carry only the recovery decision.
