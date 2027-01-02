@@ -72,6 +72,51 @@ See [roadmap](../PLAN.md) and [existing platform procedure](../PORTING.md).
 
 ### C5 and C6 integration
 
+#### Review checkpoint `7c1dfa5` · distribution HOLD
+
+- `26df915` samples the active write before draining queued submissions.
+  A second write cannot leave an earlier line marked Sending while its
+  submission event waits for the next poll. A regression covers successive
+  sends and message ID reuse after reconnect. The disposable probe now
+  requires an exact revision conflict from a stale layout clear. Its
+  workflow records only counts and exit status on failure. All 18 synthetic
+  exit, summary and cleanup marker combinations passed locally.
+- `7c1dfa5` adds a test-only [mailbox process-exit check](../experiments/mailbox/README.md).
+  Each recipient exits in the acceptance callback with the stores open.
+  Before commit, the parent finds a marker, no body and a requirement to
+  pair afresh. After commit, it finds one matching body and a retry decision.
+  Both queue heads are intact. The parent holds temporary store keys. This
+  does not test power failure, a torn SQLite commit or actual broker login.
+- **Windows:** 246 desktop tests (real vault excluded), 234 standard
+  standalone tests across eleven manifests and two additional wall-clock
+  tests = **482 distinct Rust tests**. The two filtered queue-process runs
+  are excluded. The standalone checks ran offline with a fresh target.
+  Formatting, strict Clippy, eight LAN evidence tests and eight synthetic
+  SDK packaging tests passed. Three frozen notices matched byte for byte.
+- **Unsigned preview:** `target/iarsee-26df915.zip`, 151 files, 29,908,777
+  bytes, SHA-256 `958f5542164673a6ab6b43c6e304a5c8210859c9d2f75985587d3c13762382e5`.
+  Extracted `target/Independence-958F5542/iarsee-windows-dev/iarsee.exe`,
+  SHA-256 `793c79c78f8e94819d7c7f09f4f5d6abda5a7b530fcfbc91c18234203fc5b6de`.
+  All eight Wasm protocols, signed plugin installation/update, wrong-key
+  and tamper rejection passed. The fresh SDK copy passed its 20 offline
+  tests and both examples. Caption and scrolling checks captured 13 images
+  in `target/iarsee-qa-5eef59953c5c4417b8a0b30a35b09331`. One local Lab
+  trial: responsive in 0.868 s, working set 128,364,544 bytes, private
+  101,879,808 bytes and 1.094% idle CPU of one logical core over ten seconds.
+  The separate preview window was visible in the background and all three
+  earlier preview processes responded. The subsequent mailbox test and
+  documentation do not change the desktop executable.
+
+**Assignments:** paired fixture owner to check native Close, remote revoke
+and the four default journeys. Messaging and layout workers reviewed
+write ordering and display fallback. SDK and platform reviewers checked
+candidate paths and probe cleanup. Group and mailbox workers exercised
+cross-process restoration and interrupted acceptance. Coordinator owns
+the combined evidence and CI on draft #5. Next: repeat the protected
+store walkthrough on disposable OS logins, the [physical LAN run](physical-lan.md)
+and mixed-DPI placement. Keep MLS desktop integration gated on independent
+freshness, transactional message recovery, membership and catch-up checks.
+
 #### Personal layouts and companion recovery · distribution HOLD
 
 - **Desktop:** `99d6629`, `17a6745`, `4752511`, `b6e5180`, `60e44ab`,
@@ -167,7 +212,9 @@ See [roadmap](../PLAN.md) and [existing platform procedure](../PORTING.md).
 - **CI:** [desktop checks](https://github.com/mojomast/iarsee/actions/runs/53226560514)
   passed on `9500650`. Its [Windows candidate](https://github.com/mojomast/iarsee/actions/runs/53226560626/job/164829490553)
   passed packaging and the three-credential probe, including contention,
-  restart and cleanup. Linux packaging passed. `00192bc`, `31a1c41` and
+  restart and cleanup. [All three candidate jobs](https://github.com/mojomast/iarsee/actions/runs/53226560626)
+  passed: Linux 14m59s, macOS 22m13s and Windows 20m23s. GitHub reported
+  a Node.js 20 action deprecation warning. `00192bc`, `31a1c41` and
   `3d89189` add offline extracted SDK checks on all three platforms and
   eight synthetic staging tests. Eight LAN evidence validator tests also
   passed locally.
