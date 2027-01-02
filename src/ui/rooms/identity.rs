@@ -329,7 +329,7 @@ impl Identity {
                 },
                 Ok(Outcome::Copy(reply)) => match reply {
                     Reply::Saved(Slot::Draft) => {
-                        "Draft copy saved locally. Sending or leaving will keep this copy.".into()
+                        "Saved the draft as it was when you chose Save. Later edits are only in the composer and will be lost on Leave.".into()
                     }
                     Reply::Saved(Slot::Chat) => {
                         "Chat copy saved locally. Later messages and receipts won’t change it."

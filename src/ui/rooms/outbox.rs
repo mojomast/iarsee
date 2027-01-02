@@ -315,6 +315,41 @@ enum Work {
 }
 
 impl Work {
+    fn exchange_notice(self, result: Result<Report, String>) -> String {
+        match result {
+            Ok(report) => {
+                let sent = if report.sent {
+                    "Delivered to device · One message acknowledged. No read receipt."
+                } else {
+                    "No outgoing text."
+                };
+                let received = if report.duplicate {
+                    "Already received this message."
+                } else if report.received {
+                    "One new message saved."
+                } else {
+                    "No new messages."
+                };
+                format!("{sent} {received} Open the protected outbox to review.")
+            }
+            Err(error) if self == Self::SendFirst => format!(
+                "Needs attention · {error} Check pending and received messages before another exchange."
+            ),
+            Err(error) => format!("Receive-only exchange failed. {error} {UNCERTAIN}"),
+        }
+    }
+
+    fn stop_exchange(self, result: &mut oneshot::Receiver<Result<Reply, String>>) -> String {
+        // Close first: a concurrent send either succeeded before close, or
+        // observes the closed receiver. Never reopen a cancelled text view.
+        result.close();
+        match result.try_recv() {
+            Ok(Ok(Reply::Exchanged(report))) => self.exchange_notice(Ok(report)),
+            Ok(Err(error)) => self.exchange_notice(Err(error)),
+            _ => self.stopped().into(),
+        }
+    }
+
     fn stopped(self) -> &'static str {
         match self {
             Self::Storage => "Stopped waiting. A storage operation may still finish.",
@@ -491,11 +526,16 @@ impl Rooms {
     }
 
     pub(super) fn close_outbox(&mut self, window: &mut Window, cx: &mut Context<Iarsee>) {
-        if let Some(screen) = self.outbox.take() {
+        if let Some(mut screen) = self.outbox.take() {
             self.identity
                 .offline_review
                 .close(matches!(&screen.0, State::Job(_)));
-            self.status = match &screen.0 {
+            self.status = match &mut screen.0 {
+                State::Job(job)
+                    if job.work != Work::Storage && self.identity.saved(&self.service) =>
+                {
+                    Some(job.work.stop_exchange(&mut job.result))
+                }
                 State::Job(job) => {
                     if job.work == Work::Storage {
                         self.identity
@@ -867,23 +907,8 @@ impl Rooms {
                 self.show_outbox(State::RetryWrite(write));
                 "Needs attention · Could not confirm the local save. No text was sent.".into()
             }
-            Ok(Reply::Exchanged(report)) => {
-                let sent = if report.sent {
-                    "Delivered to device · One message acknowledged. No read receipt."
-                } else {
-                    "No outgoing text."
-                };
-                let received = if report.duplicate {
-                    "Already received this message."
-                } else if report.received {
-                    "One new message saved."
-                } else {
-                    "No new messages."
-                };
-                format!("{sent} {received} Open the protected outbox to review.")
-            }
-            Err(error) if work == Work::SendFirst => format!("Needs attention · {error} Check pending and received messages before another exchange."),
-            Err(error) if work == Work::ReceiveOnly => format!("Receive-only exchange failed. {error} {UNCERTAIN}"),
+            Ok(Reply::Exchanged(report)) => work.exchange_notice(Ok(report)),
+            Err(error) if work != Work::Storage => work.exchange_notice(Err(error)),
             Err(error) if remembered => format!("{error} Comparison forgotten. Open again to check the fingerprints and outbox ID."),
             Err(error) => error,
         });
@@ -903,6 +928,34 @@ mod tests {
         local_pin: [2; 32],
         peer_pin: [3; 32],
     };
+
+    #[test]
+    fn cancelling_before_poll_keeps_completed_exchange_evidence_and_closes_late_results() {
+        use super::{Report, oneshot};
+        for work in [Work::SendFirst, Work::ReceiveOnly] {
+            let (tx, mut rx) = oneshot::channel();
+            let report = Report {
+                sent: work == Work::SendFirst,
+                received: true,
+                duplicate: false,
+            };
+            assert!(tx.send(Ok(Reply::Exchanged(report))).is_ok());
+            let notice = work.stop_exchange(&mut rx);
+            assert!(notice.contains("One new message saved"));
+            assert_eq!(
+                notice.contains("Delivered to device"),
+                work == Work::SendFirst
+            );
+
+            let (tx, mut rx) = oneshot::channel();
+            assert!(tx.send(Err("Stop retrying.".into())).is_ok());
+            assert!(work.stop_exchange(&mut rx).contains("Stop retrying."));
+
+            let (tx, mut rx) = oneshot::channel();
+            assert_eq!(work.stop_exchange(&mut rx), work.stopped());
+            assert!(tx.send(Err("late".into())).is_err());
+        }
+    }
 
     #[test]
     fn cancelled_save_reopens_without_reusing_a_sequence_or_replacing_other_text() {
