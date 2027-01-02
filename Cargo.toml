@@ -60,6 +60,7 @@ windows-sys = { version = "0.61.2", features = [
 
 # The local Tailcat relay is a test fixture. Production never uses it.
 [dev-dependencies]
+openmls_basic_credential = "=0.7.0"
 anyhow = "1"
 tracing = "0.1"
 rcgen = "0.14"
