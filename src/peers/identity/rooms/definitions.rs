@@ -361,6 +361,237 @@ mod tests {
     }
 
     #[test]
+    fn alice_and_bob_exchange_definitions_but_keep_independent_saved_profiles() {
+        use iarsee_studio::{Action, Editor, bundled_project, decode, export, review};
+        use iarsee_workspaces::{
+            AppReview, Checklist, LaunchError, Launcher, Panel, Surface, Theme, WorkspaceRecipe,
+        };
+
+        fn open_empty_checklist(launcher: &mut Launcher) -> &mut Checklist {
+            let panel = Panel::Application(Application::Checklist);
+            assert!(!launcher.preferences().compact);
+            assert!(matches!(
+                launcher.launch(panel),
+                Err(LaunchError::ReviewRequired)
+            ));
+            launcher
+                .review(Application::Checklist, AppReview::Enabled)
+                .unwrap();
+            let Surface::Checklist(list) = launcher.launch(panel).unwrap() else {
+                panic!("expected checklist")
+            };
+            assert_eq!(list.item(0), None);
+            list
+        }
+
+        fn fresh_preview(editor: &Editor) -> iarsee_studio::Session {
+            let preview = editor.preview().unwrap();
+            let view = preview.view();
+            let counter = view.controls.iter().find(|c| c.id == "counter").unwrap();
+            assert_eq!(counter.value, "0");
+            preview
+        }
+
+        // Exercise both live models before saving just their inert definitions.
+        fn save_local(
+            dir: &TestDirectory,
+            vault: &FakeVault,
+            owner: [u8; 32],
+            editor: Editor,
+            mut launcher: Launcher,
+            private_item: &str,
+        ) -> (Project, Template, iarsee_workspaces::WorkspaceId) {
+            let mut preview = fresh_preview(&editor);
+            let initial = preview.view();
+            preview
+                .apply(Action::Increment {
+                    control: "counter".into(),
+                })
+                .unwrap();
+            assert_ne!(preview.view(), initial);
+            open_empty_checklist(&mut launcher)
+                .set_item(0, private_item, true)
+                .unwrap();
+            launcher.preferences_mut().compact = true;
+            let template = launcher.manifest().template();
+            assert_eq!(
+                launcher.export_json().unwrap(),
+                template.export_json().unwrap()
+            );
+            for (kind, value) in [
+                (Kind::Studio, Definition::Studio(editor.project().clone())),
+                (Kind::Workspace, Definition::Workspace(template.clone())),
+            ] {
+                let slot = Slot::new(&dir.profile().directory, kind).unwrap();
+                assert_eq!(slot.operate(vault, owner, Load).unwrap(), (0, None));
+                slot.operate(vault, owner, Save(0, None, Some(value)))
+                    .unwrap();
+            }
+            (editor.project().clone(), template, launcher.manifest().id())
+        }
+
+        let alice = TestDirectory::new();
+        let bob = TestDirectory::new();
+        let alice_vault = FakeVault::default();
+        let bob_vault = FakeVault::default();
+        let alice_slot = |kind| Slot::new(&alice.profile().directory, kind).unwrap();
+        let bob_slot = |kind| Slot::new(&bob.profile().directory, kind).unwrap();
+
+        let mut draft = Editor::remix(
+            &bundled_project(),
+            "Alice",
+            "bundled:community-poll-v1",
+            "CC0-1.0",
+        )
+        .unwrap();
+        draft.set_appearance("Friday poll", "#223344").unwrap();
+        let Definition::Workspace(friends) = workspace() else {
+            unreachable!()
+        };
+        let (original, suggestions, alice_id) = save_local(
+            &alice,
+            &alice_vault,
+            OWNER,
+            draft,
+            Launcher::new(&friends).unwrap(),
+            "Alice private task",
+        );
+
+        // Alice offers CC0 on the outgoing copy only.
+        let load_alice = |kind| alice_slot(kind).operate(&alice_vault, OWNER, Load).unwrap();
+        let (1, Some(Definition::Studio(saved))) = load_alice(Kind::Studio) else {
+            panic!("missing Alice's project")
+        };
+        let (1, Some(Definition::Workspace(template))) = load_alice(Kind::Workspace) else {
+            panic!("missing Alice's template")
+        };
+        assert!(Editor::reviewed_remix(&saved, "Bob", |_| Ok(true)).is_err());
+        let mut outgoing = Editor::resume_local(saved).unwrap();
+        outgoing.offer_cc0();
+        let package = export(outgoing.project()).unwrap();
+        let template_json = template.export_json().unwrap();
+        assert!(Template::import_json(&package).is_err());
+        assert!(decode(&template_json).is_err());
+
+        assert_eq!(
+            review::inspect_package(&package).unwrap(),
+            review::inspect(outgoing.project()).unwrap()
+        );
+        let source = decode(&package).unwrap();
+        assert!(Editor::reviewed_remix(&source, "Bob", |a| Ok(a.author != "Alice")).is_err());
+        let mut reviewed = Vec::new();
+        let mut remix = Editor::reviewed_remix(&source, "Bob", |claim| {
+            reviewed.push(claim.clone());
+            Ok(claim.license == "CC0-1.0")
+        })
+        .unwrap();
+        assert_eq!(reviewed, outgoing.project().lineage);
+        assert_eq!(reviewed.last().unwrap().author, "Alice");
+        assert_ne!(remix.project().id, original.id);
+        assert_eq!(remix.project().parent.as_ref().unwrap().id, original.id);
+        assert_eq!(remix.project().lineage.last().unwrap().author, "Bob");
+        remix.set_appearance("Saturday poll", "#445566").unwrap();
+
+        let mut recipe = WorkspaceRecipe::import_json(&template_json).unwrap();
+        assert_eq!(recipe.preview(), friends.shared());
+        assert!(recipe.set_theme(Theme::Terminal).unwrap());
+        let (fork, customized, bob_id) = save_local(
+            &bob,
+            &bob_vault,
+            OTHER,
+            remix,
+            recipe.duplicate().unwrap(),
+            "Bob private task",
+        );
+        assert_ne!(alice_id, bob_id);
+        assert_eq!(
+            customized.shared().permission_requests,
+            friends.shared().permission_requests
+        );
+
+        // Recreate every slot from disk with only its own vault surviving restart.
+        for (kind, alice_value, bob_value) in [
+            (
+                Kind::Studio,
+                Definition::Studio(original),
+                Definition::Studio(fork),
+            ),
+            (
+                Kind::Workspace,
+                Definition::Workspace(suggestions),
+                Definition::Workspace(customized),
+            ),
+        ] {
+            let a = alice_slot(kind);
+            let b = bob_slot(kind);
+            assert_eq!(
+                a.operate(&alice_vault, OTHER, Load).unwrap_err(),
+                WRONG_OWNER
+            );
+            assert_eq!(b.operate(&bob_vault, OWNER, Load).unwrap_err(), WRONG_OWNER);
+            assert_eq!(a.operate(&bob_vault, OWNER, Load).unwrap_err(), INVALID);
+            assert_eq!(b.operate(&alice_vault, OTHER, Load).unwrap_err(), INVALID);
+            let (revision, reviewed) = load_alice(kind);
+            assert_eq!(revision, 1);
+            assert_eq!(reviewed, Some(alice_value));
+            let before = b.operate(&bob_vault, OTHER, Load).unwrap();
+            assert_eq!(before, (1, Some(bob_value)));
+            a.operate(&alice_vault, OWNER, Save(revision, reviewed.as_ref(), None))
+                .unwrap();
+            assert_eq!(load_alice(kind), (2, None));
+            let after = bob_slot(kind).operate(&bob_vault, OTHER, Load).unwrap();
+            assert_eq!(after, before);
+            match after.1.unwrap() {
+                Definition::Studio(project) => {
+                    fresh_preview(&Editor::resume_local(project).unwrap());
+                }
+                Definition::Workspace(template) => {
+                    let mut fresh = Launcher::new(&template).unwrap();
+                    assert_ne!(fresh.manifest().id(), bob_id);
+                    open_empty_checklist(&mut fresh);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn interrupted_first_publication_preserves_committed_staging_and_blocks_reuse() {
+        let dir = TestDirectory::new();
+        let vault = FakeVault::default();
+        let slot = Slot::new(&dir.profile().directory, Kind::Studio).unwrap();
+        let entry = tagged_entry(slot.tag).unwrap();
+        vault.save_new(&slot.profile, &entry).unwrap();
+        let staging = slot.profile.directory.join(slot.pending);
+        let value = edited_project();
+        let record = slot.encode(&OWNER, Some(&value)).unwrap();
+        // Stop after the SQLite commit, before publish renames the file.
+        open_with_key(&staging, &entry)
+            .unwrap()
+            .commit(0, &record)
+            .unwrap();
+        let bytes = fs::read(&staging).unwrap();
+        assert!(!bytes.is_empty());
+        let reopened = Slot::new(&dir.profile().directory, Kind::Studio).unwrap();
+        let missing = FakeVault::default();
+        for keys in [&vault, &missing] {
+            for request in [
+                Load,
+                Save(0, None, Some(edited_project())),
+                Save(1, Some(&value), None),
+            ] {
+                assert_eq!(reopened.operate(keys, OWNER, request).unwrap_err(), INVALID);
+            }
+        }
+        assert!(fs::read(staging).unwrap() == bytes);
+        assert!(!reopened.profile.directory.join(reopened.file).exists());
+        assert!(*vault.load(&reopened.profile).unwrap() == *entry);
+        assert!(matches!(
+            missing.load(&reopened.profile),
+            Err(IdentityError::Missing)
+        ));
+    }
+
+    #[test]
     fn changed_owner_cannot_read_replace_or_clear_even_after_clear() {
         let dir = TestDirectory::new();
         let vault = FakeVault::default();
