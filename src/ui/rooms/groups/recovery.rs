@@ -537,6 +537,10 @@ fn verify(
 }
 
 #[cfg(test)]
+#[path = "recovery/journey.rs"]
+mod journey;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
