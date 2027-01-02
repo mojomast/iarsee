@@ -1,6 +1,6 @@
-//! The parent hosts Bob and the trusted test sequencer. Neither child hosts
-//! another peer. The supervisor passes Charlie's unread recovery pipe directly
-//! to his successor. Its one-use witness outlives only this supervised restart.
+//! The single-restart cases host Bob in the parent. The dual restart uses
+//! a peer-free supervisor. Each unread recovery pipe goes to its own successor.
+//! Witnesses outlive only this supervised restart.
 use super::super::{
     Rejection, is_pinned,
     restart::{Checkpoint, RecoveryError, checkpoint_directory},
@@ -67,6 +67,37 @@ fn check_survivors(group: &MlsGroup, id: &GroupId, epoch: u64, pins: [&Credentia
             .count();
         assert_eq!(matches, 1);
     }
+}
+
+fn ordered_change(
+    bob: &Device,
+    group: &mut MlsGroup,
+    log: &mut CommitLog,
+    creator: &CredentialWithKey,
+    round: usize,
+) -> Vec<u8> {
+    let wire = if round == 1 {
+        let update = group
+            .self_update(&bob.provider, &bob.signer, LeafNodeParameters::default())
+            .unwrap();
+        update.commit().to_bytes().unwrap()
+    } else {
+        assert_eq!(round, 2);
+        let index = group
+            .members()
+            .find(|m| is_pinned(&[creator], &m.credential, &m.signature_key))
+            .unwrap()
+            .index;
+        let (remove, _, _) = group
+            .remove_members(&bob.provider, &bob.signer, &[index])
+            .unwrap();
+        remove.to_bytes().unwrap()
+    };
+    assert!(log.accept(&wire));
+    assert!(!log.accept(&wire));
+    let selected = log.next(group).unwrap().to_vec();
+    group.merge_pending_commit(&bob.provider).unwrap();
+    selected
 }
 
 fn run_charlie(withhold_witness: bool) {
@@ -276,27 +307,7 @@ fn run_scenario(withhold_witness: bool) {
         let mut consumed = Vec::new();
         for (round, (question, answer)) in ROUNDS.into_iter().enumerate() {
             if round > 0 {
-                let wire = if round == 1 {
-                    let update = group
-                        .self_update(&bob.provider, &bob.signer, LeafNodeParameters::default())
-                        .unwrap();
-                    update.commit().to_bytes().unwrap()
-                } else {
-                    // Resolve the absent creator in the verified, updated roster.
-                    let creator = group
-                        .members()
-                        .find(|m| is_pinned(&[&boot.creator], &m.credential, &m.signature_key))
-                        .unwrap()
-                        .index;
-                    let (remove, _, _) = group
-                        .remove_members(&bob.provider, &bob.signer, &[creator])
-                        .unwrap();
-                    remove.to_bytes().unwrap()
-                };
-                assert!(log.accept(&wire));
-                assert!(!log.accept(&wire));
-                let selected = log.next(&group).unwrap();
-                group.merge_pending_commit(&bob.provider).unwrap();
+                let selected = ordered_change(&bob, &mut group, &mut log, &boot.creator, round);
                 check_after_commit(&group, &boot, &pins, round);
                 write_frame(&mut to_charlie, &selected);
             }
@@ -369,4 +380,206 @@ fn run_scenario(withhold_witness: bool) {
         .open_application(&mut group, &reply, &request.charlie)
         .unwrap();
     assert_eq!(text, ANSWER);
+}
+
+const PAIR_ARGS: [&str; 2] = [
+    "--exact",
+    "creator_exit::three_process::both_survivors_restart_after_removal",
+];
+
+fn initial_bob() {
+    let mut input = io::stdin().lock();
+    let mut output = io::stderr().lock();
+    let bob = Device::new("Bob");
+    write_frame(&mut output, &(&bob.credential, bob.public_package()));
+    let (boot, charlie): (Bootstrap, CredentialWithKey) = read_frame(&mut input);
+    let pins = [&boot.creator, &bob.credential, &charlie];
+    let mut group = bob.join(&boot.welcome, &pins);
+    check_member_view(&group, &pins, &boot.id, boot.epoch);
+    write_frame(&mut output, &boot.epoch);
+    assert!(read_frame::<bool>(&mut input)); // Alice has been reaped.
+
+    let mut log = CommitLog::new(&group);
+    for (round, (question, answer)) in ROUNDS.into_iter().enumerate() {
+        if round > 0 {
+            let selected = ordered_change(&bob, &mut group, &mut log, &boot.creator, round);
+            check_after_commit(&group, &boot, &pins, round);
+            write_frame(&mut output, &selected);
+        }
+        write_frame(&mut output, &bob.send(&mut group, question));
+        let reply: Vec<u8> = read_frame(&mut input);
+        let text = bob.open_application(&mut group, &reply, &charlie).unwrap();
+        assert_eq!(text, answer);
+    }
+    assert_eq!(input.read(&mut [0]).unwrap(), 0);
+    let directory = PathBuf::from(std::env::var_os(DIRECTORY).unwrap());
+    Checkpoint::save_for_successor(directory, bob, group, &mut output).unwrap();
+}
+
+// Both stdin handles are occupied by private handoffs. Use a separate
+// disposable directory for public bindings, readiness and MLS ciphertexts.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PairRequest {
+    id: GroupId,
+    epoch: u64,
+    pins: [CredentialWithKey; 2],
+    consumed: [Vec<u8>; 2],
+    exchange: PathBuf,
+}
+
+fn publish(path: &Path, value: &impl serde::Serialize) {
+    let staging = path.with_extension("pending");
+    write_frame(File::create_new(&staging).unwrap(), value);
+    std::fs::rename(staging, path).unwrap();
+}
+
+fn receive<T: serde::de::DeserializeOwned>(path: &Path) -> T {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        match File::open(path) {
+            Ok(mut file) => {
+                let value = read_frame(&mut file);
+                assert_eq!(file.read(&mut [0]).unwrap(), 0);
+                return value;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound && Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => panic!("supervised exchange failed: {e}"),
+        }
+    }
+}
+
+fn restored_peer(index: usize) {
+    let directory = PathBuf::from(std::env::var_os(DIRECTORY).unwrap());
+    let request: PairRequest = receive(&directory.join(REQUEST));
+    let pins = request.pins.each_ref();
+    let own = pins[index];
+    let other = pins[1 - index];
+    let mut saved = Checkpoint::from_predecessor(directory, &mut io::stdin().lock()).unwrap();
+    let (device, mut group, ()) = saved.restore_with(&request.id, own, &pins).unwrap();
+    assert!(matches!(
+        saved.restore_with::<()>(&request.id, own, &pins),
+        Err(RecoveryError::MissingWitness)
+    ));
+    check_survivors(&group, &request.id, request.epoch, pins);
+    assert_eq!(
+        device.open_application(&mut group, &request.consumed[index], other),
+        Err(Rejection::InvalidMessage)
+    );
+
+    let ready = request.exchange.join("charlie-ready");
+    let question = request.exchange.join("question");
+    let answer = request.exchange.join("answer");
+    if index == 0 {
+        // Bob may advance his send ratchet only once both restores passed.
+        assert_eq!(receive::<u64>(&ready), request.epoch);
+        publish(&question, &device.send(&mut group, QUESTION));
+        let wire: Vec<u8> = receive(&answer);
+        let text = device.open_application(&mut group, &wire, other).unwrap();
+        assert_eq!(text, ANSWER);
+    } else {
+        publish(&ready, &request.epoch);
+        let wire: Vec<u8> = receive(&question);
+        let text = device.open_application(&mut group, &wire, other).unwrap();
+        assert_eq!(text, QUESTION);
+        publish(&answer, &device.send(&mut group, ANSWER));
+    }
+    write_frame(io::stderr().lock(), &index);
+}
+
+#[test]
+fn both_survivors_restart_after_removal() {
+    if let Some(role) = std::env::var_os(ROLE) {
+        assert!(std::env::args_os().skip(1).eq(PAIR_ARGS));
+        return match role.to_str().unwrap() {
+            "Bob" => initial_bob(),
+            "RestoredBob" => restored_peer(0),
+            "RestoredCharlie" => restored_peer(1),
+            _ => panic!("unexpected survivor role"),
+        };
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(45);
+    let [bob_dir, charlie_dir, exchange] = [(); 3].map(|_| checkpoint_directory());
+    let (mut alice, mut to_a, mut from_a) = Guard::start(ARGS, "Alice", exchange.path());
+    let (mut bob, mut to_b, mut from_b) = Guard::start(PAIR_ARGS, "Bob", bob_dir.path());
+    let (mut charlie, mut to_c, mut from_c) =
+        Guard::start(CHARLIE_ARGS, "Charlie", charlie_dir.path());
+    let (exited, gate) = mpsc::channel();
+    let relay = thread::spawn(move || {
+        let (b, bp): (CredentialWithKey, Vec<u8>) = read_frame(&mut from_b);
+        let (c, cp): (CredentialWithKey, Vec<u8>) = read_frame(&mut from_c);
+        write_frame(&mut to_a, &[(&b, bp), (&c, cp)]);
+        let boot: Bootstrap = read_frame(&mut from_a);
+        write_frame(&mut to_b, &(&boot, &c));
+        write_frame(&mut to_c, &(&boot, &b));
+        assert_eq!(read_frame::<u64>(&mut from_b), boot.epoch);
+        assert_eq!(read_frame::<u64>(&mut from_c), boot.epoch);
+        to_a.write_all(&[1]).unwrap();
+        drop(to_a);
+        assert_eq!(from_a.read(&mut [0]).unwrap(), 0);
+        gate.recv().unwrap();
+        write_frame(&mut to_b, &true);
+
+        let mut consumed: [Vec<u8>; 2] = [Vec::new(), Vec::new()];
+        for round in 0..ROUNDS.len() {
+            if round > 0 {
+                let commit: Vec<u8> = read_frame(&mut from_b);
+                write_frame(&mut to_c, &commit);
+            }
+            consumed[1] = read_frame(&mut from_b);
+            write_frame(&mut to_c, &consumed[1]);
+            consumed[0] = read_frame(&mut from_c);
+            write_frame(&mut to_b, &consumed[0]);
+        }
+        // EOF authorizes each writer to checkpoint. No more reads here:
+        // the remaining bytes belong exclusively to its replacement.
+        drop((to_b, to_c));
+        (boot.id, boot.epoch + 2, [b, c], consumed, from_b, from_c)
+    });
+    alice.require_success(deadline, "Alice");
+    exited.send(()).unwrap();
+    bob.require_success(deadline, "original Bob");
+    charlie.require_success(deadline, "original Charlie");
+    while !relay.is_finished() {
+        assert!(Instant::now() < deadline, "survivor relay timed out");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let (id, epoch, pins, consumed, bob_pipe, charlie_pipe) = relay.join().unwrap();
+    let request = PairRequest {
+        id,
+        epoch,
+        pins,
+        consumed,
+        exchange: exchange.path().to_owned(),
+    };
+    for directory in [&bob_dir, &charlie_dir] {
+        publish(&directory.path().join(REQUEST), &request);
+    }
+    let mut next_b = Guard::spawn(PAIR_ARGS, "RestoredBob", bob_dir.path(), bob_pipe.into());
+    let mut next_c = Guard::spawn(
+        PAIR_ARGS,
+        "RestoredCharlie",
+        charlie_dir.path(),
+        charlie_pipe.into(),
+    );
+    let outputs = [
+        next_b.0.stderr.take().unwrap(),
+        next_c.0.stderr.take().unwrap(),
+    ];
+    let reader = thread::spawn(move || {
+        for (index, mut output) in outputs.into_iter().enumerate() {
+            assert_eq!(read_frame::<usize>(&mut output), index);
+            assert_eq!(output.read(&mut [0]).unwrap(), 0);
+        }
+    });
+    next_b.require_success(deadline, "restored Bob");
+    next_c.require_success(deadline, "restored Charlie");
+    while !reader.is_finished() {
+        assert!(Instant::now() < deadline, "survivor results timed out");
+        thread::sleep(Duration::from_millis(10));
+    }
+    reader.join().unwrap();
 }
