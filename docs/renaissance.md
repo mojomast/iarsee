@@ -8,13 +8,13 @@ are demonstrated. The implementation column records narrower work separately.
 | --- | --- | --- |
 | A · Platform | [C17](renaissance-platform.md) · 20 | SDK lifecycle, event sequence and grant rotation models. Host integration and a timed first project remain open. |
 | B · Creation | [C18](renaissance-platform.md) · 25 | Validated control explorer and draft hints. Full source and graphical editing parity remains open. |
-| C · Community | [C20](renaissance-communities.md) · 20 | Channel visibility and editing use supplied authenticated membership. No autonomous group authority. |
+| C · Community | [C20](renaissance-communities.md) · 20 | Channel editing and bounded name search use supplied current membership. Profile and document search and autonomous group authority remain open. |
 | D · Communication | [C21](renaissance-media.md) · 20 | Synthetic consent, push-to-talk and PCM level tests. No devices opened or media transport selected. |
 | E · Intelligence | [C19](renaissance-communities.md) · 20 | Offline template provider, preview and two simulated participants. No paid inference or background provider traffic. |
 | F · Creative ecosystem | [C22](renaissance-media.md) · 20 | Local catalog search and category filters. No remote publication. |
 | F | [C23](renaissance-desktop.md) · 25 | Ten palettes with static contrast checks. Native rendering and accessibility review remain open. |
-| F | [C24](renaissance-desktop.md) · 18 | One-shot reviewed poll and sprite transfers in SDK tests. Host mediation and visible connections remain open. |
-| F | [C25](renaissance-library.md) · 24 | Boards example uses scripted participants and replay. No durable host. |
+| F | [C24](renaissance-desktop.md) · 18 | SDK tests review poll totals, sprites, inert grids, scores and task counts. Host mediation and visible connections remain open. |
+| F | [C25](renaissance-library.md) · 24 | Boards and Decisions examples use scripted participants. Decisions replays withdrawals across three replicas. No durable host. |
 | RC · Qualification | [C26](renaissance-library.md) · 25 | Synthetic archive, platform metadata and SDK inventory checks. Native qualification and independent review remain open. |
 
 Each milestone can proceed with fixtures for missing prerequisites. A fixture
@@ -27,6 +27,8 @@ Run from the repository root with a populated Cargo cache:
 
 ```sh
 cargo run --locked --offline --manifest-path sdk/Cargo.toml --example shared_boards
+cargo run --locked --offline --manifest-path sdk/Cargo.toml --example shared_decisions
+cargo test --locked --offline --manifest-path sdk/Cargo.toml --lib transfer::tests
 cargo run --locked --offline --manifest-path crates/studio/Cargo.toml --example assistant_preview
 python -I -S -B scripts/test_renaissance_themes.py
 ```
