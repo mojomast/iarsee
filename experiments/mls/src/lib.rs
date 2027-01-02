@@ -9,3 +9,5 @@ pub mod durable;
 pub mod membership;
 #[cfg(not(target_family = "wasm"))]
 pub mod ordering;
+#[cfg(not(target_family = "wasm"))]
+pub mod recovery;
