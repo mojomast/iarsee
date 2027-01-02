@@ -2,8 +2,8 @@
 
 use iarsee_workspaces::{
     AppReview, Application, BundledTemplate, Checklist, LaunchError, Launcher, Panel, Permission,
-    PermissionRequest, PersonalPreferences, Placement, Surface, Template, Theme, Widget,
-    WindowBounds, SEALED_BYTES,
+    PermissionRequest, PersonalPreferences, PixelBoard, Placement, Surface, Template, Theme,
+    Widget, WindowBounds, SEALED_BYTES,
 };
 
 const BOARD: Panel = Panel::Application(Application::PixelBoard);
@@ -201,8 +201,7 @@ fn shared_changes_revoke_reviews_but_keep_compatible_personal_choices() {
     assert_eq!(local.entries().count(), 3);
 }
 
-#[test]
-fn authenticated_snapshot_restores_both_models_and_layout_without_review_decisions() {
+fn private_studio() -> Launcher {
     let mut local = studio();
     for app in [Application::PixelBoard, Application::Checklist] {
         local.review(app, AppReview::Enabled).unwrap();
@@ -215,6 +214,65 @@ fn authenticated_snapshot_restores_both_models_and_layout_without_review_decisio
     local.preferences_mut().compact = true;
     local.preferences_mut().theme_override = Some(Theme::Classic);
     local.place(BOARD, Placement::Detached(WINDOW)).unwrap();
+    local.place(LIST, Placement::Primary(0)).unwrap();
+    local
+}
+
+#[test]
+fn studio_exports_only_public_suggestions_before_and_after_protected_reload() {
+    let public = BundledTemplate::CreativeStudio.template();
+    let expected = public.export_json().unwrap();
+    let defaults = studio().entries().collect::<Vec<_>>();
+    let local = private_studio();
+    let mut ids = std::collections::HashSet::from([local.manifest().id()]);
+    let key = [17; 32];
+    let mut restored = Launcher::open(&key, &local.seal(&key).unwrap()).unwrap();
+    assert_eq!(restored.export_json().unwrap(), expected);
+    for app in [Application::PixelBoard, Application::Checklist] {
+        restored.review(app, AppReview::Enabled).unwrap();
+    }
+    assert!(restored.entries().eq(local.entries()));
+
+    for (source, import_key) in [(&local, [18; 32]), (&restored, [19; 32])] {
+        let exported = source.export_json().unwrap();
+        assert_eq!(exported, expected);
+        let mut imported = Launcher::import_json(&exported).unwrap();
+        let id = imported.manifest().id();
+        assert!(ids.insert(id), "each import must create a fresh identity");
+
+        let check_clean = |launcher: &mut Launcher| {
+            assert_eq!(launcher.manifest().id(), id);
+            assert_eq!(launcher.manifest().revision().get(), 1);
+            assert_eq!(launcher.preferences(), &PersonalPreferences::default());
+            assert_eq!(launcher.effective_theme(), public.shared().theme);
+            assert_eq!(launcher.entries().collect::<Vec<_>>(), defaults);
+            for app in [Application::PixelBoard, Application::Checklist] {
+                assert!(matches!(
+                    launcher.launch(Panel::Application(app)),
+                    Err(LaunchError::ReviewRequired)
+                ));
+                launcher.review(app, AppReview::Enabled).unwrap();
+            }
+            let Surface::PixelBoard(board) = launcher.launch(BOARD).unwrap() else {
+                panic!()
+            };
+            for y in 0..PixelBoard::SIDE {
+                for x in 0..PixelBoard::SIDE {
+                    assert_eq!(board.pixel(x, y), Some(0));
+                }
+            }
+            let checklist = list(launcher);
+            assert!((0..Checklist::SLOTS).all(|slot| checklist.item(slot).is_none()));
+        };
+        check_clean(&mut imported);
+        let sealed = imported.seal(&import_key).unwrap();
+        check_clean(&mut Launcher::open(&import_key, &sealed).unwrap());
+    }
+}
+
+#[test]
+fn authenticated_snapshot_restores_both_models_and_layout_without_review_decisions() {
+    let local = private_studio();
     let key = [42; 32];
     let sealed = local.seal(&key).unwrap();
     assert_eq!(sealed.len(), SEALED_BYTES);
