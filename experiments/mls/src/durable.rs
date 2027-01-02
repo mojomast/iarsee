@@ -45,7 +45,7 @@ pub const MAX_APPLICATION_BYTES: usize = 256 * 1024;
 const FORMAT: &str = "iarsee.openmls.0.10";
 const VERSION: u16 = 2;
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     AlreadyExists,
     Unavailable,
@@ -193,7 +193,7 @@ pub struct Vault {
     path: PathBuf,
     key: Zeroizing<[u8; 32]>,
     revision: u64,
-    uncertain: bool,
+    retired: Option<Error>,
 }
 
 struct Opened {
@@ -240,7 +240,7 @@ impl Vault {
             path,
             key,
             revision,
-            uncertain: false,
+            retired: None,
         })
     }
 
@@ -250,8 +250,8 @@ impl Vault {
     }
 
     fn read(&self) -> Result<Opened, Error> {
-        if self.uncertain {
-            return Err(Error::Uncertain);
+        if let Some(reason) = self.retired {
+            return Err(reason);
         }
         let store = Store::open_existing(&self.path, *self.key).map_err(|_| Error::Unavailable)?;
         let (revision, bytes) = store
@@ -283,7 +283,12 @@ impl Vault {
             provider,
             mut app,
             ..
-        } = self.read()?;
+        } = self.read().inspect_err(|error| {
+            // A later disk rollback must never revive a stale writer.
+            if *error == Error::Stale {
+                self.retired = Some(Error::Stale);
+            }
+        })?;
         let output = operation(&provider, &mut app)?;
         let candidate = Snapshot::encode(provider.storage.finish()?, &mut app)?;
         self.publish(store, &candidate)?;
@@ -291,11 +296,11 @@ impl Vault {
     }
 
     fn publish(&mut self, mut store: Store, candidate: &[u8]) -> Result<(), Error> {
-        self.uncertain = true;
+        self.retired = Some(Error::Uncertain);
         let next = match store.commit(self.revision, candidate) {
             Ok(next) => next,
             Err(StoreError::Conflict { .. }) => {
-                self.uncertain = false;
+                self.retired = Some(Error::Stale);
                 return Err(Error::Stale);
             }
             Err(_) => return Err(Error::Uncertain),
@@ -307,7 +312,7 @@ impl Vault {
             return Err(Error::Uncertain);
         }
         self.revision = next;
-        self.uncertain = false;
+        self.retired = None;
         Ok(())
     }
 }

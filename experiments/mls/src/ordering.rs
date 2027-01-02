@@ -121,6 +121,10 @@ impl View {
             .ok_or(Error::Removed)
     }
     fn validate(&self) -> Result<(), Error> {
+        // Membership checkpoints reserve terminal counters for every action.
+        if self.epoch == u64::MAX || self.revision == u64::MAX {
+            return Err(Error::Capacity);
+        }
         if !(1..=255).contains(&self.group.len()) || self.members.len() > MAX_MEMBERS {
             return Err(Error::Capacity);
         }
@@ -165,10 +169,6 @@ impl View {
             Action::SelfUpdated => {
                 if target != &step.actor {
                     return Err(Error::WrongDevice);
-                }
-                // Membership::advance_epoch reserves the terminal counters.
-                if next.epoch == u64::MAX || next.revision == u64::MAX {
-                    return Err(Error::Capacity);
                 }
                 // Preserve every pin, role and admission position.
             }
