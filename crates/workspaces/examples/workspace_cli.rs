@@ -165,7 +165,7 @@ fn review_import(
 
     let mut launcher = Launcher::new(&template)?;
     if with_apps {
-        review_apps(&mut launcher, input, &mut review)?;
+        review_apps(&mut launcher, input, &mut review, ReviewMode::Import)?;
     } else {
         write!(review, "Apps pending separate review. ")?;
     }
@@ -175,7 +175,17 @@ fn review_import(
     Ok(())
 }
 
-fn review_apps(local: &mut Launcher, mut input: impl BufRead, mut out: impl Write) -> Result<()> {
+enum ReviewMode {
+    Demo,
+    Import,
+}
+
+fn review_apps(
+    local: &mut Launcher,
+    mut input: impl BufRead,
+    mut out: impl Write,
+    mode: ReviewMode,
+) -> Result<()> {
     for entry in local.entries().collect::<Vec<_>>() {
         writeln!(out, "{:?}: {:?}", entry.panel, entry.placement)?;
         let Panel::Application(app) = entry.panel else {
@@ -188,20 +198,27 @@ fn review_apps(local: &mut Launcher, mut input: impl BufRead, mut out: impl Writ
         out.flush()?;
         let mut reply = Vec::new();
         input.by_ref().take(32).read_until(b'\n', &mut reply)?;
-        match reply.as_slice() {
-            b"enable\n" | b"enable\r\n" => local.review(app, AppReview::Enabled)?,
-            b"decline\n" | b"decline\r\n" | b"\n" | b"\r\n" => {
-                local.review(app, AppReview::Declined)?;
-                if !matches!(
-                    local.launch(entry.panel),
-                    Err(iarsee_workspaces::LaunchError::Declined)
-                ) {
-                    return Err("declined app was not blocked".into());
-                }
-                writeln!(out, "Skipped {app:?}")?;
-                continue;
+        let decision = match reply.as_slice() {
+            b"enable\n" | b"enable\r\n" => AppReview::Enabled,
+            b"decline\n" | b"decline\r\n" | b"\n" | b"\r\n" => AppReview::Declined,
+            // The local demo historically skips on EOF or an unknown full line.
+            line if matches!(mode, ReviewMode::Demo)
+                && (line.is_empty() || line.ends_with(b"\n")) =>
+            {
+                AppReview::Declined
             }
             _ => return Err("missing or invalid app decision".into()),
+        };
+        local.review(app, decision)?;
+        if decision == AppReview::Declined {
+            if !matches!(
+                local.launch(entry.panel),
+                Err(iarsee_workspaces::LaunchError::Declined)
+            ) {
+                return Err("declined app was not blocked".into());
+            }
+            writeln!(out, "Skipped {app:?}")?;
+            continue;
         }
         match local.launch(entry.panel)? {
             Surface::PixelBoard(board) => board.paint(2, 3, 9).ok_or("invalid pixel")?,
@@ -224,7 +241,7 @@ fn demo(builtin: BundledTemplate, input: impl BufRead, mut out: impl Write) -> R
         builtin.name(),
         local.effective_theme()
     )?;
-    review_apps(&mut local, input, &mut out)?;
+    review_apps(&mut local, input, &mut out, ReviewMode::Demo)?;
     local.preferences_mut().compact = true;
     local.preferences_mut().theme_override = Some(Theme::Terminal);
     local.place(Panel::Chat, Placement::Secondary(0))?;
@@ -428,6 +445,23 @@ mod tests {
             assert!(output.is_empty());
         }
         Ok(())
+    }
+
+    #[test]
+    fn demo_defaults_remaining_tools_to_declined() {
+        for input in ["enable\n", "enable\nunknown\n"] {
+            let mut output = Vec::new();
+            demo(
+                BundledTemplate::CreativeStudio,
+                input.as_bytes(),
+                &mut output,
+            )
+            .unwrap();
+            let text = String::from_utf8(output).unwrap();
+            assert!(text.contains("Edited PixelBoard locally"));
+            assert!(text.contains("Skipped Checklist"));
+            assert!(text.contains("Restored protected sample"));
+        }
     }
 
     #[test]
