@@ -96,42 +96,68 @@ fn overlap(a: Bounds<Pixels>, b: Bounds<Pixels>) -> f32 {
     f32::from(width) * f32::from(height)
 }
 
+fn fitted_size(wanted: Size<Pixels>, area: Bounds<Pixels>) -> Size<Pixels> {
+    size(
+        wanted.width.max(px(270.)).min(area.size.width),
+        wanted.height.max(px(280.)).min(area.size.height),
+    )
+}
+
 fn placement<D: Eq>(
     panel: Panel,
     saved: Option<Bounds<Pixels>>,
     other: Option<Bounds<Pixels>>,
     preferred: Option<D>,
-    displays: impl IntoIterator<Item = (D, Bounds<Pixels>)>,
+    displays: impl IntoIterator<Item = (D, Bounds<Pixels>)> + Clone,
 ) -> Option<(D, Bounds<Pixels>)> {
-    // Prefer the host display on ties, including when a monitor disappeared.
-    let (id, area, coverage, _) = displays
-        .into_iter()
-        .filter(|(_, area)| valid(area))
-        .map(|(id, area)| {
-            let host = preferred.as_ref() == Some(&id);
-            let coverage = saved.map_or(0., |rect| overlap(rect, area));
-            (id, area, coverage, host)
-        })
-        .max_by(|a, b| a.2.total_cmp(&b.2).then(a.3.cmp(&b.3)))?;
+    let display_for = |saved: Option<Bounds<Pixels>>| {
+        // Prefer the host display on ties, including when a monitor disappeared.
+        let (id, area, coverage, _) = displays
+            .clone()
+            .into_iter()
+            .filter(|(_, area)| valid(area))
+            .map(|(id, area)| {
+                let host = preferred.as_ref() == Some(&id);
+                let coverage = saved.map_or(0., |rect| overlap(rect, area));
+                (id, area, coverage, host)
+            })
+            .max_by(|a, b| a.2.total_cmp(&b.2).then(a.3.cmp(&b.3)))?;
+        let restored = saved.filter(|_| coverage > 0.).map(|rect| {
+            let size = fitted_size(rect.size, area);
+            let left = area.origin.x;
+            let top = area.origin.y;
+            let right = left + (area.size.width - size.width);
+            let bottom = top + (area.size.height - size.height);
+            Bounds {
+                origin: point(
+                    rect.origin.x.clamp(left, right),
+                    rect.origin.y.clamp(top, bottom),
+                ),
+                size,
+            }
+        });
+        Some((id, area, restored))
+    };
+    let (id, area, restored) = display_for(saved)?;
+    if let Some(rect) = restored {
+        return Some((id, rect));
+    }
     let wanted = saved.map_or(size(px(360.), px(430.)), |rect| rect.size);
-    let width = wanted.width.max(px(270.)).min(area.size.width);
-    let height = wanted.height.max(px(280.)).min(area.size.height);
+    let size = fitted_size(wanted, area);
+    let Size { width, height } = size;
     let dx = area.size.width - width;
     let dy = area.size.height - height;
-    let size = size(width, height);
     let left = area.origin.x;
     let top = area.origin.y;
     let right = left + dx;
     let bottom = top + dy;
     let center = point(left + px(f32::from(dx) / 2.), top + px(f32::from(dy) / 2.));
-    let origin = if let Some(rect) = saved.filter(|_| coverage > 0.) {
-        point(
-            rect.origin.x.clamp(left, right),
-            rect.origin.y.clamp(top, bottom),
-        )
-    } else if saved.is_some()
+    let origin = if saved.is_some()
         && let Some(peer) = other
     {
+        // A partially visible peer will be clamped when it opens, even if it opens last.
+        let (_, _, restored_peer) = display_for(Some(peer))?;
+        let peer = restored_peer.unwrap_or(peer);
         // If both windows lost their display, reserve opposite sides in either
         // open order. Stack them vertically if they only fit that way.
         let x = if panel == Panel::Board { left } else { right };
@@ -198,7 +224,7 @@ pub(super) fn open(
             Panel::List => Panel::Board,
         }),
         preferred,
-        cx.displays().into_iter().map(|d| (d.id(), d.bounds())),
+        cx.displays().iter().map(|d| (d.id(), d.bounds())),
     );
     let options = WindowOptions {
         window_bounds: placed.map(|(_, bounds)| WindowBounds::Windowed(bounds)),
@@ -634,6 +660,62 @@ mod tests {
                 // Even if the other window was moved into our preferred spot.
                 assert_eq!(overlap(a, place(first, Some(a))), 0.);
             }
+        }
+    }
+
+    #[test]
+    fn missing_monitor_avoids_the_clamped_peer_in_either_open_order() {
+        let area = rect(0., 0., 1000., 800.);
+        let board = rect(-1000., 0., 360., 430.);
+        let list = rect(0., -600., 420., 650.);
+        let place = |panel, saved, other| {
+            placement(panel, Some(saved), Some(other), Some(1), [(1, area)])
+                .unwrap()
+                .1
+        };
+        let board_first = place(Panel::Board, board, list);
+        let list_second = place(Panel::List, list, board_first);
+        let list_first = place(Panel::List, list, board);
+        let board_second = place(Panel::Board, board, list_first);
+
+        assert_eq!(list_first, rect(0., 0., 420., 650.));
+        assert_eq!((board_first, list_second), (board_second, list_first));
+        assert_eq!(board_first.size, board.size);
+        assert_eq!(overlap(board_first, area), 360. * 430.);
+        assert_eq!(overlap(board_first, list_second), 0.);
+    }
+
+    #[test]
+    fn fallback_leaves_space_free_when_the_peer_restores_on_another_display() {
+        let displays = [
+            (1, rect(0., 0., 1000., 800.)),
+            (2, rect(-900., 0., 900., 800.)),
+        ];
+        let board = Some(rect(1500., 0., 360., 430.));
+        let list = Some(rect(-300., 0., 420., 650.));
+        let fitted = placement(Panel::List, list, board, Some(1), displays).unwrap();
+        assert_eq!(fitted, (2, rect(-420., 0., 420., 650.)));
+        for peer in [list, Some(fitted.1)] {
+            assert_eq!(
+                placement(Panel::Board, board, peer, Some(1), displays),
+                Some((1, rect(0., 185., 360., 430.)))
+            );
+        }
+    }
+
+    #[test]
+    fn visible_user_placements_preserve_intentional_overlap() {
+        let displays = [
+            (1, rect(0., 0., 1000., 800.)),
+            (2, rect(-900., 0., 900., 800.)),
+        ];
+        let board = rect(-800.5, 80., 360., 430.);
+        let list = rect(-750., 50., 420., 650.);
+        for (panel, saved, peer) in [(Panel::Board, board, list), (Panel::List, list, board)] {
+            assert_eq!(
+                placement(panel, Some(saved), Some(peer), Some(1), displays),
+                Some((2, saved))
+            );
         }
     }
 
