@@ -1,5 +1,8 @@
 //! Alice lives only in the child. The trusted test pipes bind public pins;
-//! Bob and Charlie share a process, but have separate providers and signers.
+//! The first test keeps both survivors together; the second isolates Charlie.
+#[path = "creator_exit/three_process.rs"]
+mod three_process;
+
 use super::{
     CommitLog, CredentialWithKey, Device, GroupId, LeafNodeParameters, MlsGroup, invite_pair,
 };
@@ -66,6 +69,21 @@ fn create_as_alice() {
     drop((group, alice));
 }
 
+fn check_member_view(group: &MlsGroup, pins: &[&CredentialWithKey; 3], id: &GroupId, epoch: u64) {
+    assert_eq!(group.group_id(), id);
+    assert_eq!(group.epoch().as_u64(), epoch);
+    assert_eq!(group.members().count(), pins.len());
+    for &pin in pins {
+        assert_eq!(
+            group
+                .members()
+                .filter(|m| super::is_pinned(&[pin], &m.credential, &m.signature_key))
+                .count(),
+            1
+        );
+    }
+}
+
 fn check_peers(
     b: &MlsGroup,
     c: &MlsGroup,
@@ -73,20 +91,8 @@ fn check_peers(
     id: &GroupId,
     epoch: u64,
 ) {
-    for group in [b, c] {
-        assert_eq!(group.group_id(), id);
-        assert_eq!(group.epoch().as_u64(), epoch);
-        assert_eq!(group.members().count(), pins.len());
-        for &pin in pins {
-            assert_eq!(
-                group
-                    .members()
-                    .filter(|m| super::is_pinned(&[pin], &m.credential, &m.signature_key))
-                    .count(),
-                1
-            );
-        }
-    }
+    check_member_view(b, pins, id, epoch);
+    check_member_view(c, pins, id, epoch);
     assert!(b.epoch_authenticator().as_slice() == c.epoch_authenticator().as_slice());
 }
 
