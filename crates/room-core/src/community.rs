@@ -4,6 +4,7 @@
 //! and retire grants before reusing an ID. Listing grants no room access.
 
 use crate::{Error, MemberId, RoomId, group_status::Membership, printable};
+use std::sync::Arc;
 
 pub const MAX_CHANNELS: usize = 128;
 pub const MAX_NAME_BYTES: usize = 80;
@@ -51,15 +52,33 @@ pub struct Channel {
     pub name: String,
 }
 
+#[derive(Clone, Copy)]
 pub enum Edit<'a> {
-    Add(&'a str),
     Rename(&'a str),
     Remove,
 }
 
+/// One immutable channel snapshot and one bounded proposal. Discard on cancel.
+pub struct Review<'a> {
+    actor: MemberId,
+    generation: u64,
+    channel: Arc<Channel>,
+    edit: Edit<'a>,
+}
+
+impl<'a> Review<'a> {
+    pub fn channel(&self) -> &Channel {
+        &self.channel
+    }
+
+    pub fn edit(&self) -> Edit<'a> {
+        self.edit
+    }
+}
+
 pub struct ChannelList {
     community: RoomId,
-    channels: Vec<Channel>,
+    channels: Vec<Arc<Channel>>,
 }
 
 impl ChannelList {
@@ -97,6 +116,7 @@ impl ChannelList {
         self.channels
             .iter()
             .filter(|channel| self.permissions(access, channel.id).is_some())
+            .map(Arc::as_ref)
             .collect()
     }
 
@@ -117,40 +137,91 @@ impl ChannelList {
         Ok(matches)
     }
 
-    /// Owners can add or remove channels; moderators and owners can rename.
-    /// Each change also needs view and the matching grant for the target ID.
-    pub fn apply(&mut self, access: &Access<'_>, id: RoomId, edit: Edit<'_>) -> Result<(), Error> {
+    pub fn add(&mut self, access: &Access<'_>, id: RoomId, name: &str) -> Result<(), Error> {
         let (role, caps) = self.permissions(access, id).ok_or(Error::Unauthorized)?;
-        let allowed = match &edit {
-            Edit::Add(_) => role == Role::Owner && caps.add,
+        if role != Role::Owner || !caps.add {
+            return Err(Error::Unauthorized);
+        }
+        if id == self.community
+            || self.channels.iter().any(|c| c.id == id)
+            || !printable(name, MAX_NAME_BYTES)
+        {
+            return Err(Error::Invalid);
+        }
+        if self.channels.len() >= MAX_CHANNELS {
+            return Err(Error::Full);
+        }
+        self.channels.push(Arc::new(Channel {
+            id,
+            name: name.into(),
+        }));
+        Ok(())
+    }
+
+    fn authorize_edit(
+        &self,
+        access: &Access<'_>,
+        id: RoomId,
+        edit: Edit<'_>,
+    ) -> Result<u64, Error> {
+        let (role, caps) = self.permissions(access, id).ok_or(Error::Unauthorized)?;
+        let allowed = match edit {
             Edit::Rename(_) => matches!(role, Role::Owner | Role::Moderator) && caps.rename,
             Edit::Remove => role == Role::Owner && caps.remove,
         };
         if !allowed {
             return Err(Error::Unauthorized);
         }
-        let index = self.channels.iter().position(|channel| channel.id == id);
-        match edit {
-            Edit::Add(name) => {
-                if id == self.community || index.is_some() || !printable(name, MAX_NAME_BYTES) {
-                    return Err(Error::Invalid);
-                }
-                if self.channels.len() >= MAX_CHANNELS {
-                    return Err(Error::Full);
-                }
-                self.channels.push(Channel {
+        if matches!(edit, Edit::Rename(name) if !printable(name, MAX_NAME_BYTES)) {
+            return Err(Error::Invalid);
+        }
+        Ok(access.host.ok_or(Error::Unauthorized)?.generation)
+    }
+
+    /// Show both `channel()` and `edit()` before asking for confirmation.
+    pub fn review<'a>(
+        &self,
+        access: &Access<'_>,
+        id: RoomId,
+        edit: Edit<'a>,
+    ) -> Result<Review<'a>, Error> {
+        let generation = self.authorize_edit(access, id, edit)?;
+        let channel = self
+            .channels
+            .iter()
+            .find(|c| c.id == id)
+            .ok_or(Error::Invalid)?;
+        Ok(Review {
+            actor: access.actor,
+            generation,
+            channel: Arc::clone(channel),
+            edit,
+        })
+    }
+
+    /// Consume the confirmed proposal with fresh host authority. Every rename
+    /// replaces the snapshot, so reverting a name cannot revive an old review.
+    pub fn apply(&mut self, access: &Access<'_>, review: Review<'_>) -> Result<(), Error> {
+        let id = review.channel.id;
+        if access.actor != review.actor
+            || self.authorize_edit(access, id, review.edit)? != review.generation
+        {
+            return Err(Error::Unauthorized);
+        }
+        let index = self
+            .channels
+            .iter()
+            .position(|c| Arc::ptr_eq(c, &review.channel))
+            .ok_or(Error::Invalid)?;
+        match review.edit {
+            Edit::Rename(name) => {
+                self.channels[index] = Arc::new(Channel {
                     id,
                     name: name.into(),
                 });
             }
-            Edit::Rename(name) => {
-                if !printable(name, MAX_NAME_BYTES) {
-                    return Err(Error::Invalid);
-                }
-                self.channels[index.ok_or(Error::Invalid)?].name = name.into();
-            }
             Edit::Remove => {
-                self.channels.remove(index.ok_or(Error::Invalid)?);
+                self.channels.remove(index);
             }
         }
         Ok(())
@@ -194,17 +265,19 @@ mod tests {
 
     fn populated() -> ChannelList {
         let mut list = ChannelList::new(ROOT);
-        list.apply(&access(&[GRANT]), A, Edit::Add("private"))
-            .unwrap();
+        list.add(&access(&[GRANT]), A, "private").unwrap();
         list
     }
 
     #[test]
     fn requires_current_host_and_unambiguous_scoped_grant() {
-        let mut list = populated();
-        let mut denied = |who: Access<'_>| {
+        let list = populated();
+        let denied = |who: Access<'_>| {
             assert!(list.visible(&who).is_empty());
-            assert_eq!(list.apply(&who, A, Edit::Remove), Err(Error::Unauthorized));
+            assert!(matches!(
+                list.review(&who, A, Edit::Remove),
+                Err(Error::Unauthorized)
+            ));
         };
         denied(Access {
             host: None,
@@ -268,16 +341,17 @@ mod tests {
         let mut who = access(&grants);
         who.host.as_mut().unwrap().role = Role::Member;
         assert_eq!(
-            list.apply(&who, A, Edit::Rename("x")),
-            Err(Error::Unauthorized)
+            list.review(&who, A, Edit::Rename("x")).err(),
+            Some(Error::Unauthorized)
         );
         who.host.as_mut().unwrap().role = Role::Moderator;
-        list.apply(&who, A, Edit::Rename("renamed")).unwrap();
-        assert_eq!(
-            list.apply(&who, B, Edit::Add("b")),
+        let rename = list.review(&who, A, Edit::Rename("renamed")).unwrap();
+        list.apply(&who, rename).unwrap();
+        assert_eq!(list.add(&who, B, "b"), Err(Error::Unauthorized));
+        assert!(matches!(
+            list.review(&who, A, Edit::Remove),
             Err(Error::Unauthorized)
-        );
-        assert_eq!(list.apply(&who, A, Edit::Remove), Err(Error::Unauthorized));
+        ));
         let read_only = [ChannelGrant {
             capabilities: Capabilities {
                 view: true,
@@ -286,16 +360,86 @@ mod tests {
             ..GRANT
         }];
         assert_eq!(
-            list.apply(&access(&read_only), A, Edit::Rename("x")),
-            Err(Error::Unauthorized)
+            list.review(&access(&read_only), A, Edit::Rename("x")).err(),
+            Some(Error::Unauthorized)
         );
-        list.apply(&access(&grants), B, Edit::Add("b")).unwrap();
+        list.add(&access(&grants), B, "b").unwrap();
         let visible = list.visible(&access(&read_only));
         assert_eq!(visible.len(), 1);
         assert_eq!(visible[0].name, "renamed");
-        list.apply(&access(&grants), A, Edit::Remove).unwrap();
+        let remove = list.review(&access(&grants), A, Edit::Remove).unwrap();
+        list.apply(&access(&grants), remove).unwrap();
         assert!(list.visible(&who)[0].id == B);
         assert!(list.visible(&access(&read_only)).is_empty());
+    }
+
+    #[test]
+    fn review_binds_exact_channel_and_proposal_even_after_name_reversion() {
+        let mut list = populated();
+        let who = access(&[GRANT]);
+        let delete = list.review(&who, A, Edit::Remove).unwrap();
+        let stale = list.review(&who, A, Edit::Rename("other")).unwrap();
+        let rename = list.review(&who, A, Edit::Rename("Private")).unwrap();
+        assert!(rename.channel().id == A);
+        assert_eq!(rename.channel().name, "private");
+        assert!(matches!(rename.edit(), Edit::Rename("Private")));
+        list.apply(&who, rename).unwrap();
+        assert_eq!(list.apply(&who, delete), Err(Error::Invalid));
+        assert_eq!(list.visible(&who)[0].name, "Private");
+        let revert = list.review(&who, A, Edit::Rename("private")).unwrap();
+        list.apply(&who, revert).unwrap();
+        assert_eq!(list.apply(&who, stale), Err(Error::Invalid));
+        assert_eq!(list.visible(&who)[0].name, "private");
+    }
+
+    #[test]
+    fn confirmation_rechecks_actor_generation_membership_and_grants() {
+        let mut list = populated();
+        let who = access(&[GRANT]);
+        let mut deny = |current: Access<'_>| {
+            let review = list.review(&who, A, Edit::Remove).unwrap();
+            assert_eq!(list.apply(&current, review), Err(Error::Unauthorized));
+        };
+        deny(Access {
+            host: Some(HostMembership {
+                generation: 8,
+                ..HOST
+            }),
+            ..access(&[ChannelGrant {
+                generation: 8,
+                ..GRANT
+            }])
+        });
+        let other = MemberId(ROOT, DeviceId([4; 32]));
+        deny(Access {
+            actor: other,
+            host: Some(HostMembership {
+                member: other,
+                ..HOST
+            }),
+            grants: &[ChannelGrant {
+                member: other,
+                ..GRANT
+            }],
+        });
+        deny(Access {
+            host: Some(HostMembership {
+                state: Membership::Removed,
+                ..HOST
+            }),
+            ..access(&[GRANT])
+        });
+        deny(Access {
+            host: Some(HostMembership {
+                role: Role::Moderator,
+                ..HOST
+            }),
+            ..access(&[GRANT])
+        });
+        let mut revoked = GRANT;
+        revoked.capabilities.remove = false;
+        deny(access(&[revoked]));
+        assert_eq!(list.visible(&who)[0].name, "private");
     }
 
     #[test]
@@ -303,7 +447,8 @@ mod tests {
         let mut list = populated();
         let who = access(&[GRANT]);
         let limit = "é".repeat(MAX_NAME_BYTES / 2);
-        list.apply(&who, A, Edit::Rename(&limit)).unwrap();
+        let rename = list.review(&who, A, Edit::Rename(&limit)).unwrap();
+        list.apply(&who, rename).unwrap();
         assert_eq!(list.search(&who, &limit).unwrap().len(), 1);
         for query in ["", "  ", "a\nb", "\u{202e}x", &format!("{limit} ")] {
             assert!(matches!(list.search(&who, query), Err(Error::Invalid)));
@@ -320,8 +465,7 @@ mod tests {
                 ..GRANT
             },
         ];
-        list.apply(&access(&grants), B, Edit::Add("Private Café"))
-            .unwrap();
+        list.add(&access(&grants), B, "Private Café").unwrap();
         let mut who = access(&grants[1..]);
         who.host.as_mut().unwrap().role = Role::Member;
         let hits = list.search(&who, "  RiVa  ").unwrap();
@@ -341,19 +485,19 @@ mod tests {
     fn invalid_edits_and_overflow_leave_directory_intact() {
         let mut list = populated();
         let who = access(&[GRANT]);
-        assert_eq!(
-            list.apply(&who, A, Edit::Add("duplicate")),
-            Err(Error::Invalid)
-        );
+        assert_eq!(list.add(&who, A, "duplicate"), Err(Error::Invalid));
         for name in [" ", "bad\nname", &"x".repeat(MAX_NAME_BYTES + 1)] {
-            assert_eq!(list.apply(&who, A, Edit::Rename(name)), Err(Error::Invalid));
+            assert_eq!(
+                list.review(&who, A, Edit::Rename(name)).err(),
+                Some(Error::Invalid)
+            );
         }
         for n in 2..=MAX_CHANNELS + 1 {
             let channel = RoomId([n as u8; 16]);
-            let result = list.apply(
+            let result = list.add(
                 &access(&[ChannelGrant { channel, ..GRANT }]),
                 channel,
-                Edit::Add("room"),
+                "room",
             );
             assert_eq!(
                 result,
