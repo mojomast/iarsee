@@ -11,7 +11,7 @@ const PRESENT: &[u8] = b"IRPL\x01\x01";
 const INVALID: &str = "The protected layout could not be verified. No replacement was made.";
 const UNAVAILABLE: &str = "The layout is busy or its system vault is unavailable.";
 const INTERRUPTED: &str = "Layout setup appears incomplete. Existing files and credentials were preserved. Replacement is blocked.";
-const CHANGED: &str = "The protected layout changed. Load it again before saving.";
+pub(super) const CHANGED: &str = "The protected layout changed. Load it again before saving.";
 const UNCERTAIN: &str = "The storage operation may have completed.";
 
 enum Request {

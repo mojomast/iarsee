@@ -308,7 +308,7 @@ fn disposable_outbox() {
         layout_key.locked(|| room_layout::probe(&layout_key, &layout, Some((revision, value))))
     };
     assert_eq!(write_layout(0, Some(LAYOUT)).unwrap(), (1, Some(LAYOUT)));
-    assert!(write_layout(0, None).is_err());
+    assert_eq!(write_layout(0, None).unwrap_err(), room_layout::CHANGED);
     let keys = [&queue, &draft_key, &chat_key, &layout_key].map(|key| key.attempted.get().unwrap());
     for (i, key) in keys.iter().enumerate() {
         assert!(keys[..i].iter().all(|other| other[..32] != key[..32]));

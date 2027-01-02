@@ -957,6 +957,9 @@ impl Iarsee {
                 window.focus(&self.panel_focus, cx);
             }
         }
+        // The worker enqueues Submitted before starting another write.
+        // Sample first so this drain also covers the previous submission.
+        let writing = rooms.service.sending();
         while let Some(event) = rooms.service.poll() {
             match (event, &rooms.stage) {
                 (Event::Invitation(invite), Stage::StartingHost) => {
@@ -1051,7 +1054,7 @@ impl Iarsee {
             changed = true;
         }
         if matches!(rooms.stage, Stage::Chat(_))
-            && let Some(id) = rooms.service.sending()
+            && let Some(id) = writing
         {
             changed |= record_delivery(&mut rooms.lines, id, Delivery::Sending);
         }
@@ -1151,6 +1154,30 @@ mod tests {
         assert!(record_delivery(&mut lines, 7, Delivery::Delivered));
         assert!(!record_delivery(&mut lines, 7, Delivery::Sent));
         assert!(lines[0].snapshot().source == Source::LocalDelivered);
+    }
+
+    #[test]
+    fn successive_writes_leave_only_the_second_submission_uncertain() {
+        let queued = |id| RoomLine {
+            source: LineSource::Local {
+                id,
+                delivery: Delivery::Queued,
+            },
+            text: format!("line {id}"),
+        };
+        let mut lines = std::collections::VecDeque::from([queued(1), queued(2)]);
+        assert!(record_delivery(&mut lines, 1, Delivery::Sending));
+        // The next progress sample was already available before draining.
+        let writing = 2;
+        assert!(record_delivery(&mut lines, 1, Delivery::Sent));
+        assert!(record_delivery(&mut lines, writing, Delivery::Sending));
+        assert!(lines[0].unconfirmed() == Some(Delivery::Sent));
+        assert!(lines[1].unconfirmed() == Some(Delivery::Sending));
+        let previous = PreviousChat::capture(&mut lines, "", false).unwrap();
+        lines.push_back(queued(1));
+        assert!(record_delivery(&mut lines, 1, Delivery::Delivered));
+        assert!(previous.lines[0].source == Source::LocalUnconfirmed);
+        assert!(previous.lines[1].source == Source::LocalQueued);
     }
 
     #[test]

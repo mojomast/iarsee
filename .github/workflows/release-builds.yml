@@ -47,18 +47,20 @@ jobs:
           IARSEE_TEST_OUTBOX_VAULT: disposable
           IARSEE_DATA_DIR: ${{ github.workspace }}/target/test-data
         run: |
-          $PSNativeCommandUseErrorActionPreference = $true
           $probe = 'peers::identity::rooms::outbox::native_vault::disposable_outbox'
           if ((Test-Path Env:IARSEE_OUTBOX_CHILD) -or (Test-Path Env:IARSEE_OUTBOX_DIR_NAME) -or
               (Test-Path Env:IARSEE_OUTBOX_PROBE_REVISION)) {
             throw 'Unexpected child configuration on the disposable runner.'
           }
+          # Inspect the exit code explicitly. Never print credential target names.
+          $PSNativeCommandUseErrorActionPreference = $false
           $result = cargo test --offline --locked --bin iarsee -- --ignored --exact $probe --show-output 2>&1
           $exitCode = $LASTEXITCODE
           $lines = @($result | ForEach-Object { "$_".Trim() })
-          if ($exitCode -ne 0 -or !($lines -match '^test result: ok\. 1 passed;') -or
-              @($lines -ceq 'IARSEE_OUTBOX_PROBE_COMPLETE_V2').Count -ne 1) {
-            throw 'Native vault probe did not confirm every phase and cleanup.'
+          $successes = @($lines -match '^test result: ok\. 1 passed;').Count
+          $markers = @($lines -ceq 'IARSEE_OUTBOX_PROBE_COMPLETE_V2').Count
+          if ($exitCode -ne 0 -or $successes -ne 1 -or $markers -ne 1) {
+            throw "Native vault probe incomplete: exit=$exitCode, passing summaries=$successes, cleanup markers=$markers."
           }
           "Windows Credential Manager on ${env:GITHUB_SHA}: one parent test passed; checked contention, restart, independent copies, layout save and clear, and cleanup." >> $env:GITHUB_STEP_SUMMARY
       - name: Build and collect notices
