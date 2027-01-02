@@ -90,6 +90,16 @@ impl Iarsee {
             ("Settings", "/settings preferences", Overlay::Settings),
             ("App demos", "/demos examples showcase", Overlay::Demos),
             (
+                "Synthetic voice lab",
+                "simulation audio playback",
+                Overlay::VoiceLab,
+            ),
+            (
+                "Community directory",
+                "private channels",
+                Overlay::Community,
+            ),
+            (
                 "Plugin marketplace",
                 "/catalog browser signed install updates",
                 Overlay::Catalog,
@@ -443,6 +453,17 @@ impl Iarsee {
             Overlay::Rooms => (
                 Glyph::MessagesSquare,"LAN rooms","Private chat for two devices".into(),
                 self.room_panel(cx).into_any_element(), self.room_footer(cx)
+            ),
+            Overlay::Community => (
+                Glyph::Users, "Community directory", "Requires verified membership".into(),
+                self.community_panel(window, cx).into_any_element(),
+                self.panel_action("Close", Choice::Close, false, cx).into_any_element()
+            ),
+            Overlay::VoiceLab => (
+                Glyph::LayoutGrid, "Synthetic voice lab", "No microphone, speakers or network".into(),
+                self.voice_lab.get_or_insert_with(|| cx.new(|_| voice::VoicePanel::synthetic_only()))
+                    .clone().into_any_element(),
+                self.panel_action("End simulation", Choice::Close, false, cx).into_any_element()
             ),
             Overlay::Channel => (
                 Glyph::Hash,"Channel manager",buffer.clone(),self.channel_panel(cx).into_any_element(),

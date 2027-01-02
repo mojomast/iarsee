@@ -37,9 +37,9 @@ impl Policy {
 pub(super) type Authority = Arc<RwLock<Option<Arc<Policy>>>>;
 
 #[derive(Clone)]
-struct Session {
-    authority: Authority,
-    open: Arc<dyn Fn() -> Result<Store, String> + Send + Sync>,
+pub(super) struct Session {
+    pub(super) authority: Authority,
+    pub(super) open: Arc<dyn Fn() -> Result<Store, String> + Send + Sync>,
 }
 
 struct Loaded {
@@ -144,33 +144,19 @@ pub(super) struct Manager {
 }
 
 impl Manager {
-    pub(super) fn new() -> Self {
-        Self::default()
-    }
-
     /// Supply a dedicated, already provisioned store opener for this actor
     /// and community. Never share the rooms or personal layout snapshot.
-    pub(super) fn bind(
-        &mut self,
-        authority: Authority,
-        open: impl Fn() -> Result<Store, String> + Send + Sync + 'static,
-    ) {
-        *self = Self {
-            session: Some(Session {
-                authority,
-                open: Arc::new(open),
-            }),
+    pub(super) fn new(session: Option<Session>) -> Self {
+        Self {
+            session,
             ..Self::default()
-        };
+        }
     }
 
     /// Call on overlay dismissal, including keyboard navigation. On sign-out
     /// also revoke authority and drop the whole manager.
     pub(super) fn invalidate(&mut self) {
-        *self = Self {
-            session: self.session.take(),
-            ..Self::default()
-        };
+        *self = Self::new(self.session.take());
     }
 
     fn current(&self) -> Option<Arc<Policy>> {

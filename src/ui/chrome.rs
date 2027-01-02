@@ -139,6 +139,12 @@ impl Menu {
                 ),
                 (LayoutGrid, "App demos", "/demos", Open(Overlay::Demos)),
                 (
+                    LayoutGrid,
+                    "Synthetic voice lab",
+                    "",
+                    Open(Overlay::VoiceLab),
+                ),
+                (
                     Settings2,
                     "Settings",
                     if mac { "⌘," } else { "Ctrl ," },
