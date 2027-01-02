@@ -39,7 +39,7 @@ pub enum Source<'a> {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Payload {
     Tally { morning: u8, afternoon: u8 },
-    Sprite([[u8; BOARD_SIDE]; BOARD_SIDE]),
+    Sprite(Box<[[u8; BOARD_SIDE]; BOARD_SIDE]>),
 }
 
 impl Payload {
@@ -145,7 +145,7 @@ impl Review {
                             .ok_or(Error::InvalidOperation)?;
                     }
                 }
-                Payload::Sprite(rows)
+                Payload::Sprite(Box::new(rows))
             }
         };
         quota.check(payload.bytes())?;
@@ -288,7 +288,7 @@ mod tests {
         rows[3][2] = 15;
         assert_eq!(
             approved.deliver(request, source, &mut quota, allow),
-            Ok(Payload::Sprite(rows))
+            Ok(Payload::Sprite(Box::new(rows)))
         );
     }
 
