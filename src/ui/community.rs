@@ -10,48 +10,86 @@ use iarsee_room_core::{
 use std::sync::Arc;
 use zeroize::Zeroizing;
 
+// The desktop still starts without a live groups::bridge::Host. Enable this
+// together with the authenticated group worker's startup and teardown hooks.
+// Until then there is no production constructor for a bound Session.
+#[cfg(test)]
 pub(super) mod authority;
 mod flow;
 #[cfg(test)]
 mod tests;
 use flow::{Action, ButtonKey, CHANGED, FAILED, LOCKED, Loaded, Review, Slot, button_key};
-pub(super) use flow::{Authority, Policy};
+use flow::{Authority, Policy};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 type Open = Arc<dyn Fn() -> Result<Store, String> + Send + Sync>;
+
+/// Sole owner of the UI endpoint. A pending job cannot extend its lifetime.
+pub(super) struct Session(Work);
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.0.closed.store(true, Ordering::Release);
+        // Never wait on private storage from GPUI. A job already holding a
+        // lease may finish; no queued open or late publication may reuse it.
+        if let Ok(mut slot) = self.0.authority.try_write() {
+            *slot = None;
+        }
+    }
+}
 
 /// Both callbacks are dedicated to `actor` and run on a blocking worker.
 /// Provisioning holds an authority read lease; never update the roster or
 /// UI from that callback.
 #[derive(Clone)]
-pub(super) struct Session {
-    pub(super) actor: MemberId,
-    pub(super) authority: Authority,
+struct Work {
+    actor: MemberId,
+    authority: Authority,
+    closed: Arc<AtomicBool>,
     /// Existing-only authenticated store. Never create on restore or edit.
-    pub(super) open: Open,
+    open: Open,
     /// Explicit first setup only. Refuse foreign or interrupted stores.
-    pub(super) provision: Option<Open>,
+    provision: Option<Open>,
 }
 
-impl Slot for Store {
+struct SessionStore {
+    store: Store,
+    closed: Arc<AtomicBool>,
+}
+
+impl Slot for SessionStore {
     type Bytes = Zeroizing<Vec<u8>>;
 
     fn read(&self) -> Result<Option<(u64, Self::Bytes)>, &'static str> {
-        Ok(Store::read(self)
+        if self.closed.load(Ordering::Acquire) {
+            return Err(LOCKED);
+        }
+        Ok(self
+            .store
+            .read()
             .map_err(|_| FAILED)?
             .map(|(revision, bytes)| (revision, Zeroizing::new(bytes))))
     }
 
     fn save(&mut self, expected: u64, directory: &Directory) -> Result<u64, &'static str> {
         let bytes = Zeroizing::new(directory.private_snapshot());
-        self.commit(expected, &bytes).map_err(|error| match error {
-            iarsee_private_store::Error::Conflict { .. } => CHANGED,
-            _ => "The save may have completed. Reopen the directory to check.",
-        })
+        if self.closed.load(Ordering::Acquire) {
+            return Err(LOCKED);
+        }
+        self.store
+            .commit(expected, &bytes)
+            .map_err(|error| match error {
+                iarsee_private_store::Error::Conflict { .. } => CHANGED,
+                _ => "The save may have completed. Reopen the directory to check.",
+            })
     }
 }
 
-impl Session {
+impl Work {
     fn current(&self) -> Option<Arc<Policy>> {
+        if self.closed.load(Ordering::Acquire) {
+            return None;
+        }
         self.authority
             .try_read()
             .ok()?
@@ -61,11 +99,20 @@ impl Session {
     }
 
     fn run(&self, review: Review) -> Result<Loaded, &'static str> {
+        let open = |callback: &Open| {
+            if self.closed.load(Ordering::Acquire) {
+                return Err(LOCKED);
+            }
+            Ok(SessionStore {
+                store: callback().map_err(|_| FAILED)?,
+                closed: self.closed.clone(),
+            })
+        };
         review.run(
             self.actor,
             &self.authority,
-            || (self.open)().map_err(|_| FAILED),
-            || (self.provision.as_ref().ok_or(LOCKED)?)().map_err(|_| FAILED),
+            || open(&self.open),
+            || open(self.provision.as_ref().ok_or(LOCKED)?),
         )
     }
 }
@@ -92,20 +139,24 @@ impl Manager {
         }
     }
 
-    /// Call on overlay dismissal, including keyboard navigation. On sign-out
-    /// also revoke authority and drop the whole manager.
+    /// Overlay dismissal or identity teardown ends the binding. Reopening
+    /// requires another independently authenticated group session.
     pub(super) fn invalidate(&mut self) {
+        *self = Self::default();
+    }
+
+    fn reset_view(&mut self) {
         *self = Self::new(self.session.take());
     }
 
     fn refresh(&mut self) -> Option<Arc<Policy>> {
-        let next = self.session.as_ref().and_then(Session::current);
+        let next = self.session.as_ref().and_then(|s| s.0.current());
         if self
             .displayed
             .as_ref()
             .is_some_and(|old| !next.as_ref().is_some_and(|new| Arc::ptr_eq(old, new)))
         {
-            self.invalidate();
+            self.reset_view();
         }
         self.displayed = next.clone();
         next
@@ -115,7 +166,9 @@ impl Manager {
 impl Iarsee {
     fn community_action(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
         let m = &mut self.community;
-        let (Some(session), Some(policy)) = (m.session.clone(), m.displayed.clone()) else {
+        let (Some(session), Some(policy)) =
+            (m.session.as_ref().map(|s| s.0.clone()), m.displayed.clone())
+        else {
             return;
         };
         m.epoch = Arc::new(());
@@ -153,7 +206,7 @@ impl Iarsee {
             return;
         };
         let restoring = review.action == Action::Load;
-        m.invalidate();
+        m.reset_view();
         m.displayed = Some(policy);
         m.busy = true;
         let epoch = m.epoch.clone();
@@ -331,7 +384,7 @@ impl Iarsee {
                 .community
                 .session
                 .as_ref()
-                .is_some_and(|s| s.provision.is_some())
+                .is_some_and(|s| s.0.provision.is_some())
                 || Directory::authorize_creation(&access).is_err())
         {
             return panel;

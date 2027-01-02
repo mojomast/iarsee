@@ -2,7 +2,15 @@
 //! Keep one publisher per independently bound group, community and local pin.
 //! Only the serialized host worker may publish or revoke. Notify GPUI after
 //! every attempt, including failure. Never persist or return a cached policy.
+//!
+//! Test-only until the desktop instantiates an authenticated group host.
+//! After live group startup, retain the Publisher on its worker and install
+//! the returned Session with Manager::new(Some(session)). Publish the result
+//! of the same verified reopen and the independently assigned directory role.
+//! Revoke before a role change, loss of freshness or teardown. Republish a
+//! demotion only after a new review. Dropping either endpoint ends access.
 use super::flow::{Authority, Policy};
+use super::{Open, Session, Work};
 use iarsee_room_core::{
     DeviceId, MemberId, RoomId,
     community::{ChannelGrant, HostMembership, MAX_CHANNELS, Role},
@@ -12,7 +20,10 @@ use irc_mls_feasibility::{
     authority::Unconfirmed,
     membership::{Head, Membership, Pin, Role as GroupRole},
 };
-use std::sync::{Arc, RwLock};
+use std::sync::{
+    Arc, RwLock,
+    atomic::{AtomicBool, Ordering},
+};
 
 /// Independently authorized directory role and exact scoped grants. The
 /// host binds these to the full MLS head (including same-epoch changes),
@@ -32,27 +43,50 @@ pub struct Publisher {
     community: RoomId,
     floor: u64,
     authority: Authority,
+    closed: Arc<AtomicBool>,
 }
 
 impl Publisher {
+    /// Bind the store callbacks once. Only this worker can publish into the
+    /// paired session. It starts locked even after successful group startup.
+    pub fn start(
+        group: [u8; 32],
+        local: Pin,
+        community: RoomId,
+        floor: u64,
+        open: Open,
+        provision: Option<Open>,
+    ) -> (Self, Session) {
+        let publisher = Self::new(group, local, community, floor);
+        let session = Session(Work {
+            actor: publisher.actor(),
+            authority: publisher.authority(),
+            closed: publisher.closed.clone(),
+            open,
+            provision,
+        });
+        (publisher, session)
+    }
+
     /// `floor` is the last consumed directory generation, independently
     /// retained across restarts. Neither an MLS epoch nor a store revision
     /// substitutes for it. Never truncate the group ID to a community ID.
-    pub fn new(group: [u8; 32], local: Pin, community: RoomId, floor: u64) -> Self {
+    fn new(group: [u8; 32], local: Pin, community: RoomId, floor: u64) -> Self {
         Self {
             group,
             local,
             community,
             floor,
             authority: Arc::new(RwLock::new(None)),
+            closed: Arc::new(AtomicBool::new(false)),
         }
     }
 
-    pub fn actor(&self) -> MemberId {
+    fn actor(&self) -> MemberId {
         MemberId(self.community, DeviceId(*self.local.signing_key()))
     }
 
-    pub fn authority(&self) -> Authority {
+    fn authority(&self) -> Authority {
         self.authority.clone()
     }
 
@@ -77,6 +111,9 @@ impl Publisher {
             .write()
             .map_err(|_| Unconfirmed::Unavailable)?;
         *slot = None;
+        if self.closed.load(Ordering::Acquire) {
+            return Err(Unconfirmed::Unavailable);
+        }
         if generation <= self.floor {
             return Err(Unconfirmed::Stale);
         }
@@ -124,18 +161,27 @@ impl Publisher {
             return Err(Unconfirmed::Conflicting);
         }
         *slot = Some(Arc::new(policy));
+        if self.closed.load(Ordering::Acquire) {
+            *slot = None;
+            return Err(Unconfirmed::Unavailable);
+        }
         Ok(())
     }
 }
 
 impl Drop for Publisher {
     fn drop(&mut self) {
+        self.closed.store(true, Ordering::Release);
         self.revoke();
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::{
+        Manager,
+        flow::{Action, Review},
+    };
     use super::*;
     use iarsee_room_core::community::{Capabilities, Directory, Edit};
     use irc_mls_feasibility::membership::{Change, Commit, Roster, VERSION};
@@ -173,6 +219,112 @@ mod tests {
                 remove: true,
             },
         })
+    }
+
+    #[test]
+    fn manager_lifetime_bounds_publication_and_pending_work() {
+        let (mut publisher, session) = Publisher::start(
+            GROUP,
+            pin(2),
+            ROOT,
+            0,
+            Arc::new(|| panic!("closed session opened storage")),
+            None,
+        );
+        let job = session.0.clone();
+        let mut manager = Manager::new(Some(session));
+        assert!(manager.refresh().is_none());
+        let m = membership();
+        let head = m.head();
+        let local = pin(2);
+        let assignment = Assignment {
+            head: &head,
+            local: &local,
+            generation: 1,
+            role: Role::Owner,
+            grants: &grants(1),
+        };
+        publisher.publish(Ok(&m), 1, Some(assignment)).unwrap();
+        let current = manager.refresh().unwrap();
+        let review = Review::prepare(current, None, Action::Load, "").unwrap();
+        manager.reset_view();
+        assert!(manager.refresh().is_some());
+        // Simulate another worker holding the policy lease during dismissal.
+        // The UI must be able to close without waiting for private storage.
+        let lease = job.authority.read().unwrap();
+        manager.invalidate();
+        assert!(manager.refresh().is_none());
+        assert!(job.current().is_none());
+        drop(lease);
+        assert!(job.run(review).is_err());
+        assert_eq!(
+            publisher.publish(
+                Ok(&m),
+                2,
+                Some(Assignment {
+                    generation: 2,
+                    grants: &grants(2),
+                    ..assignment
+                })
+            ),
+            Err(Unconfirmed::Unavailable)
+        );
+    }
+
+    #[test]
+    fn host_revocation_and_demotion_discard_manager_reviews() {
+        let (mut publisher, session) = Publisher::start(
+            GROUP,
+            pin(2),
+            ROOT,
+            0,
+            Arc::new(|| panic!("review opened storage")),
+            None,
+        );
+        let mut manager = Manager::new(Some(session));
+        let mut m = membership();
+        let original = m.head();
+        let local = pin(2);
+        publisher
+            .publish(
+                Ok(&m),
+                1,
+                Some(Assignment {
+                    head: &original,
+                    local: &local,
+                    generation: 1,
+                    role: Role::Owner,
+                    grants: &grants(1),
+                }),
+            )
+            .unwrap();
+        let before = manager.refresh().unwrap();
+        manager.review = Some(Review::prepare(before, None, Action::Load, "").unwrap());
+        manager.query = Some("private".into());
+        let epoch = manager.epoch.clone();
+        publisher.revoke();
+        assert!(manager.refresh().is_none());
+        assert!(manager.review.is_none() && manager.query.is_none());
+        assert!(!Arc::ptr_eq(&epoch, &manager.epoch));
+        m.set_role(&original, &pin(1), &local, GroupRole::Member)
+            .unwrap();
+        publisher
+            .publish(
+                Ok(&m),
+                2,
+                Some(Assignment {
+                    head: &m.head(),
+                    local: &local,
+                    generation: 2,
+                    role: Role::Member,
+                    grants: &grants(2)[..1],
+                }),
+            )
+            .unwrap();
+        let after = manager.refresh().unwrap();
+        assert!(Directory::authorize_creation(&after.access()).is_err());
+        drop(publisher);
+        assert!(manager.refresh().is_none());
     }
 
     #[test]
