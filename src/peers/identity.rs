@@ -12,7 +12,7 @@ use zeroize::Zeroizing;
 mod rooms;
 mod vault;
 
-pub(crate) use rooms::{copies, definitions, native_store, outbox, room_layout};
+pub(crate) use rooms::{copies, definitions, mailbox, native_store, outbox, room_layout};
 
 const ENTRY_LEN: usize = 64;
 type Entry = Zeroizing<[u8; ENTRY_LEN]>;
@@ -43,6 +43,11 @@ impl Profile {
 }
 
 trait Vault {
+    // The caller holds the profile lock. A backend without compare-and-replace
+    // support must refuse instead of deleting and recreating the credential.
+    fn replace(&self, _: &Profile, _: &Entry, _: &Entry) -> Result<(), IdentityError> {
+        Err(IdentityError::Vault)
+    }
     fn save_new(&self, profile: &Profile, entry: &Entry) -> Result<(), IdentityError>;
     fn load(&self, profile: &Profile) -> Result<Entry, IdentityError>;
     fn forget(&self, profile: &Profile) -> Result<(), IdentityError>;
