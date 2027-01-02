@@ -132,6 +132,25 @@ async fn independent_restarts_swap_roles_renew_sync_revoke_and_reverse_share() {
     assert_eq!(right.edits[1].len(), 2);
     let mut a = restart(a, &left);
     let mut b = restart(b, &right);
+    let attempts = a.retry_attempts_left();
+    let preview = a.review_studio_reconciliation(&left, Some(&right)).unwrap();
+    assert_eq!(preview.authored_by_peer.missing_locally(), Some(1..=2));
+    assert_eq!(
+        preview.candidate(),
+        b.review_studio_reconciliation(&right, Some(&left))
+            .unwrap()
+            .candidate()
+    );
+    let mut stale = left.clone();
+    stale.edits[0].clear();
+    assert!(
+        a.review_studio_reconciliation(&stale, Some(&right))
+            .is_err()
+    );
+    assert_eq!(a.retry_attempts_left(), attempts);
+    assert_eq!(a.studio_history().as_ref(), Some(&left));
+    assert_eq!(b.studio_history().as_ref(), Some(&right));
+    assert!(a.session_binding().is_none() && b.session_binding().is_none());
     assert!(b.review_retry_invite(&original).is_err());
     assert!(b.retry_join("b", &original).is_err());
     let other = Service::new(&Handle::current());
@@ -141,6 +160,7 @@ async fn independent_restarts_swap_roles_renew_sync_revoke_and_reverse_share() {
             .is_err()
     );
     pair_again(&mut b, &mut a).await;
+    assert!(a.review_studio_reconciliation(&left, Some(&right)).is_err());
     let review = snapshot(&mut a, Phase::Recovery).await;
     let new = Some(review.instance);
     assert_ne!(new, Some(old));
@@ -170,6 +190,7 @@ async fn independent_restarts_swap_roles_renew_sync_revoke_and_reverse_share() {
     let active = snapshot(&mut a, Phase::Active).await;
     assert_eq!(active, snapshot(&mut b, Phase::Active).await);
     assert_eq!(active.progress, [2, 1]);
+    assert_eq!(preview.candidate(), active.view.as_ref());
     assert_eq!(a.studio_history().unwrap().edits[0], right.edits[1]);
     assert_eq!(b.studio_history().unwrap().local_actor, 0);
     a.studio(new, Request::Stop).unwrap();
