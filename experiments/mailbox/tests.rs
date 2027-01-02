@@ -9,7 +9,7 @@ fn pair() -> (Device, Device, Mailbox) {
 }
 
 // Synthetic opaque entries for queue limits and ordering only.
-fn opaque(id: u64, bytes: usize) -> Envelope {
+pub(crate) fn opaque(id: u64, bytes: usize) -> Envelope {
     Envelope {
         id,
         welcome: Box::new([0]),

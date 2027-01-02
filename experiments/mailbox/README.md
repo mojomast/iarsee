@@ -1,7 +1,8 @@
 # Local offline mailbox
 
-Run from the repository root with the [MLS experiment](../mls/README.md)'s
-dependencies cached. This binary has its own Cargo workspace and lock.
+Run from the repository root with the locked dependencies cached, including
+those of [iarsee-private-store](../../crates/private-store) for native tests.
+This binary has its own Cargo workspace and lock.
 
 ```sh
 cargo run --manifest-path experiments/mailbox/Cargo.toml --offline --locked -j1
@@ -16,6 +17,43 @@ encrypted application message together. Alice's device and local envelope
 are dropped. At simulated +60 seconds Bob joins using his retained private
 state, authenticates the message, checks its contents, and retries a lost
 acknowledgement. The binary checks that the queue ends empty.
+
+## Protected queue restart (native tests only)
+
+```sh
+cargo test --manifest-path experiments/mailbox/Cargo.toml --offline --locked -j1 queue_process_restart -- --nocapture
+```
+
+The test commits the pending queue to a temporary SQLite file using
+`iarsee-private-store`, drops Alice and the in-memory queue, then launches
+two successive queue processes. Each reopens the database, advances the
+simulated clock (+30 then +60 seconds), commits and exits. The parent keeps
+Bob idle until both have exited. It reopens revision 3, verifies and decrypts
+the message as Bob, ACKs it, commits revision 4 and reopens an empty queue.
+Only the parent holds Bob's live MLS state. Each test uses a fresh random
+32-byte store key; the parent passes it to children through stdin. The
+temporary directory is removed on normal teardown.
+
+The encrypted versioned snapshot contains the ordered public device pins,
+simulated time, highest accepted ID, last ID removed by ACK or expiry, and
+pending IDs, absolute deadlines and MLS wire bytes. SQLite format, revision,
+sealed length, file sizes, journal activity and access timing can be visible
+on disk. An empty queue still retains route, clock and ID metadata.
+
+Restore requires an existing authenticated commit and independently supplied
+pins in the expected direction. It checks the 68 KiB JSON limit, version,
+queue quotas, nonempty frames, increasing IDs above the last removal, and
+exact agreement of the high-water mark with the tail or last removal.
+Deadlines must imply ordered enqueue times at or before the saved clock
+and be unexpired at that clock. A caller time earlier than the saved time
+fails. Advancing to the supplied time removes entries expired during downtime
+before delivery. The test clock has no external trusted time source.
+
+Only a successful revision-checked commit persists a change. A stale writer
+must reopen and reconcile; an interrupted or ambiguous write also requires
+reopening. **There is no rollback protection.** Replacing the file with an
+older valid copy can resurrect acknowledged items and reset the saved clock
+and ID history. The test covers orderly queue process exits.
 
 ## Trust and visibility
 
@@ -56,9 +94,10 @@ or decryption may already have consumed one-time state.
 
 ## Limits
 
-Single process, simulated connectivity, volatile memory. Restart loses the
-queue, deduplication state, device keys and pending receipts. Deletion drops
-the queue's copy without guaranteeing secure erasure. The demo supplies one
+The runnable demo remains in memory. Only tests checkpoint the queue.
+Restarting an MLS client loses its keys, provider state and pending receipts;
+the queue cannot recover them. Deletion drops the current queue's copy
+without guaranteeing secure erasure. The demo supplies one
 fresh KeyPackage per delivery by convention; package reservation, replenishment,
 key rotation, persistent MLS state, provider storage limits, crash recovery
 and durable delivery guarantees remain open. No sockets, service, desktop

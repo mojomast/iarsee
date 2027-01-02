@@ -13,6 +13,7 @@ pub struct Device {
 }
 
 #[derive(Clone)]
+#[cfg_attr(test, derive(serde::Serialize, serde::Deserialize, PartialEq))]
 pub struct Pin(CredentialWithKey);
 
 // Trusted in-process caller identity. Only a Device can issue this borrow.
@@ -29,6 +30,11 @@ impl Pin {
 }
 
 #[derive(Clone, PartialEq, Eq)]
+#[cfg_attr(
+    test,
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub struct Envelope {
     pub id: u64,
     pub welcome: Box<[u8]>,
