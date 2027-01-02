@@ -79,16 +79,21 @@ pub enum Error {
 
 impl Device {
     pub fn new(label: &str) -> Self {
-        let signer = SignatureKeyPair::new(SUITE.signature_algorithm()).expect("fixture key");
+        Self::generate(label).expect("fixture key")
+    }
+
+    pub(crate) fn generate(label: &str) -> Result<Self, Error> {
+        let signer =
+            SignatureKeyPair::new(SUITE.signature_algorithm()).map_err(|_| Error::LocalMls)?;
         let pin = Pin(CredentialWithKey {
             credential: BasicCredential::new(label.as_bytes().to_vec()).into(),
             signature_key: signer.to_public_vec().into(),
         });
-        Self {
+        Ok(Self {
             provider: OpenMlsRustCrypto::default(),
             signer,
             pin,
-        }
+        })
     }
 
     pub fn pin(&self) -> Pin {

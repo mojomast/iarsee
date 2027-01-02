@@ -293,6 +293,76 @@ async fn client_checks_pins_before_connecting_and_peek_preserves_the_head() {
 }
 
 #[tokio::test]
+async fn library_reopens_accepted_text_and_recovers_ack_without_mls() {
+    use crate::client::{Client, Failure, Recipient, read_accepted};
+    let sender = Endpoint::new("sender");
+    let recipient = Endpoint::new("recipient");
+    let service = Service::init(&sender, &recipient);
+    let dir = tempfile::tempdir_in(service.dir.path().parent().unwrap()).unwrap();
+    let path = dir.path().join("inbox");
+    let mut key = Zeroizing::new([0; 32]);
+    SystemRandom::new().fill(&mut *key).unwrap();
+    let from = sender.mls.pin();
+    let receiver = Recipient(recipient.mls);
+    let to = receiver.pin();
+    receiver.provision(&path, &key, &from).unwrap();
+    assert_eq!(
+        receiver.provision(&path, &key, &from),
+        Err(Failure::Conflict)
+    );
+    let (publication, package) = receiver.publish().unwrap();
+    let wire = sender.mls.seal(&to, &package, 1, b"accepted").unwrap();
+    assert!(matches!(
+        service.request(&sender, Request::Put(wire)).await,
+        Reply::Stored
+    ));
+    let start = || {
+        Process::start(
+            service.dir.path(),
+            "recipient",
+            &service.keys[..],
+            Vec::new(),
+        )
+    };
+    let client = Client::new(&recipient.direct, &service.card).unwrap();
+    let listener = start();
+    let pending = client
+        .peek(&listener.read().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    listener.finish();
+    let withheld = pending
+        .accept(&path, &key, &from, &to, &publication)
+        .unwrap();
+    drop(publication);
+    assert!(matches!(
+        read_accepted(&path, &key, &to, &from, 1),
+        Err(Failure::Route)
+    ));
+    assert_eq!(
+        read_accepted(&path, &key, &from, &to, 1)
+            .unwrap()
+            .as_slice(),
+        b"accepted"
+    );
+    // Re-fetch the pending envelope. The original authority is never used.
+    let _ = withheld;
+    let listener = start();
+    let pending = client
+        .peek(&listener.read().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    listener.finish();
+    let recovered = pending.recover(&path, &key, &from, &to).unwrap().unwrap();
+    let listener = start();
+    recovered.send(&listener.read().unwrap()).await.unwrap();
+    listener.finish();
+    service.check_health(0, 0);
+}
+
+#[tokio::test]
 async fn delivery_across_one_shot_service_restarts() {
     let sender = Endpoint::new("sender");
     let recipient = Endpoint::new("recipient");
