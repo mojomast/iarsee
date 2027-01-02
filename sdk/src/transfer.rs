@@ -3,6 +3,8 @@
 //! Serialize delivery with grant/policy changes. A package signature conveys
 //! no permission. Neither a review nor a delivery is a plugin wire object.
 
+use std::sync::Arc;
+
 use crate::shared::{
     Error, Grant, Id, Participant, Permission, Replica, SharedApp, Status,
     checklist::{CHECKLIST_SIZE, Checklist},
@@ -264,6 +266,146 @@ impl Approved {
     }
 }
 
+// Each live direction has its own allocation. Holding a generation through
+// delivery prevents address reuse even after withdrawal or ledger replacement.
+struct Consent {
+    producer: Grant,
+    consumer: Grant,
+    resource: Id,
+    direction: Direction,
+    generation: Arc<()>,
+}
+
+impl Consent {
+    fn matches(&self, request: &Request, direction: Direction) -> bool {
+        self.producer == request.producer
+            && self.consumer == request.consumer
+            && self.resource == request.resource
+            && self.direction == direction
+    }
+}
+
+/// Host-owned ledger, initially empty. Holds at most 256 directional grants.
+/// Consent follows the resource across revisions; each approval binds one revision.
+#[derive(Default)]
+pub struct Policy {
+    grants: Vec<Consent>,
+}
+
+impl Policy {
+    const LIMIT: usize = 256;
+
+    /// Record an explicit decision for these exact application grants.
+    /// Setting `true` again renews consent and invalidates outstanding reviews.
+    pub fn set(
+        &mut self,
+        request: &Request,
+        direction: Direction,
+        allowed: bool,
+    ) -> Result<(), Error> {
+        let index = self
+            .grants
+            .iter()
+            .position(|g| g.matches(request, direction));
+        if let Some(index) = index {
+            if allowed {
+                self.grants[index].generation = Arc::new(());
+            } else {
+                self.grants.swap_remove(index);
+            }
+        } else if allowed {
+            if self.grants.len() >= Self::LIMIT {
+                return Err(Error::Capacity);
+            }
+            self.grants.push(Consent {
+                producer: request.producer,
+                consumer: request.consumer,
+                resource: request.resource,
+                direction,
+                generation: Arc::new(()),
+            });
+        }
+        Ok(())
+    }
+
+    fn generation(&self, request: &Request, direction: Direction) -> Option<&Arc<()>> {
+        self.grants
+            .iter()
+            .find(|g| g.matches(request, direction))
+            .map(|g| &g.generation)
+    }
+
+    /// Capture both generations before exposing a preview to the trusted UI.
+    pub fn prepare(
+        &self,
+        request: Request,
+        source: Source<'_>,
+        quota: &Quota,
+    ) -> Result<PolicyReview, Error> {
+        let generation = |direction| {
+            self.generation(&request, direction)
+                .cloned()
+                .ok_or(Error::Unauthorized)
+        };
+        let export = generation(Direction::Export)?;
+        let import = generation(Direction::Import)?;
+        let review = Review::prepare(request, source, quota, |_, _| true)?;
+        Ok(PolicyReview {
+            review,
+            export,
+            import,
+        })
+    }
+}
+
+/// A one-shot review bound to the issuing ledger's bilateral consent.
+pub struct PolicyReview {
+    review: Review,
+    export: Arc<()>,
+    import: Arc<()>,
+}
+
+impl PolicyReview {
+    pub fn preview(&self) -> (&Request, &Payload) {
+        self.review.preview()
+    }
+
+    /// Call only on explicit user confirmation. Drop to cancel.
+    pub fn approve(self) -> PolicyApproval {
+        PolicyApproval(self)
+    }
+}
+
+pub struct PolicyApproval(PolicyReview);
+
+impl PolicyApproval {
+    /// Consume even on denial. Supply current authenticated grants and source.
+    pub fn deliver(
+        self,
+        current: Request,
+        source: Source<'_>,
+        quota: &mut Quota,
+        policy: &Policy,
+    ) -> Result<Payload, Error> {
+        let PolicyReview {
+            review,
+            export,
+            import,
+        } = self.0;
+        review
+            .approve()
+            .deliver(current, source, quota, |direction, request| {
+                let expected = match direction {
+                    Direction::Export => &export,
+                    Direction::Import => &import,
+                };
+                policy
+                    .generation(request, direction)
+                    .is_some_and(|g| Arc::ptr_eq(g, expected))
+            })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -306,6 +448,135 @@ mod tests {
 
     fn allow(_: Direction, _: &Request) -> bool {
         true
+    }
+
+    fn bilateral(request: &Request) -> Policy {
+        let mut policy = Policy::default();
+        for side in [Direction::Export, Direction::Import] {
+            policy.set(request, side, true).unwrap();
+        }
+        policy
+    }
+
+    #[test]
+    fn policy_renewal_or_regrant_requires_a_new_preview_on_either_side() {
+        let (request, game) = setup::<GameScore>(LEADERBOARD, ());
+        let source = Source::Score(&game);
+        for side in [Direction::Export, Direction::Import] {
+            let mut quota = Quota::new(1, 4);
+            let mut policy = bilateral(&request);
+            let pending = policy.prepare(request, source, &quota).unwrap();
+            let approved = policy.prepare(request, source, &quota).unwrap().approve();
+            policy.set(&request, side, false).unwrap();
+            assert!(matches!(
+                policy.prepare(request, source, &quota),
+                Err(Error::Unauthorized)
+            ));
+            assert_eq!(
+                approved.deliver(request, source, &mut quota, &policy),
+                Err(Error::Unauthorized)
+            );
+            policy.set(&request, side, true).unwrap();
+            assert_eq!(
+                pending
+                    .approve()
+                    .deliver(request, source, &mut quota, &policy),
+                Err(Error::Unauthorized)
+            );
+
+            let renewed = policy.prepare(request, source, &quota).unwrap().approve();
+            policy.set(&request, side, true).unwrap();
+            assert_eq!(
+                renewed.deliver(request, source, &mut quota, &policy),
+                Err(Error::Unauthorized)
+            );
+            assert_eq!((quota.transfers, quota.bytes), (1, 4));
+            let fresh = policy.prepare(request, source, &quota).unwrap();
+            assert_eq!(fresh.preview(), (&request, &Payload::Score(1)));
+            let waiting = policy.prepare(request, source, &quota).unwrap().approve();
+            assert_eq!(
+                fresh
+                    .approve()
+                    .deliver(request, source, &mut quota, &policy),
+                Ok(Payload::Score(1))
+            );
+            assert_eq!(
+                waiting.deliver(request, source, &mut quota, &policy),
+                Err(Error::Capacity)
+            );
+            assert_eq!((quota.transfers, quota.bytes), (0, 0));
+        }
+    }
+
+    #[test]
+    fn policy_replacement_cannot_recreate_consent() {
+        let (request, poll) = setup::<Poll>(DASHBOARD, None);
+        let source = Source::Poll(&poll);
+        let mut quota = Quota::new(1, 2);
+        let approved = bilateral(&request)
+            .prepare(request, source, &quota)
+            .unwrap()
+            .approve();
+        let replacement = bilateral(&request);
+        assert_eq!(
+            approved.deliver(request, source, &mut quota, &replacement),
+            Err(Error::Unauthorized)
+        );
+        assert_eq!((quota.transfers, quota.bytes), (1, 2));
+    }
+
+    #[test]
+    fn policy_grants_are_exact_and_unrelated_changes_leave_approval_live() {
+        let (request, poll) = setup::<Poll>(DASHBOARD, None);
+        let source = Source::Poll(&poll);
+        let mut quota = Quota::new(1, 2);
+        let mut policy = Policy::default();
+        assert!(matches!(
+            policy.prepare(request, source, &quota),
+            Err(Error::Unauthorized)
+        ));
+        policy.set(&request, Direction::Import, true).unwrap();
+        assert!(matches!(
+            policy.prepare(request, source, &quota),
+            Err(Error::Unauthorized)
+        ));
+        policy.set(&request, Direction::Export, true).unwrap();
+        let approved = policy.prepare(request, source, &quota).unwrap().approve();
+        let changes: &[fn(&mut Request)] = &[
+            |r| r.producer.generation += 1,
+            |r| r.consumer.generation += 1,
+            |r| r.consumer.participant.pseudonym[0] += 1,
+            |r| r.resource[0] += 1,
+        ];
+        for change in changes {
+            let mut other = request;
+            change(&mut other);
+            policy.set(&other, Direction::Export, true).unwrap();
+            assert!(matches!(
+                policy.prepare(other, source, &quota),
+                Err(Error::Unauthorized)
+            ));
+        }
+        approved
+            .deliver(request, source, &mut quota, &policy)
+            .unwrap();
+    }
+
+    #[test]
+    fn policy_at_capacity_still_allows_renewal_and_withdrawal() {
+        let (mut request, _) = setup::<Poll>(DASHBOARD, None);
+        let mut policy = Policy::default();
+        for id in 0..Policy::LIMIT {
+            request.resource[..8].copy_from_slice(&(id as u64).to_le_bytes());
+            policy.set(&request, Direction::Export, true).unwrap();
+        }
+        assert_eq!(
+            policy.set(&request, Direction::Import, true),
+            Err(Error::Capacity)
+        );
+        policy.set(&request, Direction::Export, true).unwrap();
+        policy.set(&request, Direction::Export, false).unwrap();
+        policy.set(&request, Direction::Import, true).unwrap();
     }
 
     #[test]
