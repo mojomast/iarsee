@@ -3,12 +3,17 @@
 //! here mean in-memory acceptance only. Clean checkpoints separately exercise
 //! restore with the operator's keys and witness; there is no crash transaction.
 use super::{
-    AppReview, CredentialWithKey, LIMIT, Participant, Session, Source, group, ship, transcript,
+    AppReview, CredentialWithKey, LIMIT, Participant, Session, Source, assert_roster, group, ship,
+    transcript,
 };
 use iarsee_direct::{Host, inspect, join};
 use iarsee_room_core::{
     DeviceId, RoomId,
     catch_up::{CatchUp, Commit, Error, Response, Review, Scope, Status},
+    group_status::{
+        Connection::{self, Offline, Online},
+        Credential, GroupConditions, GroupStatus, History, Membership, Processing, RecoveryAction,
+    },
 };
 use std::{net::Ipv4Addr, time::Duration};
 use tokio::{
@@ -28,6 +33,83 @@ fn scope(reader: &Participant, sender: DeviceId, generation: u64) -> Scope {
         epoch: reader.group.epoch().as_u64(),
         generation,
     }
+}
+
+// The operator confirms the fixed roster independently of permission to serve
+// history. Recheck at the point of sending, even after a clean restore.
+fn try_reply(
+    reader: &mut Participant,
+    run: &CatchUp,
+    confirmed_roster: Option<&[CredentialWithKey; 3]>,
+    connection: Connection,
+) -> Result<Vec<u8>, GroupStatus> {
+    let progress = run.progress();
+    let status = GroupConditions {
+        credential: if reader.device.credential == reader.roster.pins[reader.me] {
+            Credential::Verified
+        } else {
+            Credential::ChangedDevice
+        },
+        membership: match confirmed_roster {
+            _ if !reader.group.is_active() => Membership::Removed,
+            None => Membership::AwaitingConfirmation,
+            Some(pins) if pins != &reader.roster.pins => Membership::Conflicted,
+            Some(pins) => {
+                assert_roster(&reader.group, pins);
+                Membership::Current
+            }
+        },
+        processing: match reader.session {
+            Session::Ready => Processing::Ready,
+            // Only receive can consume a frame and leave this fixture stopped.
+            Session::NeedsNewSession => Processing::InterruptedReceive,
+        },
+        // All three runs recover Bob (slot 1). A restored local prefix must
+        // still cover the target even when the scheduler has finished.
+        history: if reader.chat.missing() == 0
+            && progress.committed == progress.target
+            && u64::from(reader.chat.progress().0[1]) >= progress.target
+        {
+            History::Complete
+        } else {
+            History::Incomplete
+        },
+        connection,
+    }
+    .status();
+    if !status.can_send() {
+        return Err(status);
+    }
+    assert_eq!(status, GroupStatus::Current(Online));
+    assert_eq!(status.recovery_action(), None);
+    assert_eq!(
+        status.message(),
+        "Online. Membership and history are current."
+    );
+    Ok(reader.say("Count me in."))
+}
+
+fn assert_catching_up(reader: &mut Participant, run: &CatchUp, pins: &[CredentialWithKey; 3]) {
+    let status = try_reply(reader, run, Some(pins), Online).unwrap_err();
+    assert_eq!(status, GroupStatus::IncompleteHistory(Online));
+    assert_eq!(status.recovery_action(), Some(RecoveryAction::CatchUp));
+    assert_eq!(
+        status.message(),
+        "History is incomplete. Catch up before sending."
+    );
+}
+
+fn assert_waiting(reader: &mut Participant, run: &CatchUp) {
+    let status = try_reply(reader, run, None, Online).unwrap_err();
+    assert_eq!(status, GroupStatus::AwaitingConfirmation);
+    assert_eq!(
+        status.recovery_action(),
+        Some(RecoveryAction::WaitForConfirmation)
+    );
+    assert_eq!(
+        status.message(),
+        "Waiting for confirmation of group membership."
+    );
 }
 
 fn commit_line(
@@ -99,6 +181,7 @@ async fn returning_creator_recovers_reversed_history_from_a_retaining_peer() {
     let relay = endpoint_id(&charlie);
     let old = scope(&alice, devices[1], 1);
     let mut run = CatchUp::new(old, &[devices[2]], prefix, target).unwrap();
+    assert_catching_up(&mut alice, &run, &pins);
     let pending = run.poll(Some(old), 0).unwrap().unwrap();
     let incoming = ship(&charlie, &alice, &second).await.unwrap();
     let late = Response::Event {
@@ -115,6 +198,8 @@ async fn returning_creator_recovers_reversed_history_from_a_retaining_peer() {
     assert_eq!(run.progress().status, Status::Revoked);
     assert_eq!(run.progress().buffered, 0);
     assert_eq!(run.progress().committed, prefix);
+    // The operator also withholds Alice's membership confirmation during the lapse.
+    assert_waiting(&mut alice, &run);
     assert_eq!(
         commit_line(&mut run, None, &mut alice, &pins, &devices),
         Err(Error::Unauthorized)
@@ -144,6 +229,7 @@ async fn returning_creator_recovers_reversed_history_from_a_retaining_peer() {
         Err(Error::NotReady)
     );
     assert_eq!(alice.chat.visible(), [(1, "Planning a walk.")]);
+    assert_catching_up(&mut alice, &run, &pins);
 
     // Advance the fixture clock past offline Bob's timeout and retry delay.
     assert!(run.poll(current, gap.deadline_ms).unwrap().is_none());
@@ -165,6 +251,9 @@ async fn returning_creator_recovers_reversed_history_from_a_retaining_peer() {
         );
         assert_eq!(run.progress().committed, position);
         assert_eq!(u64::from(alice.chat.progress().0[1]), position);
+        if position < target {
+            assert_catching_up(&mut alice, &run, &pins);
+        }
     }
     assert_eq!(run.progress().status, Status::Complete);
     assert_eq!(alice.chat, charlie.chat);
@@ -185,9 +274,22 @@ async fn returning_creator_recovers_reversed_history_from_a_retaining_peer() {
             (2, "See you there."),
         ]
     );
-    assert_eq!(alice.apply(&pins, &second), Err("MLS"));
+    let disconnected = try_reply(&mut alice, &run, Some(&pins), Offline).unwrap_err();
+    assert_eq!(disconnected, GroupStatus::Current(Offline));
+    assert_eq!(
+        disconnected.recovery_action(),
+        Some(RecoveryAction::Reconnect)
+    );
+    assert_eq!(
+        disconnected.message(),
+        "Offline. Reconnect to check group membership."
+    );
+    let replay = ship(&charlie, &alice, &second).await.unwrap();
+    assert_eq!(alice.apply(&pins, &replay), Err("MLS"));
+    // Neither a working link nor a complete transcript confirms membership.
+    assert_waiting(&mut alice, &run);
     let mut bob = away.resume(&pins, [None; 3], AppReview::Enabled).unwrap();
-    let ack = alice.say("Count me in.");
+    let ack = try_reply(&mut alice, &run, Some(&pins), Online).unwrap();
     for peer in [&mut bob, &mut charlie] {
         assert_eq!(peer.deliver(&alice, &pins, &ack).await, 0);
         assert_eq!(peer.chat, alice.chat);
@@ -256,7 +358,20 @@ async fn revoking_a_pinned_relay_discards_buffered_and_outstanding_history() {
     }
 
     let old = scope(&alice, author, 1);
-    let mut run = CatchUp::new(old, &[relay], 0, 2).unwrap();
+    let prefix = u64::from(alice.chat.progress().0[1]);
+    let target = u64::from(bob.chat.progress().0[1]);
+    let mut run = CatchUp::new(old, &[relay], prefix, target).unwrap();
+    // The operator knows Bob's target before Alice's first connection.
+    let disconnected = try_reply(&mut alice, &run, Some(&pins), Offline).unwrap_err();
+    assert_eq!(disconnected, GroupStatus::IncompleteHistory(Offline));
+    assert_eq!(
+        disconnected.recovery_action(),
+        Some(RecoveryAction::Reconnect)
+    );
+    assert_eq!(
+        disconnected.message(),
+        "History is incomplete. Reconnect to catch up before sending."
+    );
     let first = run.poll(Some(old), 0).unwrap().unwrap();
     let second = run.poll(Some(old), 0).unwrap().unwrap();
     let delivery = dispatch(&charlie, &alice, [first.source, reader], one).await;
@@ -269,6 +384,9 @@ async fn revoking_a_pinned_relay_discards_buffered_and_outstanding_history() {
     };
     run.respond(Some(old), &first, peer, event, 1).unwrap();
     assert_eq!(run.progress().status, Status::ReadyToCommit);
+    // No dependent line has arrived to expose the gap in the transcript.
+    assert_eq!(alice.chat.missing(), 0);
+    assert_catching_up(&mut alice, &run, &pins);
     let pending = dispatch(&charlie, &alice, [second.source, reader], two).await;
     assert_eq!(run.progress().in_flight, 1);
 
@@ -284,8 +402,13 @@ async fn revoking_a_pinned_relay_discards_buffered_and_outstanding_history() {
     assert_eq!(run.progress().committed, 0);
     assert_eq!(run.progress().buffered_bytes, 0);
     assert_eq!(run.progress().in_flight, 0);
-    assert_eq!(run.reset(old, &[relay], 0, 2), Err(Error::Unauthorized));
-    run.reset(fresh, &[author], 0, 2).unwrap();
+    assert_eq!(
+        run.reset(old, &[relay], prefix, target),
+        Err(Error::Unauthorized)
+    );
+    // Only Charlie's source grant changed. Alice remains a confirmed member.
+    assert_catching_up(&mut alice, &run, &pins);
+    run.reset(fresh, &[author], prefix, target).unwrap();
     let replacement = run.poll(current, 2).unwrap().unwrap();
     let next = run.poll(current, 2).unwrap().unwrap();
     let before = run.progress();
@@ -305,6 +428,7 @@ async fn revoking_a_pinned_relay_discards_buffered_and_outstanding_history() {
         Err(Error::Unauthorized)
     );
     assert_eq!(run.progress(), before);
+    assert_catching_up(&mut alice, &run, &pins);
     assert_eq!(alice.session, Session::Ready);
     assert!(alice.history.is_empty());
     assert_eq!(alice.chat.progress(), ([0; 3], [0; 3], 0));
@@ -319,6 +443,7 @@ async fn revoking_a_pinned_relay_discards_buffered_and_outstanding_history() {
             bytes: &bytes,
         };
         run.respond(current, &request, peer, event, 4).unwrap();
+        assert_catching_up(&mut alice, &run, &pins);
         assert_eq!(
             commit_line(&mut run, current, &mut alice, &pins, &devices),
             Ok(Commit::AuthenticatedAndCommitted)
@@ -329,6 +454,11 @@ async fn revoking_a_pinned_relay_discards_buffered_and_outstanding_history() {
     assert_eq!(alice.chat, bob.chat);
     assert_eq!(alice.chat, charlie.chat);
     assert_eq!(alice.apply(&pins, &late), Err("MLS"));
+    let reply = try_reply(&mut alice, &run, Some(&pins), Online).unwrap();
+    for peer in [&mut bob, &mut charlie] {
+        assert_eq!(peer.apply(&pins, &reply), Ok(0));
+        assert_eq!(peer.chat, alice.chat);
+    }
 }
 
 #[test]
@@ -354,6 +484,9 @@ fn valid_mls_from_the_wrong_author_or_position_cannot_advance_the_prefix() {
         };
         run.respond(current, &request, endpoint_id(&charlie), event, 1)
             .unwrap();
+        let before = try_reply(&mut alice, &run, Some(&pins), Offline).unwrap_err();
+        assert_eq!(before, GroupStatus::IncompleteHistory(Offline));
+        assert_eq!(before.recovery_action(), Some(RecoveryAction::Reconnect));
         assert_eq!(
             commit_line(&mut run, current, &mut alice, &pins, &devices),
             Ok(Commit::Rejected)
@@ -366,5 +499,16 @@ fn valid_mls_from_the_wrong_author_or_position_cannot_advance_the_prefix() {
         assert_eq!(alice.chat.progress(), ([0; 3], [0; 3], 0));
         assert!(alice.history.is_empty());
         assert_eq!(alice.session, Session::NeedsNewSession);
+        let stopped = try_reply(&mut alice, &run, Some(&pins), Offline).unwrap_err();
+        assert_eq!(stopped, GroupStatus::InterruptedReceive);
+        assert_eq!(
+            stopped.recovery_action(),
+            Some(RecoveryAction::RequestNewSession)
+        );
+        assert_eq!(
+            stopped.message(),
+            "Receive interrupted. Do not retry the message. Request a new trusted session."
+        );
+        assert!(alice.history.is_empty());
     }
 }
