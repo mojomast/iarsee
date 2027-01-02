@@ -12,22 +12,24 @@ serde_json = "1"
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 openmls = "=0.10.0"
+openmls_traits = "=0.7.0"
+openmls_rust_crypto = "=0.7.0"
+iarsee-direct = { path = "../../crates/direct" }
+iarsee-private-store = { path = "../../crates/private-store" }
+tokio = { version = "1", features = ["rt", "macros", "io-util", "time"] }
+zeroize = "1.9"
 
 [dev-dependencies]
 openmls_basic_credential = "=0.7.0"
 openmls_rust_crypto = "=0.7.0"
 
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
-iarsee-direct = { path = "../../crates/direct" }
 iarsee-room-apps = { path = "../../crates/room-apps" }
 iarsee-room-core = { path = "../../crates/room-core" }
 iarsee-sdk = { path = "../../sdk" }
 iarsee-workspaces = { path = "../../crates/workspaces" }
-tokio = { version = "1", features = ["rt", "macros", "io-util", "time"] }
-iarsee-private-store = { path = "../../crates/private-store" }
 ring = "0.17"
 tempfile = "3"
-zeroize = "1.9"
 
 [profile.dev]
 debug = 0

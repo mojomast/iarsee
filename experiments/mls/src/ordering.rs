@@ -182,7 +182,7 @@ impl View {
                 entry.1 = role;
             }
             // A second authenticated proposer would be required for a Leave.
-            Action::Left => return Err(Error::Invalid),
+            Action::Left | Action::SelfUpdated => return Err(Error::Invalid),
         }
         next.validate()?;
         Ok(next)
