@@ -177,6 +177,9 @@ impl Session {
             revision: head.revision(),
         };
         let room = self.provider.room(&membership)?;
+        if room.mailbox.is_some() {
+            return Err(Refusal::Denied);
+        }
         validate_room(&room, pin, &capture.approved)?;
         Ok(Current { membership, room })
     }
@@ -315,7 +318,7 @@ fn authorize(room: &Room, intent: &Intent) -> Result<(), Refusal> {
     }
 }
 
-fn validate_room(
+pub(super) fn validate_room(
     room: &Room,
     pin: Pin,
     approved: &[(membership::Pin, membership::Role)],
@@ -410,6 +413,7 @@ mod tests {
             members,
             invite: true,
             write: true,
+            mailbox: None,
             leave: false,
             recent: vec![message()],
             truncated: false,

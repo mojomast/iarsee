@@ -67,9 +67,19 @@ pub struct Room {
     pub invite: bool,
     pub leave: bool,
     pub write: bool,
+    pub mailbox: Option<Mailbox>,
     /// Bounded, authenticated, newest first. Include original author pins.
     pub recent: Vec<Message>,
     pub truncated: bool,
+}
+
+/// Explicit recovery choices supplied by the independently maintained host
+/// journal. No delivery state is inferred from an empty window.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Mailbox {
+    pub retry: Option<u64>,
+    pub inbox: bool,
+    pub queued: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -133,6 +143,9 @@ pub enum Intent {
     Refresh,
     Reconnect,
     CatchUp,
+    Receive,
+    Inbox,
+    Retry(u64),
     Change(Change),
     Send(Private),
 }
@@ -166,6 +179,9 @@ pub enum Refusal {
     Gap,
     Removed,
     UnknownOutcome,
+    Witness,
+    SyncRequired,
+    NoMessage,
     Busy,
 }
 
@@ -199,6 +215,15 @@ impl Refusal {
             }
             Self::UnknownOutcome => {
                 "Outcome unknown. Do not repeat the action. Reopen and check history and membership first."
+            }
+            Self::Witness => {
+                "Independent anchor unavailable or inconsistent. Reconcile the registered checkpoint with its custodian before reopening."
+            }
+            Self::SyncRequired => {
+                "Membership or the pending message changed. Reload and sync before trying a new action."
+            }
+            Self::NoMessage => {
+                "No queued message. Reopen and check again after the sender has submitted one."
             }
             Self::Busy => "Group service busy. Wait for outstanding work to finish and reload.",
         }
@@ -261,6 +286,9 @@ pub enum Click {
     Refresh,
     Reconnect,
     CatchUp,
+    Receive,
+    Inbox,
+    Retry(u64),
     Show(Page),
     Apply(Change),
 }
@@ -430,6 +458,16 @@ impl Model {
                     if room.write {
                         add("Write message", Edit(Form::Compose));
                     }
+                    if let Some(mailbox) = room.mailbox {
+                        if let Some(id) = mailbox.retry {
+                            add("Recover pending send", Retry(id));
+                        }
+                        if mailbox.inbox {
+                            add("Recover inbox", Inbox);
+                        } else if mailbox.queued {
+                            add("Receive next message", Receive);
+                        }
+                    }
                     if room.invite {
                         add("Invite a device", Edit(Form::Invite));
                     }
@@ -445,7 +483,14 @@ impl Model {
                     Some(RecoveryAction::Reconnect) => add("Reconnect", Reconnect),
                     _ => {}
                 }
-                add("Check for updates", Refresh);
+                add(
+                    if room.mailbox.is_some() {
+                        "Sync membership"
+                    } else {
+                        "Check for updates"
+                    },
+                    Refresh,
+                );
                 if room.status.can_send() && room.leave {
                     add("Leave group…", Show(Page::Confirm(Change::Leave)));
                 }
@@ -662,6 +707,9 @@ impl Model {
             (Click::Refresh, _) => Intent::Refresh,
             (Click::Reconnect, _) => Intent::Reconnect,
             (Click::CatchUp, _) => Intent::CatchUp,
+            (Click::Receive, _) => Intent::Receive,
+            (Click::Inbox, _) => Intent::Inbox,
+            (Click::Retry(id), _) => Intent::Retry(id),
             _ => return None,
         };
         self.close();

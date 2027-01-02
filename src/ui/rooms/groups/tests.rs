@@ -56,6 +56,7 @@ fn room(status: GroupStatus) -> Projection {
         invite: true,
         leave: true,
         write: true,
+        mailbox: None,
         recent: vec![],
         truncated: false,
     })
@@ -194,6 +195,43 @@ fn saved_room_reconnect_then_catch_up_before_compose() {
         &m.controls()[..],
         [Control(_, Op::Act(_, Click::Load))]
     ));
+}
+
+#[test]
+fn recovery_mailbox_actions_are_explicit_pinned_and_invalidated() {
+    for (inbox, click) in [
+        (true, Click::Inbox),
+        (false, Click::Receive),
+        (true, Click::Retry(12)),
+    ] {
+        let mut m = Model::loaded();
+        let req = m.click(Click::Resume).unwrap();
+        let Projection::Room(mut snapshot) = room(Current(Online)) else {
+            unreachable!()
+        };
+        snapshot.mailbox = Some(Mailbox {
+            retry: Some(12),
+            inbox,
+            queued: true,
+        });
+        snapshot.write = false;
+        m.reply(req, Projection::Room(snapshot));
+        assert!(!m.allows(Op::Act(m.generation, Click::Retry(13))));
+        assert!(!m.allows(Op::Act(m.generation, Click::Edit(Form::Compose))));
+        let request = m.click(click).unwrap();
+        assert!(request.ticket.pin == Some(PIN));
+        assert!(matches!(
+            (click, request.intent),
+            (Click::Inbox, Intent::Inbox)
+                | (Click::Receive, Intent::Receive)
+                | (Click::Retry(12), Intent::Retry(12))
+        ));
+        m.invalidate(Refusal::Changed);
+        assert!(!m.receive(Event {
+            ticket: request.ticket,
+            result: Ok(room(Current(Online)))
+        }));
+    }
 }
 
 #[test]
