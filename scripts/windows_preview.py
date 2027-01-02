@@ -1,5 +1,6 @@
 """Run visual checks for a trusted development ZIP on a private Windows desktop."""
 import argparse
+from contextlib import redirect_stdout
 import ctypes
 import json
 import os
@@ -50,6 +51,27 @@ def creator_window(process):
     raise TimeoutError("No creator window on the private desktop")
 
 
+def exercise_pixels(key, snapshot):
+    # Spiral inward from the top left, leaving brush 9 in the center.
+    right, down = win32con.VK_RIGHT, win32con.VK_DOWN
+    left, up = win32con.VK_LEFT, win32con.VK_UP
+    for brush, move in enumerate((None, right, right, down, down, left, left, up, right), 1):
+        if move is not None:
+            key(move)
+        key(ord(str(brush)))
+        key(win32con.VK_SPACE)
+        time.sleep(.1)
+    key(right)
+    key(right)  # Park the cursor outside the pattern for the history captures.
+    snapshot("pixels-painted")
+    for shortcut, stage in (("Z", "undo"), ("R", "redo"), ("X", "clear-prompt"),
+                            ("N", "clear-cancel"), ("XY", "cleared"), ("Z", "clear-undo")):
+        for letter in shortcut:
+            key(ord(letter))
+            time.sleep(.1)
+        snapshot("pixels-" + stage)
+
+
 def creator_walkthrough(process, name, evidence, capture):
     hwnd = creator_window(process)
 
@@ -80,7 +102,8 @@ def creator_walkthrough(process, name, evidence, capture):
         check_window()
         path = evidence / f"{len(frames):02d}-{stage}.png"
         elapsed = round((time.monotonic() - started) * 1000)
-        capture(hwnd, str(path))
+        with redirect_stdout(None):  # Summarize the series instead of printing each full path.
+            capture(hwnd, str(path))
         frames.append({"file": path.name, "elapsed_ms": elapsed})
 
     check_window()
@@ -99,6 +122,8 @@ def creator_walkthrough(process, name, evidence, capture):
             snapshot(stage + "-typed", .32)
             key(win32con.VK_RETURN)
             snapshot(stage)
+            if command == "/pixels":
+                exercise_pixels(key, snapshot)
             key(win32con.VK_ESCAPE)
             snapshot(stage + "-back")
         return frames
@@ -214,7 +239,10 @@ def main():
         job.Close()
         desktop.CloseDesktop()
     if args.creator:
-        print(f"Review the overlay and composer screenshots listed in {evidence / 'creator.json'}")
+        manifest = evidence / "creator.json"
+        frames = json.loads(manifest.read_text(encoding="utf-8"))
+        print(f"{len(frames)} frames through {frames[-1]['elapsed_ms']} ms "
+              f"(overlays, paint, undo/redo, cancel clear, clear/undo, Esc). Review: {manifest}")
     else:
         print((evidence / "metrics.json").read_text(encoding="utf-8"))
 
