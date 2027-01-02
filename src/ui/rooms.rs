@@ -645,6 +645,8 @@ impl Rooms {
 
     fn room_controls_visible(&self) -> bool {
         self.chat_review.is_none()
+            && !self.groups.visible()
+            && !self.mailbox.visible()
             && self.layout_review.is_none()
             && self.outbox.is_none()
             && !self
