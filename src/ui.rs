@@ -32,7 +32,6 @@ mod links;
 mod navigation;
 mod rooms;
 use navigation::whois_target;
-pub(crate) use rooms::bind_room_keys;
 pub(crate) mod layout;
 mod script_studio;
 mod widgets;
@@ -45,6 +44,11 @@ mod pixel_icons;
 mod shell;
 mod timeline;
 mod welcome;
+
+pub(crate) fn bind_room_keys(cx: &mut App) {
+    rooms::bind_room_keys(cx);
+    welcome::bind_keys(cx);
+}
 
 pub mod menu_actions {
     gpui_kit::actions!(
@@ -234,6 +238,7 @@ pub struct Iarsee {
     forget: Option<usize>,
     overlay: Option<Overlay>,
     panel_focus: FocusHandle,
+    welcome_focus: FocusHandle,
     dialog_scroll: ScrollHandle,
     menu: Option<Menu>,
     choice: usize,
@@ -347,8 +352,9 @@ impl Iarsee {
         }
         let welcome = !crate::platform::database_path().exists();
         let panel_focus = cx.focus_handle();
+        let welcome_focus = cx.focus_handle();
         if welcome {
-            window.focus(&panel_focus, cx);
+            window.focus(&welcome_focus, cx);
         } else {
             composer.update(cx, |s, cx| s.focus(window, cx));
         }
@@ -495,6 +501,7 @@ impl Iarsee {
             forget: None,
             overlay: welcome.then_some(Overlay::Welcome),
             panel_focus,
+            welcome_focus,
             dialog_scroll: ScrollHandle::default(),
             menu: None,
             choice: 0,
@@ -684,6 +691,8 @@ impl Iarsee {
                 Overlay::Connect | Overlay::Palette | Overlay::Join | Overlay::Search
             ) {
                 s.focus(window, cx);
+            } else if panel == Overlay::Welcome {
+                window.focus(&self.welcome_focus, cx);
             } else {
                 // Keep typing in a dialog from modifying the draft behind it.
                 window.focus(&self.panel_focus, cx);
@@ -1103,7 +1112,10 @@ impl Iarsee {
 
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let k = &event.keystroke;
-        if self.page_dialog(k, cx) || self.room_key(k, window, cx) {
+        if self.page_dialog(k, cx)
+            || self.room_key(k, window, cx)
+            || self.welcome_key(k, window, cx)
+        {
             cx.stop_propagation();
             window.prevent_default();
             return;
@@ -1155,15 +1167,6 @@ impl Iarsee {
     ) {
         let key = k.key.as_str();
         let action = match (primary, key) {
-            (false, "up" | "down" | "tab")
-                if self.overlay == Some(Overlay::Welcome) && !k.modifiers.control =>
-            {
-                self.move_welcome_selection(key == "up" || (key == "tab" && k.modifiers.shift));
-                Choice::Dismiss
-            }
-            (false, "enter" | "space") if self.overlay == Some(Overlay::Welcome) => {
-                self.welcome_action()
-            }
             (_, "f10") => Choice::Menu(Menu::Iarsee),
             (_, "f1") => Choice::Open(Overlay::About),
             (true, "k") => Choice::Open(Overlay::Palette),
