@@ -1,13 +1,14 @@
-//! Serialize explicit device and protected copy operations off the UI thread.
+//! Serialize explicit device, protected copy and layout operations off the UI thread.
 use super::outbox::OfflineReview;
 use crate::{
     native::Service,
     peers::identity::{
         copies::{self, Content, Reply, Request, Slot},
-        native_store,
+        native_store, room_layout,
     },
 };
 use iarsee_delivery::Binding;
+use iarsee_workspaces::PersonalLayout;
 use tokio::{
     runtime::Handle,
     sync::oneshot::{self, Receiver, error::TryRecvError},
@@ -19,6 +20,9 @@ pub(super) enum Operation {
     Save,
     Restore,
     Copy([u8; 32], Slot),
+    LoadLayout([u8; 32]),
+    SaveLayout([u8; 32]),
+    ClearLayout([u8; 32]),
 }
 
 pub(super) enum Recovery {
@@ -31,6 +35,7 @@ enum Outcome {
     Saved,
     Restore(Zeroizing<Vec<u8>>),
     Copy(Reply),
+    Layout(u64, Option<PersonalLayout>),
 }
 
 struct Pending {
@@ -44,6 +49,7 @@ pub(super) struct Identity {
     pending: Option<Pending>,
     cancelled_outbox: Option<tokio::task::AbortHandle>,
     saved_pin: Option<[u8; 32]>,
+    layout_result: Option<(u64, Option<PersonalLayout>)>,
     pub(super) offline_review: OfflineReview,
     pub(super) recovery: Option<Recovery>,
 }
@@ -55,6 +61,7 @@ impl Identity {
             pending: None,
             cancelled_outbox: None,
             saved_pin: None,
+            layout_result: None,
             offline_review: OfflineReview::default(),
             recovery: None,
         }
@@ -65,6 +72,15 @@ impl Identity {
         Some(match pending.operation {
             Operation::Copy(..) => {
                 "Opening protected storage… Closing this view ignores the result. A save or deletion may still finish."
+            }
+            Operation::LoadLayout(_) => {
+                "Reading your saved room layout… Stop waiting or close Rooms to ignore the result."
+            }
+            Operation::SaveLayout(_) => {
+                "Saving your room layout… If you stop waiting or close Rooms, the save may still complete."
+            }
+            Operation::ClearLayout(_) => {
+                "Clearing your saved room layout… If you stop waiting or close Rooms, the layout may still be cleared."
             }
             Operation::Save => {
                 "Saving identity… If you stop waiting or close Rooms, the save may still complete."
@@ -90,6 +106,10 @@ impl Identity {
             Operation::Copy(..) => {
                 "The storage request is still running. Its result will be ignored."
             }
+            Operation::LoadLayout(_) => "The pending layout read will be ignored.",
+            Operation::SaveLayout(_) | Operation::ClearLayout(_) => {
+                "The layout change may still complete. Read the saved layout again to check it."
+            }
             Operation::Save => {
                 "The save may still complete. You can create or join with the current device."
             }
@@ -100,6 +120,7 @@ impl Identity {
     }
 
     pub(super) fn start(&mut self, operation: Operation, service: &Service) -> Result<(), String> {
+        self.layout_result = None;
         self.offline_review.forget();
         // Stopping the wait releases setup, but the OS call still owns the only vault slot.
         if self.pending.is_some() || self.cancelled_outbox.is_some() {
@@ -111,6 +132,9 @@ impl Identity {
         let (send, result) = oneshot::channel::<Result<Outcome, String>>();
         match operation {
             Operation::Copy(..) => return Err("A protected copy request is required.".into()),
+            Operation::LoadLayout(_) | Operation::SaveLayout(_) | Operation::ClearLayout(_) => {
+                return Err("A room layout request is required.".into());
+            }
             Operation::Save => {
                 let bytes = service.save_device()?;
                 self.runtime.spawn_blocking(move || {
@@ -164,6 +188,7 @@ impl Identity {
     }
 
     pub(super) fn copy(&mut self, service: &Service, request: Request) -> Result<(), String> {
+        self.layout_result = None;
         if !self.saved(service) || matches!(&request, Request::Delete(..)) {
             self.offline_review.forget();
         }
@@ -171,23 +196,73 @@ impl Identity {
             .saved_pin
             .filter(|_| self.saved(service))
             .ok_or("Save or restore this device in LAN Rooms before using protected copies.")?;
+        let slot = request.slot();
+        self.storage_job(Operation::Copy(pin, slot), move || {
+            copies::run(pin, request).map(Outcome::Copy)
+        })
+    }
+
+    fn storage_job(
+        &mut self,
+        operation: Operation,
+        work: impl FnOnce() -> Result<Outcome, String> + Send + 'static,
+    ) -> Result<(), String> {
         if self.pending.is_some() || self.cancelled_outbox.is_some() {
             return Err("Wait for the previous storage request to finish.".into());
         }
-        let slot = request.slot();
         let (send, result) = oneshot::channel();
         self.runtime.spawn_blocking(move || {
-            let _ = send.send(copies::run(pin, request).map(Outcome::Copy));
+            let _ = send.send(work());
         });
         self.pending = Some(Pending {
-            operation: Operation::Copy(pin, slot),
+            operation,
             result,
             discarded: false,
         });
         Ok(())
     }
 
+    fn layout_pin(&mut self, service: &Service) -> Result<[u8; 32], String> {
+        self.layout_result = None;
+        self.saved_pin
+            .filter(|_| self.saved(service))
+            .ok_or_else(|| {
+                self.offline_review.forget();
+                "Save or restore this device in LAN Rooms before using saved layouts.".into()
+            })
+    }
+
+    pub(super) fn load_layout(&mut self, service: &Service) -> Result<(), String> {
+        let pin = self.layout_pin(service)?;
+        self.storage_job(Operation::LoadLayout(pin), || {
+            room_layout::load().map(|(revision, layout)| Outcome::Layout(revision, layout))
+        })
+    }
+
+    pub(super) fn save_layout(
+        &mut self,
+        service: &Service,
+        expected: u64,
+        layout: Option<PersonalLayout>,
+    ) -> Result<(), String> {
+        let pin = self.layout_pin(service)?;
+        let operation = if layout.is_some() {
+            Operation::SaveLayout(pin)
+        } else {
+            Operation::ClearLayout(pin)
+        };
+        self.storage_job(operation, move || {
+            room_layout::save(expected, layout).map(|revision| Outcome::Layout(revision, layout))
+        })
+    }
+
+    // Rooms takes a successful result immediately after poll and decides how to use it.
+    pub(super) fn take_layout(&mut self) -> Option<(u64, Option<PersonalLayout>)> {
+        self.layout_result.take()
+    }
+
     pub(super) fn discard_result(&mut self) {
+        self.layout_result = None;
         self.recovery = None;
         if let Some(pending) = &mut self.pending {
             self.offline_review.forget();
@@ -201,7 +276,11 @@ impl Identity {
         status: &mut Option<String>,
         requesting_view_visible: bool,
     ) -> bool {
-        if !self.saved(service) {
+        let saved = self.saved(service);
+        if !saved || !requesting_view_visible {
+            self.layout_result = None;
+        }
+        if !saved {
             self.offline_review.forget();
         }
         if let Some(task) = &self.cancelled_outbox {
@@ -214,10 +293,15 @@ impl Identity {
         let Some(pending) = &mut self.pending else {
             return false;
         };
-        // Once the requesting view is gone, reopening it cannot revive a restore.
+        // Reopening the view or switching back to the old pin cannot revive a result.
         pending.discarded |= !requesting_view_visible;
-        if let Operation::Copy(pin, _) = pending.operation {
-            pending.discarded |= service.device_pin() != Some(pin);
+        let operation = pending.operation;
+        if let Operation::Copy(pin, _)
+        | Operation::LoadLayout(pin)
+        | Operation::SaveLayout(pin)
+        | Operation::ClearLayout(pin) = operation
+        {
+            pending.discarded |= !saved || self.saved_pin != Some(pin);
         }
         let result = match pending.result.try_recv() {
             Ok(result) => result,
@@ -227,6 +311,7 @@ impl Identity {
         let show_result = !pending.discarded;
         self.pending = None;
         if !show_result || result.is_err() {
+            self.layout_result = None;
             self.offline_review.forget();
         }
         if show_result {
@@ -263,7 +348,28 @@ impl Identity {
                         "Saved copy and its vault key deleted.".into()
                     }
                 },
-                Err(error) => error,
+                Ok(Outcome::Layout(revision, layout)) => {
+                    self.layout_result = Some((revision, layout));
+                    match (operation, layout.is_some()) {
+                        (Operation::LoadLayout(_), true) => "Saved room layout loaded.",
+                        (Operation::LoadLayout(_), false) => "No saved room layout was found.",
+                        (_, true) => "Room layout saved locally.",
+                        (_, false) => "Saved room layout cleared.",
+                    }
+                    .into()
+                }
+                Err(error) => match operation {
+                    Operation::LoadLayout(_) => {
+                        format!("Could not read the saved room layout. {error}")
+                    }
+                    Operation::SaveLayout(_) => format!(
+                        "Could not confirm the layout save. {error} Read the layout again before retrying."
+                    ),
+                    Operation::ClearLayout(_) => format!(
+                        "Could not confirm the layout was cleared. {error} Read the layout again before retrying."
+                    ),
+                    _ => error,
+                },
             });
         }
         true
@@ -283,6 +389,123 @@ mod tests {
             discarded: false,
         });
         (identity, send)
+    }
+
+    #[tokio::test]
+    async fn layout_results_are_explicit_and_taken_once_including_empty_layouts() {
+        let mut service = Service::new(&Handle::current());
+        let pin = service.device_pin().unwrap();
+        let layout = Some(PersonalLayout::default());
+        for (operation, revision, value, notice) in [
+            (Operation::LoadLayout(pin), 0, None, "No saved"),
+            (Operation::LoadLayout(pin), 7, layout, "loaded"),
+            (Operation::SaveLayout(pin), 8, layout, "saved locally"),
+            (Operation::ClearLayout(pin), 9, None, "cleared"),
+        ] {
+            let (mut identity, tx) = waiting(operation);
+            identity.saved_pin = Some(pin);
+            assert!(identity.busy().is_some());
+            assert!(identity.active_copy().is_none());
+            assert!(tx.send(Ok(Outcome::Layout(revision, value))).is_ok());
+            assert!(identity.take_layout().is_none());
+            let mut status = None;
+            assert!(identity.poll(&mut service, &mut status, true));
+            assert!(status.unwrap().contains(notice));
+            assert_eq!(identity.take_layout(), Some((revision, value)));
+            assert!(identity.take_layout().is_none());
+            assert!(identity.recovery.is_none());
+            assert!(identity.saved(&service));
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_or_hidden_layout_writes_hold_the_slot_and_ignore_late_success() {
+        let mut service = Service::new(&Handle::current());
+        let pin = service.device_pin().unwrap();
+        for (cancel, visible) in [(true, true), (false, false)] {
+            let (mut identity, tx) = waiting(Operation::SaveLayout(pin));
+            identity.saved_pin = Some(pin);
+            let mut status = Some("Another view".into());
+            assert!(identity.load_layout(&service).is_err());
+            if cancel {
+                identity.discard_result();
+            }
+            assert!(!identity.poll(&mut service, &mut status, visible));
+            assert!(identity.busy().is_none());
+            assert!(
+                identity
+                    .background_notice()
+                    .unwrap()
+                    .contains("may still complete")
+            );
+            assert!(identity.load_layout(&service).is_err());
+            assert!(identity.save_layout(&service, 2, None).is_err());
+            assert!(
+                identity
+                    .copy(&service, Request::Inspect(Slot::Chat))
+                    .is_err()
+            );
+            assert!(identity.start(Operation::Restore, &service).is_err());
+            assert!(
+                tx.send(Ok(Outcome::Layout(3, Some(PersonalLayout::default()))))
+                    .is_ok()
+            );
+            assert!(identity.poll(&mut service, &mut status, true));
+            assert!(identity.background_notice().is_none());
+            assert!(identity.take_layout().is_none());
+            assert_eq!(status.as_deref(), Some("Another view"));
+        }
+    }
+
+    #[tokio::test]
+    async fn layout_requests_require_the_same_saved_device_through_completion() {
+        let runtime = Handle::current();
+        let mut original = Service::new(&runtime);
+        let mut replacement = Service::new(&runtime);
+        let mut fresh = Identity::new(&runtime);
+        assert!(fresh.load_layout(&original).is_err());
+        assert!(
+            fresh
+                .save_layout(&original, 0, Some(PersonalLayout::default()))
+                .is_err()
+        );
+        assert!(fresh.pending.is_none());
+
+        let pin = original.device_pin().unwrap();
+        for saved_pin in [Some(pin), replacement.device_pin()] {
+            let (mut identity, tx) = waiting(Operation::LoadLayout(pin));
+            identity.saved_pin = saved_pin;
+            let mut status = None;
+            assert!(!identity.poll(&mut replacement, &mut status, true));
+            identity.saved_pin = Some(pin);
+            assert!(
+                tx.send(Ok(Outcome::Layout(5, Some(PersonalLayout::default()))))
+                    .is_ok()
+            );
+            assert!(identity.poll(&mut original, &mut status, true));
+            assert!(identity.take_layout().is_none());
+            assert!(status.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn discard_and_failed_layout_writes_leave_no_result() {
+        let mut service = Service::new(&Handle::current());
+        let pin = service.device_pin().unwrap();
+        let (mut identity, tx) = waiting(Operation::LoadLayout(pin));
+        identity.saved_pin = Some(pin);
+        assert!(tx.send(Ok(Outcome::Layout(3, None))).is_ok());
+        assert!(identity.poll(&mut service, &mut None, true));
+        identity.discard_result();
+        assert!(identity.take_layout().is_none());
+
+        let (mut identity, tx) = waiting(Operation::ClearLayout(pin));
+        identity.saved_pin = Some(pin);
+        let mut status = None;
+        assert!(tx.send(Err("Revision changed.".into())).is_ok());
+        assert!(identity.poll(&mut service, &mut status, true));
+        assert!(status.unwrap().contains("Revision changed."));
+        assert!(identity.take_layout().is_none());
     }
 
     #[tokio::test]
@@ -317,6 +540,8 @@ mod tests {
         let worker = tokio::task::spawn_blocking(move || wait.blocking_recv());
         identity.track_cancelled_outbox(worker.abort_handle());
         assert!(identity.start(Operation::Restore, &service).is_err());
+        assert!(identity.load_layout(&service).is_err());
+        assert!(identity.save_layout(&service, 0, None).is_err());
         assert!(
             identity
                 .copy(&service, Request::Inspect(Slot::Draft))
