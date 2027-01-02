@@ -5,8 +5,10 @@
 //! unless explicitly started under a bounded [`Retry`] for the same front.
 //! Cancellation closes the network path; a local commit may still finish.
 //!
-//! For scheduled hosting, keep [`Exchange::observe`] before calling
-//! [`Exchange::host`]. After joining, inspect [`Observation::host_failure`]
+//! Keep [`Retry::revoker`] in the UI while a blocking worker runs
+//! [`Retry::prepare_host`] with an owned [`HostContext`]. Observe the
+//! prepared attempt before explicitly calling [`PreparedHost::host`].
+//! After joining, inspect [`Observation::host_failure`]
 //! for display and use [`Retry::finish_host`] under the reopened lease.
 //! Only a new explicit start with a fresh invitation may use a waiting retry.
 
@@ -18,7 +20,7 @@ use iarsee_room_core::printable;
 use std::{
     fs::File,
     net::Ipv4Addr,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
     time::{Duration, Instant},
 };
 use tokio::{
@@ -170,8 +172,96 @@ impl Review {
 pub struct Retry {
     origin: Instant,
     lifetime: Duration,
-    stop: watch::Sender<bool>,
+    stop: Arc<watch::Sender<bool>>,
     shared: Arc<Mutex<Approval>>,
+}
+
+/// Keep this guard in the UI for the entire opt-in. Revoke on any change
+/// of identity, review, visibility or room. Dropping it also cancels.
+/// It cannot keep a dropped [`Retry`] alive or authorize another attempt.
+#[must_use]
+pub struct RetryRevoker(Weak<watch::Sender<bool>>);
+
+impl RetryRevoker {
+    pub fn revoke(&self) {
+        if let Some(stop) = self.0.upgrade() {
+            stop.send_replace(true);
+        }
+    }
+}
+
+impl Drop for RetryRevoker {
+    fn drop(&mut self) {
+        self.revoke();
+    }
+}
+
+fn offline_device(service: &Service, binding: Binding) -> Result<&Device, String> {
+    if service.session.is_some() {
+        return Err("Leave the current room first.".into());
+    }
+    let device = service.device.as_ref().ok_or(super::UNAVAILABLE)?;
+    if binding.local_pin != device.fingerprint() || binding.peer_pin == binding.local_pin {
+        return Err(PINS.into());
+    }
+    Ok(device)
+}
+
+/// One storage preparation, with no device key or transport capability.
+pub struct HostContext(Binding);
+
+impl HostContext {
+    /// Supply the independently compared conversation ID and both pins.
+    pub fn capture(service: &Service, verified: Binding) -> Result<Self, String> {
+        offline_device(service, verified)?;
+        Ok(Self(verified))
+    }
+
+    pub fn review_card(&self, card: &str) -> Result<String, String> {
+        check_card(self.0, card)
+    }
+}
+
+/// A counted flight. Dropping this releases its lease without hosting.
+/// Join the worker and call [`Retry::finish_host`] even when discarded.
+#[must_use]
+pub struct PreparedHost {
+    review: Review,
+    store: Leased,
+    progress: watch::Sender<Progress>,
+}
+
+impl PreparedHost {
+    pub fn observe(&self) -> Observation {
+        Observation(self.progress.subscribe())
+    }
+
+    fn into_exchange(self, device: &Device) -> Exchange {
+        Exchange {
+            device: device.clone(),
+            review: self.review,
+            store: self.store,
+            progress: self.progress,
+        }
+    }
+
+    /// Call on explicit confirmation with the current verified binding.
+    /// Only polling the returned owned future can start this host.
+    pub fn host(
+        self,
+        service: &Service,
+        verified: Binding,
+        ip: Ipv4Addr,
+        card: String,
+        invitation: oneshot::Sender<String>,
+    ) -> Result<impl Future<Output = Result<Report, String>> + Send + 'static + use<>, String> {
+        if verified != self.review.binding {
+            return Err(STALE.into());
+        }
+        let device = offline_device(service, verified)?;
+        self.store.check()?;
+        Ok(self.into_exchange(device).host(ip, card, invitation))
+    }
 }
 
 struct Approval {
@@ -201,7 +291,7 @@ impl Retry {
         Ok(Self {
             origin,
             lifetime,
-            stop: watch::channel(false).0,
+            stop: Arc::new(watch::channel(false).0),
             shared: Arc::new(Mutex::new(Approval {
                 schedule,
                 active: None,
@@ -217,6 +307,11 @@ impl Retry {
     /// Nonblocking, including while a submission commit is in progress.
     pub fn revoke(&mut self) {
         self.stop.send_replace(true);
+    }
+
+    /// Obtain once before moving this retry into a blocking worker.
+    pub fn revoker(&self) -> RetryRevoker {
+        RetryRevoker(Arc::downgrade(&self.stop))
     }
 
     // Never wait on a blocking worker's mutex. Every holder of the leased
@@ -247,29 +342,71 @@ impl Retry {
         lease: impl Into<Lease>,
         verified: Binding,
     ) -> Result<Option<Exchange>, String> {
+        let device = offline_device(service, verified)?;
+        Ok(self
+            .prepare_host(HostContext(verified), delivery, lease)?
+            .map(|prepared| prepared.into_exchange(device)))
+    }
+
+    /// Move the context, retry and exclusively leased queue to a blocking
+    /// worker after an explicit start. Return both the retry and result to
+    /// the caller. This reads the checkpoint but never submits or listens.
+    pub fn prepare_host(
+        &mut self,
+        context: HostContext,
+        delivery: Delivery,
+        lease: impl Into<Lease>,
+    ) -> Result<Option<PreparedHost>, String> {
         let origin = self.origin;
+        let stop = self.stop.subscribe();
         let approval = self.idle()?;
         if !matches!(approval.schedule.state(), State::Waiting { due } if origin.elapsed() >= due) {
             return Ok(None);
         }
         let current = delivery.checkpoint().map_err(|_| STORE)?;
-        let mut exchange = Exchange::new(service, delivery, lease, &current, true)?;
+        if *stop.borrow() {
+            approval.schedule.revoke();
+            return Ok(None);
+        }
+        let review = Review::new(&current, true)?;
         let Some(flight) = approval
             .schedule
-            .begin(origin.elapsed(), verified, &exchange.store.delivery)
+            .begin(origin.elapsed(), context.0, &delivery)
             .map_err(|_| STORE)?
         else {
             return Ok(None);
         };
-        approval.active = Some((flight, exchange.review, exchange.observe()));
-        exchange.store.permit = Some(Permit {
+        // Reconciliation can block. A revoked or expired flight must not
+        // escape to the UI as ready work, even if its start was counted.
+        if *stop.borrow() {
+            approval.schedule.revoke();
+        }
+        approval.schedule.advance(origin.elapsed());
+        if approval.schedule.state() != State::InFlight {
+            approval
+                .schedule
+                .finish(flight, origin.elapsed(), Outcome::Stop, &delivery)
+                .map_err(|_| STORE)?;
+            return Ok(None);
+        }
+        let (progress, rx) = watch::channel(Progress::default());
+        approval.active = Some((flight, review, Observation(rx)));
+        let permit = Permit {
             origin,
             // Bound the entire attempt, including time held before host/join.
             lifetime: self.lifetime.min(origin.elapsed().saturating_add(TOTAL)),
-            stop: self.stop.subscribe(),
+            stop,
             shared: self.shared.clone(),
-        });
-        Ok(Some(exchange))
+        };
+        Ok(Some(PreparedHost {
+            review,
+            store: Leased {
+                delivery,
+                _lease: lease.into(),
+                permit: Some(permit),
+            },
+            progress,
+        }))
     }
 
     /// After joining (even on cancellation), reacquire the same lease and
@@ -436,6 +573,14 @@ async fn run(
     }
 }
 
+fn check_card(binding: Binding, card: &str) -> Result<String, String> {
+    let peer = fingerprint(card).map_err(|_| PINS)?;
+    if peer != binding.peer_pin {
+        return Err(PINS.into());
+    }
+    Ok(display_pin(peer))
+}
+
 impl Exchange {
     /// Capture an offline identity and the caller's review without opening or
     /// reading storage. The caller supplies an already acquired exclusive lease.
@@ -446,14 +591,7 @@ impl Exchange {
         reviewed: &Checkpoint,
         send_front: bool,
     ) -> Result<Self, String> {
-        if service.session.is_some() {
-            return Err("Leave the current room first.".into());
-        }
-        let device = service.device.clone().ok_or(super::UNAVAILABLE)?;
-        let binding = reviewed.binding;
-        if binding.local_pin != device.fingerprint() || binding.peer_pin == binding.local_pin {
-            return Err(PINS.into());
-        }
+        let device = offline_device(service, reviewed.binding)?.clone();
         Ok(Self {
             device,
             review: Review::new(reviewed, send_front)?,
@@ -471,11 +609,7 @@ impl Exchange {
     }
 
     pub fn review_card(&self, card: &str) -> Result<String, String> {
-        let peer = fingerprint(card).map_err(|_| PINS)?;
-        if peer != self.review.binding.peer_pin {
-            return Err(PINS.into());
-        }
-        Ok(display_pin(peer))
+        check_card(self.review.binding, card)
     }
 
     pub fn review_invite(&self, invite: &str) -> Result<String, String> {
@@ -510,6 +644,7 @@ impl Exchange {
                 .map_err(|_| STOPPED)?;
             store.check()?;
             invitation.send(host.invitation()).map_err(|_| STOPPED)?;
+            store.check()?;
             // Direct bounds both accept and TLS by the invitation's 120 s deadline.
             let channel = host.accept().await.map_err(|_| STOPPED)?;
             transfer(channel, true, review, store, &progress).await
@@ -646,6 +781,7 @@ async fn transfer(
     store: Leased,
     progress: &watch::Sender<Progress>,
 ) -> Result<Report, String> {
+    store.check()?;
     confirm(&mut io, host, review.binding.room).await?;
     // Both sides prepare before either applies incoming data: a receive could
     // otherwise invalidate the reviewed revision of the local outbox.
@@ -675,6 +811,7 @@ async fn transfer(
             })
             .await?;
         progress.send_modify(|p| p.incoming = Some(status));
+        store.check()?;
         write(&mut io, &ack(sequence))
             .await
             .map_err(|_| "Could not send a receipt.")?;
@@ -717,17 +854,127 @@ mod tests {
     }
 
     fn open(dir: &TempDir) -> Leased {
+        open_bound(dir, BINDING)
+    }
+
+    fn open_bound(dir: &TempDir, binding: Binding) -> Leased {
         let db = Store::open(&dir.path().join("texts.sqlite"), [4; 32]).unwrap();
         let lease = File::create(dir.path().join("lease")).unwrap();
         lease.try_lock().unwrap();
         Leased {
-            delivery: Delivery::open(db, BINDING, true).unwrap(),
+            delivery: Delivery::open(db, binding, true).unwrap(),
             _lease: lease.into(),
             permit: None,
         }
     }
 
     type Transfer = tokio::task::JoinHandle<Result<Report, String>>;
+
+    #[tokio::test]
+    async fn ui_can_cancel_while_the_worker_owns_retry() {
+        let service = Service::new(&tokio::runtime::Handle::current());
+        let binding = Binding {
+            local_pin: service.device_pin().unwrap(),
+            ..BINDING
+        };
+        let dir = tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut store = open_bound(&dir, binding);
+        store.delivery.enqueue(1, [5; 16], b"front", false).unwrap();
+        let mut retry =
+            Retry::opt_in(binding, store.delivery.checkpoint().unwrap(), TOTAL).unwrap();
+        let guard = retry.revoker();
+        let context = HostContext::capture(&service, binding).unwrap();
+        let (resume, wait) = oneshot::channel();
+        let worker = spawn_blocking(move || {
+            wait.blocking_recv().unwrap();
+            let prepared = retry
+                .prepare_host(context, store.delivery, store._lease)
+                .unwrap();
+            (retry, prepared)
+        });
+        guard.revoke();
+        resume.send(()).unwrap();
+        let (mut retry, prepared) = worker.await.unwrap();
+        assert!(prepared.is_none());
+        let schedule = retry.schedule().unwrap();
+        assert_eq!(schedule.state(), State::Cancelled);
+        assert_eq!(schedule.evidence().starts, 0);
+    }
+
+    #[tokio::test]
+    async fn prepared_host_requires_current_scope_and_never_starts_itself() {
+        let runtime = tokio::runtime::Handle::current();
+        let service = Service::new(&runtime);
+        let peer = Service::new(&runtime);
+        let binding = Binding {
+            local_pin: service.device_pin().unwrap(),
+            peer_pin: peer.device_pin().unwrap(),
+            ..BINDING
+        };
+        assert!(HostContext::capture(&peer, binding).is_err());
+        let changed = Binding {
+            room: [9; 32],
+            ..binding
+        };
+        for (current, verified, cancel) in [
+            (&service, binding, false),
+            (&peer, binding, false),
+            (&service, changed, false),
+            (&service, binding, true),
+        ] {
+            let dir = tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+            let mut store = open_bound(&dir, binding);
+            store
+                .delivery
+                .enqueue(1, [5; 16], b"original", false)
+                .unwrap();
+            let mut retry =
+                Retry::opt_in(binding, store.delivery.checkpoint().unwrap(), TOTAL).unwrap();
+            let guard = retry.revoker();
+            let context = HostContext::capture(&service, binding).unwrap();
+            let card = peer.card().unwrap();
+            context.review_card(&card).unwrap();
+            assert!(context.review_card(&service.card().unwrap()).is_err());
+            let (mut retry, host) = spawn_blocking(move || {
+                let prepared = retry
+                    .prepare_host(context, store.delivery, store._lease)
+                    .unwrap()
+                    .unwrap();
+                (retry, prepared)
+            })
+            .await
+            .unwrap();
+            let observation = host.observe();
+            let (tx, mut rx) = oneshot::channel();
+            let _guard = (!cancel).then_some(guard);
+            let start = host.host(current, verified, Ipv4Addr::LOCALHOST, card, tx);
+            assert_eq!(
+                start.is_ok(),
+                !cancel && verified == binding && current.device_pin() == Some(binding.local_pin)
+            );
+            // Even a valid confirmation only constructs an unpolled future.
+            drop(start);
+            assert!(matches!(
+                rx.try_recv(),
+                Err(oneshot::error::TryRecvError::Closed)
+            ));
+            assert_eq!(observation.host_failure(), None);
+            let reopened = open_bound(&dir, binding);
+            retry.finish_host(&reopened.delivery).unwrap();
+            let schedule = retry.schedule().unwrap();
+            assert_eq!(schedule.evidence().starts, 1);
+            assert!(!schedule.evidence().offered);
+            assert_eq!(
+                schedule.state(),
+                if cancel {
+                    State::Cancelled
+                } else {
+                    State::Attention(iarsee_delivery::schedule::Reason::Stopped)
+                }
+            );
+            assert_eq!(reopened.delivery.checkpoint().unwrap().submitted_through, 0);
+        }
+    }
 
     #[tokio::test]
     async fn only_boundary_disconnect_is_transport_evidence() {
