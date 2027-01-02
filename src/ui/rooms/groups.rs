@@ -1,39 +1,43 @@
 //! Group Rooms are independent of the two-device LAN service.
 //!
-//! Host integration (from `rooms`): install `groups.attach(Box<dyn
-//! groups::model::Backend>)` before opening. Route completions to
-//! `groups.receive(event)` on the window thread and notify on true. On
-//! unsolicited roster/device/session changes call `groups.invalidate()` and
-//! notify before handling more input. Close on dismissal or identity switch.
+//! In `rooms`, set `self.groups.host = Some(groups::bridge::Host { ... })` while closed.
+//! Call `groups.poll()` on each window tick; notify on true. The independent
+//! host owns the watch sender. Signal on device/roster/session changes; drop
+//! it on shutdown. Close and clear `host` before switching identities.
 //! Do not replay pending intents after restart: Load -> Resume -> fresh facts.
 use super::*;
+pub(super) mod bridge;
+pub(super) mod live;
 pub(super) mod model;
 pub(in crate::ui) use model::Op;
 use model::{
     Backend, Change, Click, Control, Direction, Entry, Fingerprint, Form, Model, Page, Projection,
-    Source,
 };
 
 #[derive(Default)]
 pub(super) struct Panel {
     state: Model,
-    backend: Option<Box<dyn Backend>>,
+    pub(super) host: Option<bridge::Host>,
+    worker: Option<bridge::Worker>,
+    running: std::sync::Arc<std::sync::atomic::AtomicBool>,
     editor: Option<Entity<InputState>>,
 }
 
 impl Panel {
-    pub(super) fn attach(&mut self, backend: Box<dyn Backend>) {
-        self.close();
-        self.backend = Some(backend);
-    }
-
-    pub(super) fn receive(&mut self, event: model::Event) -> bool {
-        self.state.receive(event)
-    }
-
-    pub(super) fn invalidate(&mut self) {
-        self.state.invalidate();
-        self.editor = None;
+    pub(super) fn poll(&mut self) -> bool {
+        let Some(worker) = &mut self.worker else {
+            return false;
+        };
+        match worker.poll() {
+            Ok(Some(event)) => self.state.receive(event),
+            Ok(None) => false,
+            Err(reason) => {
+                self.worker = None;
+                self.editor = None;
+                self.state.invalidate(reason);
+                true
+            }
+        }
     }
 
     pub(super) fn visible(&self) -> bool {
@@ -41,6 +45,7 @@ impl Panel {
     }
 
     pub(super) fn close(&mut self) {
+        self.worker = None;
         self.state.close();
         self.editor = None;
     }
@@ -57,10 +62,23 @@ impl Panel {
 
 impl Rooms {
     pub(super) fn group_action(&mut self, op: Op, window: &mut Window, cx: &mut Context<Iarsee>) {
+        self.groups.poll();
         if !matches!(self.stage, Stage::Home) || !self.groups.state.allows(op) {
             return;
         }
         let panel = &mut self.groups;
+        if panel.worker.is_none()
+            && let Some(host) = &mut panel.host
+            && matches!(op, Op::Open | Op::Act(_, Click::Load))
+        {
+            match bridge::Worker::start(host, panel.running.clone()) {
+                Ok(worker) => panel.worker = Some(worker),
+                Err(reason) => {
+                    panel.state.invalidate(reason);
+                    return;
+                }
+            }
+        }
         if let Op::Act(_, Click::Focus) = op {
             if let Some(input) = &panel.editor {
                 self.keyboard = None;
@@ -79,7 +97,7 @@ impl Rooms {
         if let Some(text) = panel.state.act(
             op,
             Zeroizing::new(input.unwrap_or_default()),
-            panel.backend.as_deref_mut(),
+            panel.worker.as_mut().map(|w| w as &mut dyn Backend),
         ) {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
         }
@@ -197,10 +215,11 @@ impl Iarsee {
         }
         match &state.projection {
             None => body.child(buttons),
-            Some(Projection::Index { local, saved, .. }) => {
+            Some(Projection::Index { local, saved, card, .. }) => {
                 let body = body
-                    .child(self.group_fingerprint("YOUR GROUP DEVICE", *local))
-                    .child(note("Share your card privately with an administrator. Clipboard history may retain copies."))
+                    .child(self.group_fingerprint("YOUR MLS SIGNING KEY", *local))
+                    .child(note("Only the provisioned group is available here. Reopen to check its current membership."))
+                    .when(card.is_some(), |body| body.child(note("Share your card privately. Clipboard history may retain copies.")))
                     .child(buttons);
                 if let Some(entry) = saved.get(state.saved) {
                     body.child(self.panel_note(format!("Saved group {} of {} · membership needs a fresh check", state.saved+1, saved.len())))
@@ -215,7 +234,7 @@ impl Iarsee {
                     Direction::Join => "INVITER DEVICE",
                     Direction::Invite => "RECIPIENT DEVICE",
                 }, r.peer.device))
-                .child(warning("Compare the full device fingerprints and group ID over a separate trusted channel. Reject any mismatch. Names alone cannot verify a device."))
+                .child(warning("Compare both full MLS signing keys and the group ID over a separate trusted channel. Reject any mismatch. Names alone cannot verify a device."))
                 .child(buttons),
             Some(Projection::Invitation { entry, recipient, .. }) => body
                 .child(self.group_heading(entry))
@@ -261,11 +280,8 @@ impl Iarsee {
                         if !room.status.can_send() { return body; }
                         body.child(note(if room.recent.is_empty() { "No recent messages." } else { "Recent messages · newest first" }))
                             .children(room.recent.iter().skip(page*model::PAGE).take(model::PAGE).map(|line| {
-                                let source = match line.source {
-                                    Source::Live => "Live",
-                                    Source::Recovered => "Recovered",
-                                    Source::LocalUnconfirmed => "Delivery unconfirmed",
-                                };
+                                let source = if line.source.unconfirmed { "Delivery unconfirmed" }
+                                    else if line.source.recovered { "Recovered" } else { "Live" };
                                 col().flex_none().bg(rgb(t.bg)).p_2()
                                     .child(self.panel_note(format!("{} · {}", line.name, source)))
                                     .child(self.group_fingerprint("AUTHOR DEVICE", line.sender))
