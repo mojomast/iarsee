@@ -102,8 +102,14 @@ The legacy trusted-host rooms cannot pass the creator-offline test.
   versioned resources and revocable transfers. Bring the isolated sprite
   handoff and SDK poll into reviewed room apps. Add personal notes,
   dashboards and tasks. Separate saved edits from transient presence.
-- **0.6:** integrate the offline Studio editor, event simulator and SDK
-  starter with Script Studio. The source checkout's offline CLI can compare two validated
+- **0.2 creator preview:** [App Studio](docs/app-studio.md) and
+  [Workspace Manager](docs/workspace-manager.md) support local editing,
+  consent review, synthetic simulation, and portable definitions. Complete
+  keyboard-only operation and multi-platform storage testing. Before live
+  poll sharing, bind reviewed versions to both participants' grants and
+  demonstrate revocation, restart and convergence.
+- **0.6:** extend the graphical tools with the SDK starter workflow.
+  The source checkout's offline CLI can compare two validated
   projects. Review source and licenses before remixing;
   preserve lineage and issue new identities. Extend signed packages with
   inspect, disable, update, rollback, export, deletion and uninstall.
@@ -111,7 +117,9 @@ The legacy trusted-host rooms cannot pass the creator-offline test.
 - **0.7–0.9:** before enabling groups on the desktop, test durable
   freshness, crash recovery after MLS processing, membership contention
   and authenticated catch-up across independent processes. The experimental
-  mailbox must preserve a message through an interrupted inbox write.
+  mailbox can promote an authenticated staged body after restart. Close
+  the earlier gap between MLS processing and protected staging before
+  enabling delivery through a self-hosted service.
   Then add verified communities, shared launchers, documents, games
   and dashboards. Templates suggest layouts, themes and tools. Test
   Friends, Arcade, Personal and Music Room after their components work.

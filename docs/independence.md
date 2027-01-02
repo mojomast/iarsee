@@ -70,6 +70,52 @@ See [roadmap](../PLAN.md) and [existing platform procedure](../PORTING.md).
 
 ## Evidence and handoff · 2027-01-01
 
+### C7–C10 desktop integration · `41673b3` · distribution HOLD
+
+The four initiatives share the `integration/independence` branch and
+[draft PR #5](https://github.com/mojomast/iarsee/pull/5). `416ae8a` was the
+162-commit review baseline. Its [desktop checks](https://github.com/mojomast/iarsee/actions/runs/53233505851)
+passed after retrying one macOS job that never acquired a runner.
+All three [candidate jobs](https://github.com/mojomast/iarsee/actions/runs/53233505884)
+also passed, including the disposable Windows four-credential probe and
+the customized starter in the Windows ZIP, Debian package and macOS bundle.
+These results predate the new creator stores and desktop integration.
+
+| Area and assignments | Integrated | Acceptance still open |
+| --- | --- | --- |
+| C7 G1 membership, G2 durable transitions, G3 catch-up, G4 recovery | `319e967`, `a4aa988`, `a654006`, `e36e375`, `bac7daa`. Authenticated OpenMLS application traffic during creator absence, reviewed removal, rejected branch, bounded synchronization and explicit recovery decisions. | Experimental. The policy authority, ordered history, pins and freshness come from the caller. The child publication proof retains a parent witness. No desktop group, autonomous restart or physical-device convergence. |
+| C8 S1 shell, S2 simulator, S3 review, S4 source editor | `80062f3`, `d228db1`, `ee694e0`, `03dd5ac`, `1782f61`, `9c2315d`. [App Studio](app-studio.md) opens local projects and reviews a remix, edits declarative JSON and tests synthetic actors. | Live participants cannot use these projects together. Source review establishes no publisher trust. Full keyboard and recipient journeys need further work. |
+| C9 W1 portable model, W2 companions, W3 workspace UI, W4 sprites | `90b4e6f`, `b9682be`, `03e08b2`, `ca32cf4`, `bf3debc`, `582a39b`. [Local copies](workspace-manager.md), separate approval of Checklist and Pixel Board, sprite editing, display-relative window hints. | Customized recipes stay in the manager. LAN setup accepts unchanged presets only. App contents and grants are excluded. Real monitor and file-picker tests remain open. |
+| C10 M1 inbox, M2 retries, M3 operations, M4 delivery UI | `09a8db0`, `c8d3bcc`, `69c2bdf`, `5cbcd4d`. [Inbox v3](../experiments/mailbox/README.md) recovers a staged record without consuming MLS again. [Offline operations](../experiments/mailbox/local-operations.md) exercise a disposable queue. | Early Opening still requires a new session. No deployed listener or desktop relay, independent durable freshness or automatic sending. The opt-in scheduling engine is headless. Production protected delivery requires simultaneous reachability. |
+| Q1 portability, Q2 storage, Q3 navigation, Q4 desktop QA | `1a5f837`, `dadad44`, `b054876`, `11e9fc7`, `3b61308`, `6ef927a`. Coordinator `41673b3` wires the tools, explicit portable files and serialized device-owned definition stores. | Real credentials for the two new slots, restart with vault lock/unlock, power failure, native Linux/macOS UI, mixed DPI and disconnected-internet physical LAN require dedicated validation. |
+
+**Local evidence.** 284 Windows desktop tests excluding the user's vault,
+320 standard standalone tests and two additional wall-clock tests passed:
+**606 distinct Rust tests**. The desktop test build initially linked a stale
+workspace library. Rebuilding the five local dependencies in the dev profile
+resolved it. Formatting, strict Clippy, 26 Python checks and an offline
+Linux-target compile of room core, room apps and SDK passed. The portable
+check also enforces a reviewed normal dependency list. No mobile code ran.
+
+Unsigned `target/iarsee-41673b3.zip`, 154 files, 30,310,299 bytes, SHA-256
+`4031890aacd38abeba67c306b5763c60866c473e2f61a66a52a4298fa2e43d83`.
+The Windows package passed eight Wasm worker checks, signed install/update,
+wrong-key and unsigned-change rejection, 22 SDK tests, both examples and the
+customized starter. These repeats are excluded from the distinct counts.
+
+`scripts/windows_preview.py --creator` ran on a private Windows desktop
+with a disposable Lab profile. All 17 captures in `iarsee-qa-7e99b56feb6e40e69899c2e1af538444`
+were nonblank. Reviewed [Studio](screenshots/independence-app-studio.png),
+[manager](screenshots/independence-workspaces.png) and
+[sprite](screenshots/independence-sprite.png) captures are crops from that run.
+All three Escape returns matched the starting composer pixel for pixel.
+Keyboard paint, undo, redo, clear confirmation, cancellation, clear and
+undo-clear changed the expected regions. The restored canvas matched the
+painted canvas. This run never invoked the system clipboard, vault or file picker.
+One separate Lab trial reached a responsive window in 0.789 s, with
+127,729,664 working-set bytes, 101,806,080 private bytes and 2.031% of one
+logical CPU over ten seconds. Networking was neither blocked nor measured.
+
 ### C5 and C6 integration
 
 #### Process interruption · `cbb3daa` · distribution HOLD

@@ -249,8 +249,55 @@ device, each up to 64 UTF-8 bytes. Either person can
 complete or remove a row. Concurrent changes to one cell or row resolve
 to a single value. Use matching development builds on both ends.
 
+## Local creator tools in Independence
+
+Open `/start` and pick a tool, search the command palette or assign a
+function key in `/keys`. No developer tools or network are required.
+
+- [App Studio](docs/app-studio.md) (`/appstudio`): edit and simulate a poll,
+  inspect the JSON and review a received `.iarsee-app`. `/studio` still opens
+  Script Studio. A reviewed project runs only with synthetic participants.
+- [Workspace Manager](docs/workspace-manager.md) (`/workspaces`): customize
+  a preset, enable local tools and exchange `.iarsee-workspace` templates.
+  The desktop theme and your LAN room stay separate.
+- [Sprite Editor](docs/workspace-manager.md#draw-a-separate-sprite)
+  (`/pixels`): draw on a local canvas and exchange `.iarsee-sprite` files.
+
+Windows preview captures with sample data:
+[App Studio](docs/screenshots/independence-app-studio.png) ·
+[Workspace Manager](docs/screenshots/independence-workspaces.png) ·
+[Sprite Editor](docs/screenshots/independence-sprite.png).
+
+**Export unencrypted** writes a new JSON file. Pick a local folder you
+trust and keep the suggested extension. Existing files are never replaced.
+Check labels and attribution before sharing. Anyone with the file can read
+them. A template carries suggestions and requests; the recipient reviews
+each app separately.
+
+### Keep an encrypted definition
+
+1. Save or restore the device in `/rooms` and leave Rooms at its home
+   screen. Finish any active room or storage operation first.
+2. In App Studio or Workspace Manager, return to the main view and scroll
+   to **Review protected copy**. This reads one slot for that tool and
+   saved device. Each slot uses a separate vault credential.
+3. Review the stored and current definitions. Choose **Save protected
+   copy** and confirm to replace the stored definition. Only an editable
+   Studio draft can be saved this way. Studio's named **Save** snapshots
+   last for this launch.
+4. After restart, restore the same saved device, then review the slot.
+   **Resume project** replaces the active draft after confirmation.
+   **Review template** lets you create a fresh workspace copy and decide
+   which apps to enable.
+
+This saves no votes, undo history, app contents, window positions or
+permissions. **Clear stored copy** leaves the credential and empty record
+in place. Closing the panel ignores a pending result; a write may finish.
+Review the slot again before retrying. Missing credentials or interrupted
+first saves can block access. No external backup or rollback check is provided.
+
 The [workspace file example](crates/workspaces/README.md),
-[offline app builder](crates/studio/README.md) and
+[offline Studio CLI](crates/studio/README.md) and
 [sprite transfer example](crates/room-apps/README.md) run separately
 from the desktop and require a source checkout. The [SDK](sdk/README.md)
 in the portable package includes Rust examples for a shared poll and a
