@@ -1,4 +1,4 @@
-//! Offline Kanban pair. Run with `cargo run --example shared_boards` in sdk.
+//! Offline Kanban with two writers and a late reader.
 //! Alice's replica tracks the host head. The numbered calls below are the
 //! entire in-memory log; the host supplies sender identities and current grants.
 
@@ -21,19 +21,46 @@ enum Lane {
 struct Card {
     title: Box<str>,
     lane: Lane,
+    moves: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Board([Option<Card>; SLOTS]);
 
+const LANES: [Lane; 3] = [Lane::Todo, Lane::Doing, Lane::Done];
+
+impl Board {
+    // The slot is the stable ID, even for cards with identical titles.
+    fn column(&self, lane: Lane) -> impl Iterator<Item = (usize, &Card)> {
+        self.0.iter().enumerate().filter_map(move |(id, slot)| {
+            slot.as_ref()
+                .filter(|card| card.lane == lane)
+                .map(|card| (id, card))
+        })
+    }
+
+    fn counts(&self) -> [usize; 3] {
+        LANES.map(|lane| self.column(lane).count())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Edit {
-    Add { slot: u8, title: Box<str> },
-    Move { slot: u8, from: Lane, to: Lane },
+    Add {
+        slot: u8,
+        title: Box<str>,
+    },
+    Move {
+        slot: u8,
+        from: Lane,
+        to: Lane,
+        expected_moves: u64,
+    },
 }
 
 impl SharedApp for Board {
-    const PACKAGE: &'static str = "iarsee.boards/1";
+    // Version 2 moves carry the card's expected move count.
+    const PACKAGE: &'static str = "iarsee.boards/2";
     type Operation = Edit;
 
     fn validate_operation(edit: &Edit) -> Result<(), Error> {
@@ -51,7 +78,7 @@ impl SharedApp for Board {
                 }
                 slot
             }
-            Edit::Move { slot, from, to } if from != to => slot,
+            Edit::Move { slot, from, to, .. } if from != to => slot,
             _ => return Err(Error::InvalidOperation),
         };
         if usize::from(*slot) >= SLOTS {
@@ -61,7 +88,7 @@ impl SharedApp for Board {
     }
 
     // Either writer can move any card. Never overwrite an occupied slot or
-    // apply a drag if the card has since left the expected column.
+    // apply an old drag even if the card has returned to its starting column.
     fn transition(&self, _: Participant, edit: &Edit) -> Result<Self, Error> {
         Self::validate_operation(edit)?;
         let mut next = self.clone();
@@ -74,13 +101,20 @@ impl SharedApp for Board {
                 *place = Some(Card {
                     title: title.clone(),
                     lane: Lane::Todo,
+                    moves: 0,
                 });
             }
-            Edit::Move { slot, from, to } => {
+            Edit::Move {
+                slot,
+                from,
+                to,
+                expected_moves,
+            } => {
                 let card = next.0[usize::from(*slot)]
                     .as_mut()
-                    .filter(|card| card.lane == *from)
+                    .filter(|card| card.lane == *from && card.moves == *expected_moves)
                     .ok_or(Error::InvalidOperation)?;
+                card.moves = card.moves.checked_add(1).ok_or(Error::Capacity)?;
                 card.lane = *to;
             }
         }
@@ -138,6 +172,7 @@ fn main() -> Result<(), Error> {
         slot: 0,
         from: Todo,
         to: Doing,
+        expected_moves: 0,
     })?;
     let second = commit(&mut host, b, bob, &start)?;
     peer.receive(second, &start, b, bob)?;
@@ -152,6 +187,7 @@ fn main() -> Result<(), Error> {
         slot: 0,
         from: Doing,
         to: Done,
+        expected_moves: 1,
     })?;
     let fourth = commit(&mut host, a, alice, &finish)?;
     assert_eq!(peer.revision(), second);
@@ -172,21 +208,59 @@ fn main() -> Result<(), Error> {
         peer.propose(finish.operation.clone()),
         Err(Error::CatchingUp)
     );
+    // Charlie joins at the current head with an empty prefix. Replay Bob's
+    // authenticated entry while his original writer grant is still active.
+    let charlie = Grant {
+        permission: Permission::Read,
+        ..writer(5)
+    };
+    let mut late = Replica::<Board>::open(VERSION, charlie, host.revision())?;
+    assert_eq!(late.receive(first, &draft, a, alice)?, Delivery::Applied);
+    assert_eq!(late.receive(second, &start, b, bob)?, Delivery::Applied);
+    assert_eq!(late.state()?, peer.state()?);
+    assert_eq!(late.state()?.counts(), [0, 1, 0]);
     for (revision, edit, expected) in [
         (third, &review, Delivery::Applied),
         (third, &review, Delivery::Duplicate),
         (fourth, &finish, Delivery::Applied),
     ] {
-        assert_eq!(peer.receive(revision, edit, a, alice)?, expected);
+        for replica in [&mut peer, &mut late] {
+            assert_eq!(replica.receive(revision, edit, a, alice)?, expected);
+        }
     }
-    assert_eq!(peer.status(), Status::Live);
-    assert_eq!(peer.state()?, host.state()?);
+    let committed = host.state()?.clone();
+    for replica in [&mut host, &mut peer, &mut late] {
+        // Both a repeated completion and a delayed earlier move are duplicates.
+        assert_eq!(
+            replica.receive(fourth, &finish, a, alice)?,
+            Delivery::Duplicate
+        );
+        assert_eq!(
+            replica.receive(second, &start, b, bob)?,
+            Delivery::Duplicate
+        );
+        assert_eq!(replica.status(), Status::Live);
+        assert_eq!(replica.revision(), fourth);
+        let board = replica.state()?;
+        assert_eq!(board, &committed);
+        assert_eq!(board.counts(), [1, 0, 1]);
+        let locations: Vec<_> = LANES
+            .into_iter()
+            .filter(|&lane| board.column(lane).any(|(id, _)| id == 0))
+            .collect();
+        assert_eq!(locations, [Done]);
+    }
 
     let pending = peer.propose(Edit::Move {
         slot: 1,
         from: Todo,
         to: Doing,
+        expected_moves: 0,
     })?;
+    assert_eq!(
+        late.propose(pending.operation.clone()),
+        Err(Error::Unauthorized)
+    );
     let queued = host.defer_snapshot(bob)?;
     peer.revoke();
     bob.generation += 1;
@@ -210,27 +284,24 @@ fn main() -> Result<(), Error> {
     reader.recover_checked(host.defer_snapshot(bob)?, a, alice, bob)?;
     assert_eq!(reader.propose(pending.operation), Err(Error::Unauthorized));
     assert_eq!(reader.state()?, host.state()?);
+    assert_eq!(reader.state()?, late.state()?);
+    let board = reader.state()?;
     println!(
-        "Shared board at revision {} (Bob: read only)",
-        reader.revision()
+        "Three participants at revision {}: {} cards (Bob and Charlie: read only)",
+        reader.revision(),
+        board.counts().iter().sum::<usize>()
     );
-    for lane in [Todo, Doing, Done] {
-        println!("{lane:?}:");
-        for card in reader
-            .state()?
-            .0
-            .iter()
-            .flatten()
-            .filter(|c| c.lane == lane)
-        {
-            println!("  {}", card.title);
+    for (lane, count) in LANES.into_iter().zip(board.counts()) {
+        println!("{lane:?} ({count}):");
+        for (id, card) in board.column(lane) {
+            println!("  #{id} {}", card.title);
         }
     }
     Ok(())
 }
 
 #[test]
-fn paired_replay_and_revocation() {
+fn disconnected_writer_and_late_reader_converge_across_retries_and_regrant() {
     main().unwrap();
 }
 
@@ -272,11 +343,13 @@ fn bounds_checked_before_recording_gaps() {
             slot: 32,
             from: Lane::Todo,
             to: Lane::Doing,
+            expected_moves: 0,
         },
         Edit::Move {
             slot: 0,
             from: Lane::Todo,
             to: Lane::Doing,
+            expected_moves: 0,
         },
     ] {
         assert_eq!(peer.propose(edit), Err(Error::InvalidOperation));
@@ -304,6 +377,7 @@ fn conflicting_writes_do_not_consume_revisions() {
             slot: 0,
             from: Todo,
             to: Done,
+            expected_moves: 0,
         })
         .unwrap();
     let start = host
@@ -311,6 +385,7 @@ fn conflicting_writes_do_not_consume_revisions() {
             slot: 0,
             from: Todo,
             to: Doing,
+            expected_moves: 0,
         })
         .unwrap();
     commit(&mut host, alice.participant, alice, &start).unwrap();
@@ -320,4 +395,104 @@ fn conflicting_writes_do_not_consume_revisions() {
     );
     assert_eq!(host.revision(), 2);
     assert_eq!(host.state().unwrap().0[0].as_ref().unwrap().lane, Doing);
+
+    // Returning to Todo must not make Bob's original drag valid again.
+    let back = host
+        .propose(Edit::Move {
+            slot: 0,
+            from: Doing,
+            to: Todo,
+            expected_moves: 1,
+        })
+        .unwrap();
+    commit(&mut host, alice.participant, alice, &back).unwrap();
+    let before = host.state().unwrap().clone();
+    assert_eq!(
+        commit(&mut host, bob.participant, bob, &early),
+        Err(Error::InvalidOperation)
+    );
+    assert_eq!(host.revision(), 3);
+    assert_eq!(host.state().unwrap(), &before);
+}
+
+#[test]
+fn previous_schema_grant_cannot_open_the_new_board() {
+    let mut legacy = writer(6);
+    legacy.participant.scope.package = "iarsee.boards/1";
+    assert!(matches!(
+        Replica::<Board>::open(VERSION, legacy, 0),
+        Err(Error::WrongScope)
+    ));
+}
+
+#[test]
+fn stale_checkpoint_cannot_roll_back_a_migrated_reader() -> Result<(), Error> {
+    let alice = writer(3);
+    let reader = Grant {
+        permission: Permission::Read,
+        ..writer(5)
+    };
+    let mut host = Replica::<Board>::open(VERSION, alice, 0)?;
+    let add = host.propose(Edit::Add {
+        slot: 31,
+        title: "Ship".into(),
+    })?;
+    commit(&mut host, alice.participant, alice, &add)?;
+    let stale = host.defer_snapshot(reader)?;
+    let finish = host.propose(Edit::Move {
+        slot: 31,
+        from: Lane::Todo,
+        to: Lane::Done,
+        expected_moves: 0,
+    })?;
+    commit(&mut host, alice.participant, alice, &finish)?;
+    let mut migrated = Replica::<Board>::open(VERSION, reader, host.revision())?;
+    migrated.recover_checked(
+        host.defer_snapshot(reader)?,
+        alice.participant,
+        alice,
+        reader,
+    )?;
+    assert_eq!(
+        migrated.recover_checked(stale, alice.participant, alice, reader),
+        Err(Error::InvalidRevision)
+    );
+    assert_eq!(migrated.revision(), host.revision());
+    assert_eq!(migrated.state()?, host.state()?);
+    assert_eq!(migrated.state()?.counts(), [0, 0, 1]);
+    Ok(())
+}
+
+#[test]
+fn full_board_counts_distinct_ids_with_identical_titles() -> Result<(), Error> {
+    let author = writer(3).participant;
+    let mut board = Board::default();
+    for slot in 0..SLOTS as u8 {
+        board = board.transition(
+            author,
+            &Edit::Add {
+                slot,
+                title: "x".repeat(TITLE_BYTES).into(),
+            },
+        )?;
+        if slot % 3 != 0 {
+            board = board.transition(
+                author,
+                &Edit::Move {
+                    slot,
+                    from: Lane::Todo,
+                    to: LANES[usize::from(slot % 3)],
+                    expected_moves: 0,
+                },
+            )?;
+        }
+    }
+    assert_eq!(board.counts(), [11, 11, 10]);
+    let mut ids: Vec<_> = LANES
+        .into_iter()
+        .flat_map(|lane| board.column(lane).map(|(id, _)| id))
+        .collect();
+    ids.sort_unstable();
+    assert_eq!(ids, (0..SLOTS).collect::<Vec<_>>());
+    Ok(())
 }
