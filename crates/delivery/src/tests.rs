@@ -242,6 +242,43 @@ fn outbound_retries_keep_sequence_and_do_not_clear_a_later_draft() {
 }
 
 #[test]
+fn reviewed_submission_rejects_divergent_front_or_tail_at_the_same_revision() {
+    let queue = |front: &[u8], tail: &[u8]| {
+        let (directory, path) = database();
+        let mut delivery = open(&path, true);
+        delivery.enqueue(1, ATTEMPT, front, false).unwrap();
+        delivery.enqueue(2, [42; 16], tail, false).unwrap();
+        (directory, delivery)
+    };
+    let (_original, mut delivery) = queue(MESSAGE, b"next");
+    let state = delivery.checkpoint().unwrap();
+    let digest = state.content_digest().unwrap();
+    for (_dir, mut other) in [queue(b"different", b"next"), queue(MESSAGE, b"different")] {
+        assert_eq!(other.checkpoint().unwrap().revision, state.revision);
+        assert!(matches!(
+            other.prepare_reviewed_front(state.revision, 1, ATTEMPT, digest),
+            Err(Error::SequenceConflict)
+        ));
+        let after = other.checkpoint().unwrap();
+        assert_eq!(after.revision, state.revision);
+        assert_eq!(after.submitted_through, 0);
+    }
+    for _ in 0..2 {
+        let current = delivery.checkpoint().unwrap();
+        let item = delivery
+            .prepare_reviewed_front(
+                current.revision,
+                1,
+                ATTEMPT,
+                current.content_digest().unwrap(),
+            )
+            .unwrap();
+        assert_eq!(item.body.as_bytes(), MESSAGE);
+    }
+    assert_eq!(delivery.checkpoint().unwrap().revision, state.revision + 1);
+}
+
+#[test]
 fn prepare_front_commits_once_and_reopens_with_the_original_item() {
     let (_directory, path) = database();
     let mut delivery = open(&path, true);

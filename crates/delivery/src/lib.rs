@@ -318,9 +318,36 @@ impl Delivery {
         expected_sequence: u64,
         expected_attempt: Attempt,
     ) -> Result<Outgoing, Error> {
+        self.prepare(expected_revision, expected_sequence, expected_attempt, None)
+    }
+
+    /// Bind submission to the full payload seen during a user review. Check
+    /// the same snapshot from which we take the body and commit intent.
+    pub fn prepare_reviewed_front(
+        &mut self,
+        revision: u64,
+        sequence: u64,
+        attempt: Attempt,
+        digest: [u8; 32],
+    ) -> Result<Outgoing, Error> {
+        self.prepare(revision, sequence, attempt, Some(digest))
+    }
+
+    fn prepare(
+        &mut self,
+        expected_revision: u64,
+        expected_sequence: u64,
+        expected_attempt: Attempt,
+        digest: Option<[u8; 32]>,
+    ) -> Result<Outgoing, Error> {
         self.update(|checkpoint| {
             checkpoint.require_revision(expected_revision)?;
             require_sequence(expected_sequence)?;
+            if let Some(expected) = digest
+                && checkpoint.content_digest()? != expected
+            {
+                return Err(Error::SequenceConflict);
+            }
             let front = checkpoint.pending.first().ok_or(Error::NotQueued)?;
             require_next(front.sequence, expected_sequence)?;
             if front.attempt != expected_attempt {

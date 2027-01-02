@@ -31,8 +31,12 @@ identity, or another conversation’s key. Use blocking workers for this API.
   Retain that request identity if the calling app needs to retry across its own
   restart. An expired receipt cannot confirm that an older attempt matched.
 - For one message in flight, review `checkpoint()` and its first pending item.
-  Pass that revision, sequence and attempt to
-  `prepare_front(expected_revision, expected_sequence, expected_attempt)`.
+  Native exchange calls `prepare_reviewed_front` with that revision,
+  sequence, attempt and `content_digest()` of the reviewed checkpoint.
+  This also rejects a different history at the same revision. Keep the
+  digest in memory for the review only. It cannot detect a rollback that
+  predates the review. The lower-level `prepare_front` checks only the
+  revision and item identifiers.
   It returns the original `Outgoing` only after submission intent is committed.
   The store checks the reviewed revision again when committing. An empty queue,
   a mismatched front or a stale revision (even after an unrelated write) fails

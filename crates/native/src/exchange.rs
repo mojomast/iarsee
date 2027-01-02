@@ -91,6 +91,7 @@ impl Progress {
 struct Review {
     binding: Binding,
     revision: u64,
+    digest: [u8; 32],
     front: Option<(u64, Attempt)>,
 }
 
@@ -106,6 +107,7 @@ impl Review {
         Ok(Self {
             binding: state.binding,
             revision: state.revision,
+            digest: state.content_digest().map_err(|_| STORE)?,
             front,
         })
     }
@@ -328,7 +330,7 @@ async fn transfer(
     let (mut store, item) = store
         .apply(move |db| match review.front {
             Some((sequence, attempt)) => db
-                .prepare_front(review.revision, sequence, attempt)
+                .prepare_reviewed_front(review.revision, sequence, attempt, review.digest)
                 .map(Some)
                 .map_err(|_| STALE.into()),
             None => review.check(db).map(|()| None),
@@ -419,6 +421,41 @@ mod tests {
                 .map_err(|reason| progress.borrow().failure(reason))
         });
         (task, peer, Observation(rx))
+    }
+
+    #[tokio::test]
+    async fn a_different_history_cannot_offer_text_even_with_identical_front_ids() {
+        let first = tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut original = open(&first);
+        original
+            .delivery
+            .enqueue(1, [5; 16], b"reviewed", false)
+            .unwrap();
+        let state = original.delivery.checkpoint().unwrap();
+        for send in [false, true] {
+            let second = tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+            let mut other = open(&second);
+            other
+                .delivery
+                .enqueue(1, [5; 16], b"changed", false)
+                .unwrap();
+            let review = Review::new(&state, send).unwrap();
+            assert_eq!(review.check(&other.delivery).unwrap_err(), STALE);
+            // Also exercise replacement after the pre-connection check.
+            let (local, mut peer) = duplex(8192);
+            let (progress, _) = watch::channel(Progress::default());
+            let (result, confirmed) = tokio::join!(
+                transfer(local, true, review, other, &progress),
+                confirm(&mut peer, false, BINDING.room)
+            );
+            confirmed.unwrap();
+            assert_eq!(result.unwrap_err(), STALE);
+            assert!(!progress.borrow().offered);
+            assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+            let after = open(&second).delivery.checkpoint().unwrap();
+            assert_eq!(after.revision, state.revision);
+            assert_eq!(after.submitted_through, 0);
+        }
     }
 
     #[test]
