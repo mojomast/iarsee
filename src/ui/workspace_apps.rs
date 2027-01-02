@@ -1,0 +1,523 @@
+//! Local editors for the selected workspace. App data stays in its launcher.
+use super::*;
+use iarsee_workspaces::{
+    AppReview, Application, Checklist, Launcher, Panel, PixelBoard, Revision, Surface, WorkspaceId,
+};
+
+const COLORS: [u32; PixelBoard::PALETTE_SIZE as usize] = [
+    0xf4f1e8, 0x242530, 0x686a78, 0xb8bdc8, 0x883c5c, 0xdf5252, 0xee8a42, 0xf2cc59, 0x2e694e,
+    0x57aa58, 0x86c89b, 0x26627a, 0x4b97d5, 0x564ca2, 0xab69c3, 0xe99fbb,
+];
+type Grid = [[u8; PixelBoard::SIDE]; PixelBoard::SIDE];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Target {
+    id: WorkspaceId,
+    revision: Revision,
+    app: Application,
+}
+
+impl Target {
+    fn enabled(launcher: &Launcher, app: Application) -> Option<Self> {
+        let allowed = launcher.entries().any(|entry| {
+            entry.panel == Panel::Application(app) && entry.review == Some(AppReview::Enabled)
+        });
+        allowed.then(|| Self {
+            id: launcher.manifest().id(),
+            revision: launcher.manifest().revision(),
+            app,
+        })
+    }
+
+    fn access(self, launcher: &mut Launcher) -> Option<Surface<'_>> {
+        if Self::enabled(launcher, self.app) != Some(self) {
+            return None;
+        }
+        launcher.launch(Panel::Application(self.app)).ok()
+    }
+}
+
+#[derive(Clone)]
+struct Item {
+    slot: usize,
+    label: String,
+    done: bool,
+}
+
+impl Item {
+    fn read_all(list: &Checklist) -> Vec<Self> {
+        (0..Checklist::SLOTS)
+            .filter_map(|slot| {
+                let (label, done) = list.item(slot)?;
+                Some(Self {
+                    slot,
+                    label: label.to_owned(),
+                    done,
+                })
+            })
+            .collect()
+    }
+
+    fn change(&self, list: &mut Checklist, remove: bool) {
+        // A queued click must not affect a replacement in the same slot.
+        if list.item(self.slot) == Some((self.label.as_str(), self.done)) {
+            let (label, checked) = if remove {
+                ("", false)
+            } else {
+                (self.label.as_str(), !self.done)
+            };
+            let _ = list.set_item(self.slot, label, checked);
+        }
+    }
+}
+
+fn add_item(list: &mut Checklist, text: &str) -> Result<(), &'static str> {
+    let label = text.trim();
+    if label.is_empty() || label.len() > Checklist::LABEL_BYTES || label.contains(char::is_control)
+    {
+        return Err("Enter one line of text, up to 64 UTF-8 bytes.");
+    }
+    let slot = (0..Checklist::SLOTS)
+        .find(|&i| list.item(i).is_none())
+        .ok_or("All 32 slots are full. Remove an item first.")?;
+    list.set_item(slot, label, false)
+        .ok_or("Could not add that item.")
+}
+
+// Rendering uses &self; refresh the visible snapshot only through guarded launcher access.
+enum Editor {
+    List {
+        draft: Entity<InputState>,
+        items: Vec<Item>,
+        warning: Option<&'static str>,
+    },
+    Board {
+        pixels: Grid,
+        brush: u8,
+    },
+}
+
+enum Control {
+    Show,
+    Hide,
+    Add,
+    Toggle(Item),
+    Remove(Item),
+    Brush(u8),
+    Paint(usize, usize),
+}
+
+pub(super) struct Apps {
+    expanded: Option<(Target, Editor)>,
+    drafts: HashMap<WorkspaceId, (Revision, Entity<InputState>)>,
+}
+
+impl Apps {
+    pub(super) fn new(_window: &mut Window, _cx: &mut Context<Iarsee>) -> Self {
+        Self {
+            expanded: None,
+            drafts: HashMap::new(),
+        }
+    }
+
+    fn show(
+        &mut self,
+        target: Target,
+        surface: Surface<'_>,
+        window: &mut Window,
+        cx: &mut Context<Iarsee>,
+    ) {
+        let editor = match surface {
+            Surface::Checklist(list) => {
+                // Separate entities also isolate editing history and selection between copies.
+                let draft = match self.drafts.get(&target.id) {
+                    Some((revision, field)) if *revision == target.revision => field.clone(),
+                    _ => {
+                        let field =
+                            cx.new(|cx| InputState::new(window, cx).placeholder("New item"));
+                        self.drafts
+                            .insert(target.id, (target.revision, field.clone()));
+                        field
+                    }
+                };
+                Editor::List {
+                    draft,
+                    items: Item::read_all(list),
+                    warning: None,
+                }
+            }
+            Surface::PixelBoard(board) => Editor::Board {
+                pixels: std::array::from_fn(|y| {
+                    std::array::from_fn(|x| board.pixel(x, y).unwrap_or_default())
+                }),
+                brush: 1,
+            },
+            _ => return,
+        };
+        self.expanded = Some((target, editor));
+    }
+
+    fn update(
+        &mut self,
+        launcher: &mut Launcher,
+        target: Target,
+        control: &Control,
+        window: &mut Window,
+        cx: &mut Context<Iarsee>,
+    ) {
+        let Some(surface) = target.access(launcher) else {
+            return;
+        };
+        if matches!(control, Control::Show) {
+            self.show(target, surface, window, cx);
+            return;
+        }
+        let Some((active, editor)) = &mut self.expanded else {
+            return;
+        };
+        if *active != target {
+            return;
+        }
+        if matches!(control, Control::Hide) {
+            self.expanded = None;
+            return;
+        }
+        match (surface, editor) {
+            (
+                Surface::Checklist(list),
+                Editor::List {
+                    draft,
+                    items,
+                    warning,
+                },
+            ) => {
+                *warning = None;
+                match control {
+                    Control::Add => {
+                        if let Err(message) = add_item(list, &draft.read(cx).value()) {
+                            *warning = Some(message);
+                            return;
+                        }
+                        draft.update(cx, |state, cx| {
+                            state.set_value("", window, cx);
+                            state.focus(window, cx);
+                        });
+                    }
+                    Control::Toggle(item) => item.change(list, false),
+                    Control::Remove(item) => item.change(list, true),
+                    _ => return,
+                }
+                *items = Item::read_all(list);
+            }
+            (Surface::PixelBoard(board), Editor::Board { pixels, brush }) => match *control {
+                Control::Brush(color) if color < PixelBoard::PALETTE_SIZE => *brush = color,
+                Control::Paint(x, y) => {
+                    if board.paint(x, y, *brush).is_some() {
+                        pixels[y][x] = *brush;
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+}
+
+impl Iarsee {
+    fn workspace_app_control(
+        &self,
+        target: Target,
+        id: impl Into<ElementId>,
+        control: Control,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        row()
+            .id(id)
+            .cursor_pointer()
+            .flex_none()
+            .on_click(cx.listener(move |this, _, window, cx| {
+                let Some(launcher) = this.workspace_manager.selected_launcher_mut() else {
+                    return;
+                };
+                this.workspace_apps
+                    .update(launcher, target, &control, window, cx);
+                cx.notify();
+            }))
+    }
+
+    fn workspace_app_button(
+        &self,
+        target: Target,
+        id: impl Into<ElementId>,
+        label: &'static str,
+        control: Control,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let t = &self.ws.theme;
+        let accent = t.accent;
+        self.workspace_app_control(target, id, control, cx)
+            .min_h(px(24.))
+            .px_2()
+            .py_1()
+            .rounded(px(2.))
+            .bg(rgb(t.raised))
+            .border_1()
+            .border_color(rgb(t.border))
+            .hover(move |s| s.border_color(rgb(accent)))
+            .child(tag(label, t.text))
+    }
+
+    pub(super) fn workspace_apps_panel(&self, cx: &Context<Self>) -> Div {
+        let Some(launcher) = self.workspace_manager.selected_launcher() else {
+            return div();
+        };
+        let mut controls = row()
+            .flex_wrap()
+            .gap_1()
+            .child(tag("OFFLINE", self.ws.theme.muted));
+        let mut content = None;
+        let mut available = false;
+        for (app, show, hide) in [
+            (Application::Checklist, "Open Checklist", "Hide Checklist"),
+            (
+                Application::PixelBoard,
+                "Open Pixel Board",
+                "Hide Pixel Board",
+            ),
+        ] {
+            let Some(target) = Target::enabled(launcher, app) else {
+                continue;
+            };
+            available = true;
+            let current = self
+                .workspace_apps
+                .expanded
+                .as_ref()
+                .filter(|(active, _)| *active == target);
+            let (label, control) = if let Some((_, editor)) = current {
+                content = Some(match editor {
+                    Editor::List {
+                        draft,
+                        items,
+                        warning,
+                    } => self.local_checklist(target, draft, items, *warning, cx),
+                    Editor::Board { pixels, brush } => {
+                        self.local_pixel_board(target, pixels, *brush, cx)
+                    }
+                });
+                (hide, Control::Hide)
+            } else {
+                (show, Control::Show)
+            };
+            controls = controls.child(self.workspace_app_button(target, show, label, control, cx));
+        }
+        if !available {
+            return div();
+        }
+        col().flex_none().gap_1().child(controls).children(content)
+    }
+
+    fn local_checklist(
+        &self,
+        target: Target,
+        draft: &Entity<InputState>,
+        items: &[Item],
+        warning: Option<&'static str>,
+        cx: &Context<Self>,
+    ) -> Div {
+        let t = &self.ws.theme;
+        let mut rows = col()
+            .id("workspace-items")
+            .max_h(px(156.))
+            .overflow_y_scroll()
+            .gap_1()
+            .p_1()
+            .bg(rgb(t.bg));
+        for item in items {
+            rows = rows.child(
+                row()
+                    .flex_none()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(tag(if item.done { "Done" } else { "Open" }, t.secondary))
+                            .child(div().text_size(px(12.)).child(item.label.clone())),
+                    )
+                    .child(self.workspace_app_button(
+                        target,
+                        ("workspace-toggle", item.slot),
+                        if item.done { "Reopen" } else { "Mark done" },
+                        Control::Toggle(item.clone()),
+                        cx,
+                    ))
+                    .child(self.workspace_app_button(
+                        target,
+                        ("workspace-remove", item.slot),
+                        "Remove",
+                        Control::Remove(item.clone()),
+                        cx,
+                    )),
+            );
+        }
+        col()
+            .flex_none()
+            .gap_1()
+            .child(
+                row()
+                    .gap_1()
+                    .child(self.panel_input(draft).flex_1().min_w_0())
+                    .child(self.workspace_app_button(
+                        target,
+                        "workspace-add",
+                        "Add item",
+                        Control::Add,
+                        cx,
+                    )),
+            )
+            .child(self.panel_note(format!(
+                "{} / {} items · {} bytes per label · local to this copy",
+                items.len(),
+                Checklist::SLOTS,
+                Checklist::LABEL_BYTES
+            )))
+            .children(warning.map(|text| tag(text, t.warning)))
+            .when(!items.is_empty(), |panel| panel.child(rows))
+    }
+
+    fn local_pixel_board(
+        &self,
+        target: Target,
+        pixels: &Grid,
+        brush: u8,
+        cx: &Context<Self>,
+    ) -> Div {
+        let t = &self.ws.theme;
+        let hover = t.accent;
+        let palette = col()
+            .flex_none()
+            .gap_1()
+            .child(tag("Palette", t.text))
+            .children(COLORS.chunks_exact(4).enumerate().map(|(y, colors)| {
+                row()
+                    .gap_1()
+                    .children(colors.iter().enumerate().map(|(x, &color)| {
+                        let i = y * 4 + x;
+                        self.workspace_app_control(
+                            target,
+                            ("workspace-brush", i),
+                            Control::Brush(i as u8),
+                            cx,
+                        )
+                        .size(px(21.))
+                        .p(px(2.))
+                        .border_1()
+                        .border_color(rgb(t.border))
+                        .bg(rgb(if usize::from(brush) == i {
+                            t.accent
+                        } else {
+                            t.bg
+                        }))
+                        .hover(move |s| s.border_color(rgb(hover)))
+                        .child(div().size_full().bg(rgb(color)))
+                    }))
+            }));
+        let grid = col()
+            .flex_none()
+            .gap(px(1.))
+            .p_1()
+            .bg(rgb(t.border))
+            .children(pixels.iter().enumerate().map(|(y, line)| {
+                row()
+                    .gap(px(1.))
+                    .children(line.iter().enumerate().map(|(x, &color)| {
+                        self.workspace_app_control(
+                            target,
+                            ("workspace-pixel", y * PixelBoard::SIDE + x),
+                            Control::Paint(x, y),
+                            cx,
+                        )
+                        .size(px(11.))
+                        .bg(rgb(COLORS
+                            .get(usize::from(color))
+                            .copied()
+                            .unwrap_or(COLORS[0])))
+                        .hover(move |s| s.border_1().border_color(rgb(hover)))
+                    }))
+            }));
+        col()
+            .flex_none()
+            .gap_1()
+            .child(self.panel_note("Choose a color, then click a pixel. The first swatch erases."))
+            .child(
+                row()
+                    .items_start()
+                    .flex_wrap()
+                    .gap_3()
+                    .child(palette)
+                    .child(grid),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iarsee_workspaces::{BundledTemplate, Template, Theme as SuggestedTheme};
+
+    #[test]
+    fn access_checks_the_app_decision_copy_and_revision_on_every_click() {
+        let mut launcher = Launcher::new(&BundledTemplate::CreativeStudio.template()).unwrap();
+        let app = Application::PixelBoard;
+        assert!(Target::enabled(&launcher, app).is_none());
+        launcher.review(app, AppReview::Enabled).unwrap();
+        assert!(Target::enabled(&launcher, Application::Checklist).is_none());
+        let target = Target::enabled(&launcher, app).unwrap();
+        let Some(Surface::PixelBoard(board)) = target.access(&mut launcher) else {
+            panic!()
+        };
+        board.paint(2, 3, 7).unwrap();
+
+        let mut other = launcher.duplicate().unwrap();
+        other.review(app, AppReview::Enabled).unwrap();
+        assert!(target.access(&mut other).is_none());
+        for decision in [AppReview::Declined, AppReview::Pending] {
+            launcher.review(app, decision).unwrap();
+            assert!(target.access(&mut launcher).is_none());
+        }
+        let mut draft = launcher.manifest().shared().clone();
+        draft.theme = SuggestedTheme::Terminal;
+        launcher
+            .update_shared(&Template::new(draft).unwrap())
+            .unwrap();
+        launcher.review(app, AppReview::Enabled).unwrap();
+        assert!(target.access(&mut launcher).is_none());
+        let current = Target::enabled(&launcher, app).unwrap();
+        let Some(Surface::PixelBoard(board)) = current.access(&mut launcher) else {
+            panic!()
+        };
+        assert_eq!(board.pixel(2, 3), Some(7));
+    }
+
+    #[test]
+    fn checklist_bounds_and_stale_slot_actions() {
+        let mut list = Checklist::default();
+        for invalid in ["  ", "a\nb", &"é".repeat(33)] {
+            assert!(add_item(&mut list, invalid).is_err());
+        }
+        add_item(&mut list, "  First  ").unwrap();
+        let old = Item::read_all(&list).remove(0);
+        old.change(&mut list, false);
+        assert_eq!(list.item(0), Some(("First", true)));
+        let checked = Item::read_all(&list).remove(0);
+        checked.change(&mut list, true);
+        assert!(list.item(0).is_none());
+        for _ in 0..Checklist::SLOTS {
+            add_item(&mut list, &"é".repeat(32)).unwrap();
+        }
+        old.change(&mut list, true);
+        assert!(add_item(&mut list, "Overflow").is_err());
+        assert_eq!(Item::read_all(&list).len(), Checklist::SLOTS);
+    }
+}
