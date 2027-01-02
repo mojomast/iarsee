@@ -20,6 +20,7 @@ pub(crate) use keys::bind_room_keys;
 mod view;
 
 const CHAT_PAGE: usize = 8;
+const CHAT_LIMIT: usize = 128;
 
 const PRESETS: [BundledTemplate; 4] = [
     BundledTemplate::Classic,
@@ -218,6 +219,41 @@ impl RoomLine {
         match self.source {
             LineSource::Local { delivery, .. } if delivery != Delivery::Delivered => Some(delivery),
             _ => None,
+        }
+    }
+}
+
+// Keep room for incoming chat even if the UI has not drained receipts yet.
+fn can_queue_line(lines: &VecDeque<RoomLine>) -> bool {
+    lines
+        .iter()
+        .filter(|line| line.unconfirmed().is_some())
+        .count()
+        < CHAT_LIMIT / 2
+}
+
+fn retain_line(lines: &mut VecDeque<RoomLine>, source: LineSource, text: String) {
+    if lines.len() == CHAT_LIMIT {
+        // Admission reserves at least half the transcript for ordinary history.
+        let oldest = lines
+            .iter()
+            .position(|line| line.unconfirmed().is_none())
+            .expect("room for confirmed or incoming lines");
+        lines.remove(oldest);
+    }
+    lines.push_back(RoomLine { source, text });
+}
+
+fn record_delivery(lines: &mut VecDeque<RoomLine>, id: u64, next: Delivery) {
+    for line in lines.iter_mut().rev() {
+        if let LineSource::Local {
+            id: line_id,
+            delivery,
+        } = &mut line.source
+            && *line_id == id
+        {
+            *delivery = (*delivery).max(next);
+            break;
         }
     }
 }
@@ -478,27 +514,6 @@ impl Rooms {
         self.clear_composer(window, cx);
     }
 
-    fn line(&mut self, source: LineSource, text: String) {
-        if self.lines.len() == 128 {
-            self.lines.pop_front();
-        }
-        self.lines.push_back(RoomLine { source, text });
-    }
-
-    fn delivery(&mut self, id: u64, next: Delivery) {
-        for line in self.lines.iter_mut().rev() {
-            if let LineSource::Local {
-                id: line_id,
-                delivery,
-            } = &mut line.source
-                && *line_id == id
-            {
-                *delivery = (*delivery).max(next);
-                break;
-            }
-        }
-    }
-
     fn name(&self, cx: &Context<Iarsee>) -> Result<String, String> {
         let name = self.name.read(cx).value().trim().to_owned();
         if name.is_empty() {
@@ -742,10 +757,14 @@ impl Rooms {
             (Action::Send, Stage::Chat(_)) if self.apps.tab.is_none() => {
                 let text = self.message.read(cx).value().trim().to_owned();
                 if !text.is_empty() {
+                    if !can_queue_line(&self.lines) {
+                        return Err("Waiting for device receipts. Your draft is still here. Try again after a receipt arrives.".into());
+                    }
                     let id = self.service.send(&text).map_err(|error| {
                         format!("Send failed. Your draft is still here. {error}")
                     })?;
-                    self.line(
+                    retain_line(
+                        &mut self.lines,
                         LineSource::Local {
                             id,
                             delivery: Delivery::Queued,
@@ -941,12 +960,14 @@ impl Iarsee {
                     }
                 }
                 (Event::Text(text), Stage::Chat(_)) => {
-                    rooms.line(LineSource::Peer, text);
+                    retain_line(&mut rooms.lines, LineSource::Peer, text);
                     rooms.unread = true;
                 }
-                (Event::Submitted(id), Stage::Chat(_)) => rooms.delivery(id, Delivery::Sent),
+                (Event::Submitted(id), Stage::Chat(_)) => {
+                    record_delivery(&mut rooms.lines, id, Delivery::Sent)
+                }
                 (Event::Acknowledged(id), Stage::Chat(_)) => {
-                    rooms.delivery(id, Delivery::Delivered)
+                    record_delivery(&mut rooms.lines, id, Delivery::Delivered)
                 }
                 (Event::Apps(snapshot), Stage::Chat(_)) => {
                     rooms.apps.apply(*snapshot, window, cx);
@@ -1012,8 +1033,42 @@ mod tests {
     use super::{
         Action, BundledTemplate, CHAT_PAGE, ChatReview, Delivery, EndReason, LineSource, PRESETS,
         Panel, PreviousChat, RoomLine, Sharing, Snapshot, Source, Stage, Tool, WorkspacePanel,
-        first_tool, review_start,
+        can_queue_line, first_tool, record_delivery, retain_line, review_start,
     };
+
+    #[test]
+    fn incoming_backlog_keeps_outgoing_text_until_receipt_or_interruption() {
+        let mut lines = std::collections::VecDeque::new();
+        for id in 1..=64 {
+            assert!(can_queue_line(&lines));
+            retain_line(
+                &mut lines,
+                LineSource::Local {
+                    id,
+                    delivery: Delivery::Queued,
+                },
+                id.to_string(),
+            );
+        }
+        assert!(!can_queue_line(&lines));
+        for n in 1..=128 {
+            retain_line(&mut lines, LineSource::Peer, format!("peer {n}"));
+        }
+        assert_eq!(lines.len(), 128);
+        assert_eq!(lines[0].text, "1");
+        assert_eq!(lines[64].text, "peer 65");
+        record_delivery(&mut lines, 1, Delivery::Delivered);
+        record_delivery(&mut lines, 1, Delivery::Sent);
+        assert!(can_queue_line(&lines));
+        record_delivery(&mut lines, 2, Delivery::Sent);
+        retain_line(&mut lines, LineSource::Peer, "peer 129".into());
+        let old = PreviousChat::capture(&mut lines, "", true).unwrap();
+        assert_eq!(old.lines[0].text.as_str(), "2");
+        assert!(old.lines[0].source == Source::LocalUnconfirmed);
+        assert!(old.lines[1].source == Source::LocalQueued);
+        assert_eq!(old.lines.last().unwrap().text.as_str(), "peer 129");
+        assert!(lines.is_empty());
+    }
 
     #[test]
     fn reconnect_separates_old_receipts_and_unsent_text_from_new_messages() {

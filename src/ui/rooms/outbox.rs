@@ -123,9 +123,17 @@ impl OfflineReview {
         match result {
             Ok(Reply::Preview(state)) => self.check(state.binding, pin),
             Ok(Reply::Loaded(loaded)) => self.check(loaded.state.binding, pin),
-            Ok(Reply::Queued(_) | Reply::Exchanged(_)) => true,
-            Err(_)
-            | Ok(Reply::RetryWrite(_) | Reply::Deleted | Reply::Created | Reply::Inspect(_)) => {
+            Ok(Reply::Queued(loaded)) => pin == Some(loaded.state.binding.local_pin),
+            Ok(Reply::Exchanged(_)) => true,
+            Ok(Reply::Changed(state)) => {
+                self.forget();
+                pin == Some(state.binding.local_pin)
+            }
+            Ok(Reply::RetryWrite(write)) => {
+                self.forget();
+                pin == Some(write.binding.local_pin)
+            }
+            Err(_) | Ok(Reply::Deleted | Reply::Created | Reply::Inspect(_)) => {
                 self.forget();
                 true
             }
@@ -236,33 +244,39 @@ pub(super) struct LocalWrite {
 }
 
 impl LocalWrite {
-    fn saved(&self, state: &Checkpoint) -> bool {
+    fn saved(&self, state: &Checkpoint) -> Option<OutboundStatus> {
+        if state.binding != self.binding {
+            return None;
+        }
+        state
+            .enqueue_status(self.sequence, self.attempt, self.text.as_bytes(), false)
+            .ok()
+    }
+
+    fn unchanged(&self, state: &Checkpoint) -> bool {
         state.binding == self.binding
-            && state.pending.iter().any(|item| {
-                item.sequence == self.sequence
-                    && item.attempt == self.attempt
-                    && item.body.as_bytes() == self.text.as_bytes()
-            })
+            && state.revision == self.revision
+            && state.next_sequence == self.sequence
     }
 
     fn retry(self) -> Reply {
         match store::open(self.binding.local_pin, self.binding, false)
             .and_then(|(queue, lease)| Loaded::read(queue, lease))
         {
+            Ok(loaded) if !self.unchanged(&loaded.state) && self.saved(&loaded.state).is_none() => {
+                Reply::Changed(Box::new(loaded.state))
+            }
             Ok(loaded) => self.commit(loaded),
             Err(_) => Reply::RetryWrite(self),
         }
     }
 
     fn commit(self, mut loaded: Box<Loaded>) -> Reply {
-        if self.saved(&loaded.state) {
+        if self.saved(&loaded.state).is_some() {
             loaded.send = false;
             return Reply::Queued(loaded);
         }
-        if loaded.state.binding != self.binding
-            || loaded.state.revision != self.revision
-            || loaded.state.next_sequence != self.sequence
-        {
+        if !self.unchanged(&loaded.state) {
             return Reply::RetryWrite(self);
         }
         let result = loaded
@@ -270,7 +284,7 @@ impl LocalWrite {
             .enqueue(self.sequence, self.attempt, self.text.as_bytes(), false);
         if matches!(result, Ok(OutboundStatus::Queued))
             && let Ok(state) = Loaded::snapshot(&loaded.queue)
-            && self.saved(&state)
+            && self.saved(&state) == Some(OutboundStatus::Queued)
         {
             loaded.state = state;
             loaded.send = false;
@@ -287,6 +301,7 @@ enum Reply {
     Preview(Box<Checkpoint>),
     Loaded(Box<Loaded>),
     Queued(Box<Loaded>),
+    Changed(Box<Checkpoint>),
     RetryWrite(LocalWrite),
     Deleted,
     Exchanged(Report),
@@ -348,6 +363,9 @@ enum State {
     Review(Binding),
     // In a room retain only the offline snapshot, never a writable queue or lease.
     Preview(Box<Checkpoint>, usize),
+    // A concurrent change invalidated the local save's reviewed revision.
+    // Expose only this newly authenticated queue, with no send or write path.
+    Changed(Box<Checkpoint>, usize),
     Ready(Box<Loaded>),
     RetryWrite(LocalWrite),
     Link(Box<Link>),
@@ -394,6 +412,11 @@ impl Screen {
             State::Create(_, None) => vec![b(Create)],
             State::Review(_) => vec![b(Reveal)],
             State::Preview(state, page) => history_order(*page, pages(state)),
+            State::Changed(state, page) => {
+                let mut order = history_order(*page, pages(state));
+                order.push(b(ForgetWrite));
+                order
+            }
             State::RetryWrite(_) => vec![b(RetryWrite), b(ForgetWrite)],
             State::Ready(loaded) => {
                 let mut order = Vec::new();
@@ -601,7 +624,9 @@ impl Rooms {
                 self.identity.offline_review = OfflineReview::Compared(binding);
                 self.open_checked(pin, binding);
             }
-            (Page(page), Some(State::Preview(state, current))) if page < pages(state) => {
+            (Page(page), Some(State::Preview(state, current) | State::Changed(state, current)))
+                if page < pages(state) =>
+            {
                 *current = page
             }
             (Page(page), Some(State::Ready(loaded))) if page < pages(&loaded.state) => {
@@ -626,7 +651,7 @@ impl Rooms {
                     store::delete(pin, binding, revision).map(|()| Reply::Deleted)
                 });
             }
-            (ForgetWrite, Some(State::RetryWrite(_))) => {
+            (ForgetWrite, Some(State::RetryWrite(_) | State::Changed(..))) => {
                 self.unconfirmed_save = None;
                 self.close_outbox(window, cx);
                 self.status = Some(
@@ -647,6 +672,11 @@ impl Rooms {
                 let text = Zeroizing::new(self.name.read(cx).value().to_string());
                 let mut attempt = [0; 16];
                 if op == QueueText {
+                    if self.unconfirmed_save.is_some() {
+                        return Err(
+                            "Resolve the previous local save before starting another.".into()
+                        );
+                    }
                     if text.trim().is_empty() || !iarsee_room_core::printable(&text, 4096) {
                         return Err("Queue 1–4096 UTF-8 bytes without control characters.".into());
                     }
@@ -793,33 +823,43 @@ impl Rooms {
                 self.show_outbox(State::Review(binding));
                 "Check both fingerprints before opening your outbox.".into()
             }
+            Ok(Reply::Changed(state)) => {
+                self.show_outbox(State::Changed(state, 0));
+                "Outbox changed. Retry stopped before writing. Review the queue and your in-memory copy.".into()
+            }
             Ok(Reply::Preview(state)) => {
                 self.show_outbox(State::Preview(state, 0));
                 "Open the outbox outside a room to queue or exchange messages.".into()
             }
-            Ok(Reply::Loaded(loaded)) => {
+            Ok(Reply::Loaded(loaded) | Reply::Queued(loaded)) => {
                 self.clear_setup(window, cx);
-                if let Some(write) = &self.unconfirmed_save
-                    && write.binding == loaded.state.binding && !write.saved(&loaded.state)
-                {
-                    self.identity.offline_review.forget();
-                    self.show_outbox(State::RetryWrite(write.clone()));
-                    "Needs attention · The previous local save is unconfirmed. Nothing was retried.".into()
-                } else {
-                    let confirmed = self.unconfirmed_save.take().is_some_and(|w| w.saved(&loaded.state));
-                    self.show_outbox(State::Ready(loaded));
-                    if confirmed {
-                        "Previous save confirmed · The original message is in the queue.".into()
-                    } else {
+                match &self.unconfirmed_save {
+                    None => {
+                        self.show_outbox(State::Ready(loaded));
                         "Offline · Opening the outbox sends nothing.".into()
                     }
+                    Some(write) => match write.saved(&loaded.state) {
+                        Some(status) => {
+                            self.unconfirmed_save = None;
+                            self.show_outbox(State::Ready(loaded));
+                            match status {
+                                OutboundStatus::Queued => "Queued locally · Nothing sent. The next exchange starts in receive-only mode.",
+                                OutboundStatus::Submitted => "Save confirmed · Delivery is unconfirmed. Review the original pending message.",
+                                OutboundStatus::Acknowledged => "Save confirmed · Delivered to the other device. No read receipt.",
+                            }.into()
+                        }
+                        None if write.unchanged(&loaded.state) => {
+                            self.identity.offline_review.forget();
+                            self.show_outbox(State::RetryWrite(write.clone()));
+                            "Needs attention · The previous local save is unconfirmed. Nothing was retried.".into()
+                        }
+                        None => {
+                            self.identity.offline_review.forget();
+                            self.show_outbox(State::Changed(Box::new(loaded.state), 0));
+                            "Needs attention · Outbox changed. Retry is blocked. Review the queue before forgetting the in-memory copy.".into()
+                        }
+                    }
                 }
-            }
-            Ok(Reply::Queued(loaded)) => {
-                self.unconfirmed_save = None;
-                self.clear_setup(window, cx);
-                self.show_outbox(State::Ready(loaded));
-                "Queued locally · Nothing sent. The next exchange starts in receive-only mode.".into()
             }
             Ok(Reply::RetryWrite(write)) => {
                 self.show_outbox(State::RetryWrite(write));
@@ -897,7 +937,7 @@ mod tests {
         // Cancellation before commit: retained text is available, no automatic save.
         let first = reopen();
         assert!(first.state.pending.is_empty());
-        assert!(!request.saved(&first.state));
+        assert!(request.saved(&first.state).is_none());
         // Lost completion after commit: the same retry only confirms the original.
         drop(request.clone().commit(first));
         let Reply::Queued(confirmed) = request.clone().commit(reopen()) else {
@@ -906,7 +946,10 @@ mod tests {
         assert!(!confirmed.send);
         assert_eq!(confirmed.state.revision, request.revision + 1);
         assert_eq!(confirmed.state.pending.len(), 1);
-        assert!(request.saved(&confirmed.state));
+        assert_eq!(
+            request.saved(&confirmed.state),
+            Some(super::OutboundStatus::Queued)
+        );
         drop(confirmed);
         for changed in [
             LocalWrite {
@@ -931,7 +974,27 @@ mod tests {
         ] {
             assert!(matches!(changed.commit(reopen()), Reply::RetryWrite(_)));
         }
-        assert_eq!(reopen().state.pending.len(), 1);
+        let mut other = reopen();
+        assert_eq!(other.state.pending.len(), 1);
+        other.queue.mark_submitted(1).unwrap();
+        assert_eq!(
+            request.saved(&other.queue.checkpoint().unwrap()),
+            Some(super::OutboundStatus::Submitted)
+        );
+        other.queue.acknowledge(1).unwrap();
+        drop(other);
+        let delivered = reopen().state;
+        assert_eq!(
+            request.saved(&delivered),
+            Some(super::OutboundStatus::Acknowledged)
+        );
+        let mismatch = LocalWrite {
+            attempt: [6; 16],
+            ..request.clone()
+        };
+        assert!(mismatch.saved(&delivered).is_none());
+        assert!(!mismatch.unchanged(&delivered));
+        assert!(delivered.pending.is_empty());
         fs::remove_dir_all(dir).unwrap();
     }
 

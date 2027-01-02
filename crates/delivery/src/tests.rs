@@ -477,6 +477,30 @@ fn bounded_outbox_and_receipts_never_turn_old_retries_into_new_messages() {
         delivery.acknowledge(sequence).unwrap();
     }
     assert_eq!(last, REPLAY_WINDOW as u64 + 1);
+    let snapshot = delivery.checkpoint().unwrap();
+    assert!(matches!(
+        snapshot.enqueue_status(1, ATTEMPT, MESSAGE, false),
+        Err(Error::ReplayExpired)
+    ));
+    assert!(matches!(
+        snapshot.enqueue_status(last, ATTEMPT, b"other text", false),
+        Err(Error::SequenceConflict)
+    ));
+    assert!(matches!(
+        snapshot.enqueue_status(last, ATTEMPT, MESSAGE, true),
+        Err(Error::SequenceConflict)
+    ));
+    assert!(matches!(
+        snapshot.enqueue_status(last + 1, ATTEMPT, MESSAGE, false),
+        Err(Error::NotQueued)
+    ));
+    assert_eq!(
+        snapshot
+            .enqueue_status(last, ATTEMPT, MESSAGE, false)
+            .unwrap(),
+        OutboundStatus::Acknowledged
+    );
+    assert_eq!(delivery.checkpoint().unwrap().revision, snapshot.revision);
     assert!(matches!(
         delivery.enqueue(1, ATTEMPT, MESSAGE, false),
         Err(Error::ReplayExpired)

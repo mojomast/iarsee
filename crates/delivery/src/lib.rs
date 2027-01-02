@@ -90,6 +90,22 @@ pub struct Checkpoint {
 }
 
 impl Checkpoint {
+    /// Inspect an earlier enqueue without writing. An expired receipt or a
+    /// conflicting attempt never proves that this particular body was saved.
+    pub fn enqueue_status(
+        &self,
+        sequence: u64,
+        attempt: Attempt,
+        body: &[u8],
+        clear_draft: bool,
+    ) -> Result<OutboundStatus, Error> {
+        require_sequence(sequence)?;
+        if sequence >= self.next_sequence {
+            return Err(Error::NotQueued);
+        }
+        enqueue_retry(self, sequence, attempt, &Body::new(body)?, clear_draft)
+    }
+
     fn empty(binding: Binding) -> Self {
         Self {
             revision: 0,
@@ -441,7 +457,13 @@ fn enqueue_retry(
         return Ok(OutboundStatus::Acknowledged);
     }
     let index = (sequence - checkpoint.acknowledged_through - 1) as usize;
-    let queued = &checkpoint.pending[index];
+    let queued = checkpoint
+        .pending
+        .get(index)
+        .ok_or(Error::InvalidCheckpoint)?;
+    if queued.sequence != sequence {
+        return Err(Error::InvalidCheckpoint);
+    }
     if queued.attempt != attempt || queued.cleared_draft != clear_draft || queued.body != *body {
         return Err(Error::SequenceConflict);
     }

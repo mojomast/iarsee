@@ -125,6 +125,18 @@ impl Iarsee {
                     p.child(note("These saved messages belong to a different peer.").text_color(rgb(t.warning)))
                 })
                 .child(history(state, *page, false)),
+            State::Changed(state, page) => panel
+                .child(devices(&state.binding))
+                .when_some(rooms.unconfirmed_save.as_ref(), |p, write| {
+                    if write.binding == state.binding {
+                        p.child(note("Unconfirmed local text · Copy it before forgetting if needed. Clipboard history may retain it."))
+                            .child(Label::new(write.text.to_string()).selectable(true))
+                    } else {
+                        p.child(note("The unconfirmed text belongs to another outbox. It stays hidden here. Forgetting permanently discards that in-memory copy."))
+                    }
+                })
+                .child(history(state, *page, false))
+                .child(button("Forget unsaved copy", ForgetWrite, false)),
             State::RetryWrite(write) => panel
                 .child(devices(&write.binding))
                 .child(note("Retry checks the original save and writes only if the outbox is unchanged. Closing keeps this copy in memory for this launch. Forgetting it cannot undo a completed save."))
