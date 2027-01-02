@@ -1,10 +1,14 @@
 //! Local browser and explicitly requested online marketplace.
+mod search;
+
 use super::*;
 use crate::plugins::packages::{self, CatalogEntry, MAPLE_KEY, marketplace};
 use std::{path::PathBuf, sync::Arc};
 
 pub(super) struct Catalog {
     folder: Entity<InputState>,
+    query: Entity<InputState>,
+    category: search::Category,
     key: Entity<InputState>,
     entries: Vec<CatalogEntry>,
     online_entries: Vec<marketplace::Entry>,
@@ -29,11 +33,22 @@ impl Catalog {
                 cx,
             )
         });
+        let query = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Name, ID, runtime, permission or fingerprint")
+        });
+        cx.subscribe(&query, |_, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        })
+        .detach();
         let key = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Full independently verified public key")
         });
         Self {
             folder,
+            query,
+            category: search::Category::default(),
             key,
             entries: Vec::new(),
             online_entries: Vec::new(),
@@ -51,6 +66,14 @@ impl Catalog {
             .then_some(self.selected)
             .flatten()
             .and_then(|index| self.online_entries.get(index))
+    }
+
+    fn selected_details(&self) -> Option<&CatalogEntry> {
+        if self.online {
+            self.selected_online().map(|entry| &entry.details)
+        } else {
+            self.entries.get(self.selected?)
+        }
     }
 }
 
@@ -201,16 +224,7 @@ impl Iarsee {
         if online.as_ref().is_some_and(|entry| !entry.can_install) {
             return;
         }
-        let Some(entry) = online
-            .as_ref()
-            .map(|entry| &entry.details)
-            .or_else(|| {
-                self.catalog
-                    .selected
-                    .and_then(|i| self.catalog.entries.get(i))
-            })
-            .cloned()
-        else {
+        let Some(entry) = self.catalog.selected_details().cloned() else {
             return;
         };
         let key = if let Some(key) = online.as_ref().and_then(|entry| entry.trusted_key.clone()) {
@@ -282,11 +296,7 @@ impl Iarsee {
                 .child(label)
         };
         let online = self.catalog.selected_online();
-        if let Some(entry) = online.map(|entry| &entry.details).or_else(|| {
-            self.catalog
-                .selected
-                .and_then(|i| self.catalog.entries.get(i))
-        }) {
+        if let Some(entry) = self.catalog.selected_details() {
             let sample = entry.id == "maple" && entry.publisher == MAPLE_KEY;
             let pinned = online.is_some_and(|entry| entry.trusted_key.is_some()) && !sample;
             let can_install = online.is_none_or(|entry| entry.can_install);
@@ -363,16 +373,53 @@ impl Iarsee {
                     .text_color(rgb(t.warning)),
             );
         }
-        let entries: Vec<_> = if self.catalog.online {
+        let browsing_online = self.catalog.online;
+        let entries: Vec<_> = if browsing_online {
             self.catalog
                 .online_entries
                 .iter()
                 .map(|entry| &entry.details)
+                .enumerate()
                 .collect()
         } else {
-            self.catalog.entries.iter().collect()
+            let mut filters = row().flex_none().flex_wrap().gap_1();
+            for (category, label) in search::Category::OPTIONS {
+                filters = filters.child(
+                    button(label, label)
+                        .when(self.catalog.category == category, |s| {
+                            s.bg(rgb(t.accent)).text_color(rgb(t.bg))
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.catalog.category = category;
+                            cx.notify();
+                        })),
+                );
+            }
+            panel = panel
+                .child(self.catalog_field("Search local packages", &self.catalog.query))
+                .child(filters);
+            let local = &self.catalog.entries;
+            match search::local_indices(
+                local,
+                &self.catalog.query.read(cx).value(),
+                self.catalog.category,
+            ) {
+                Ok(indices) => {
+                    if indices.is_empty() && !local.is_empty() {
+                        panel =
+                            panel.child(self.catalog_note(
+                                "No local matches. Try another search or select All.",
+                            ));
+                    }
+                    indices.into_iter().map(|i| (i, &local[i])).collect()
+                }
+                Err(message) => {
+                    panel = panel.child(self.catalog_note(message).text_color(rgb(t.warning)));
+                    Vec::new()
+                }
+            }
         };
-        for (index, entry) in entries.into_iter().enumerate() {
+        for (index, entry) in entries {
             panel = panel.child(
                 row()
                     .id(("catalog-entry", index))
@@ -384,7 +431,7 @@ impl Iarsee {
                     .hover(move |s| s.border_color(rgb(t.accent)))
                     .bg(rgb(t.bg))
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        if this.catalog.busy {
+                        if this.catalog.busy || this.catalog.online != browsing_online {
                             return;
                         }
                         this.catalog
