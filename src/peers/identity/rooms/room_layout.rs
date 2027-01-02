@@ -9,9 +9,10 @@ const TAG: &[u8; 32] = b"iarsee-native-layout-store-key-1";
 const EMPTY: &[u8] = b"IRPL\x01\x00";
 const PRESENT: &[u8] = b"IRPL\x01\x01";
 const INVALID: &str = "The protected layout could not be verified. No replacement was made.";
-const UNAVAILABLE: &str = "The system vault is unavailable for the protected layout.";
+const UNAVAILABLE: &str = "The layout is busy or its system vault is unavailable.";
+const INTERRUPTED: &str = "Layout setup appears incomplete. Existing files and credentials were preserved. Replacement is blocked.";
 const CHANGED: &str = "The protected layout changed. Load it again before saving.";
-const UNCERTAIN: &str = "Could not confirm the layout save. Load it again before retrying.";
+const UNCERTAIN: &str = "The storage operation may have completed.";
 
 enum Request {
     Load,
@@ -118,6 +119,7 @@ fn operate(
             let layout = decode(&Zeroizing::new(bytes))?;
             (Some(store), revision, layout)
         }
+        (None, _, Some(_)) => return Err(INTERRUPTED.into()),
         _ => return Err(INVALID.into()),
     };
     let Request::Save(expected, layout) = request else {
@@ -154,10 +156,8 @@ fn operate(
         })?;
     drop(store);
     if revision == 0 {
-        if file_len(&path)?.is_some()
-            || has_sidecars(directory, FILE)?
-            || has_sidecars(directory, PENDING)?
-            || !matches!(file_len(&staging)?, Some(1..))
+        if checked_len(directory).map_err(|_| UNCERTAIN)?.is_some()
+            || !matches!(file_len(&staging).map_err(|_| UNCERTAIN)?, Some(1..))
         {
             return Err(UNCERTAIN.into());
         }
@@ -165,6 +165,24 @@ fn operate(
         sync_directory(directory).map_err(|_| UNCERTAIN)?;
     }
     Ok((next, layout))
+}
+
+// The disposable probe must supply its own profile. Never resolve the
+// application data directory or select the user's vault credentials there.
+#[cfg(all(test, any(windows, target_os = "macos", target_os = "linux")))]
+pub(super) fn probe(
+    vault: &impl Vault,
+    p: &Profile,
+    save: Option<(u64, Option<PersonalLayout>)>,
+) -> Result<(u64, Option<PersonalLayout>), String> {
+    operate(
+        vault,
+        p,
+        match save {
+            Some((revision, layout)) => Request::Save(revision, layout),
+            None => Request::Load,
+        },
+    )
 }
 
 #[cfg(test)]
@@ -322,12 +340,14 @@ mod tests {
         let vault = FakeVault::default();
         let staging = p.directory.join(PENDING);
         fs::write(&staging, b"unrecognized").unwrap();
+        assert_eq!(operate(&vault, &p, Load).unwrap_err(), INTERRUPTED);
         blocked(&vault, &p);
         assert!(matches!(vault.load(&p), Err(IdentityError::Missing)));
         assert_eq!(fs::read(&staging).unwrap(), b"unrecognized");
         fs::write(&staging, []).unwrap();
         let key = tagged_entry(TAG).unwrap();
         vault.save_new(&p, &key).unwrap();
+        assert_eq!(operate(&vault, &p, Load).unwrap_err(), INTERRUPTED);
         blocked(&vault, &p);
         let record = encode(Some(PersonalLayout::default())).unwrap();
         open_with_key(&staging, &key)

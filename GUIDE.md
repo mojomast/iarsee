@@ -190,8 +190,11 @@ discards live chat and the current draft.
 **Reset this launch only** restores Classic and default window positions
 without changing the saved layout. After applying a layout, this button is
 also available on the Rooms home screen without reading the vault again.
-Check which displays are connected before
-opening a window that could show shared content.
+Check which displays are connected before opening a window that could show
+shared content. If vault access was denied before a key was created, reopen
+the layout and review a fresh save. An interrupted first save can leave a
+key or partially written data behind. iarsee preserves them and blocks
+replacement; automatic recovery of that slot is unavailable.
 
 The layout contains one preset and up to two rectangles. It excludes room
 history, participant information, app data and permissions. It is separate

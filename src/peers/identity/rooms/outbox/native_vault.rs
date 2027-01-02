@@ -1,8 +1,10 @@
 //! Operator-only native vault probe. Never resolve the application data directory.
+use super::super::room_layout;
 use super::super::tests::TestDirectory;
 use super::tests::{SESSION, TEXT};
 use super::*;
 use iarsee_delivery::transcript::{self, Line, Source};
+use iarsee_workspaces::{BundledTemplate, PersonalLayout, WindowRect};
 use std::{cell::OnceCell, env, fs::TryLockError, io::Write, process::Command};
 
 const OPT_IN: &str = "IARSEE_TEST_OUTBOX_VAULT";
@@ -12,8 +14,19 @@ const SERVICE: &str = "com.mojomast.iarsee.test.outbox.v1";
 const DRAFT: &[u8] = b"disposable unsent draft";
 const CHAT: &str = "disposable received line";
 
-fn profiles(directory: &Path) -> [Profile; 3] {
-    ["outbox", "draft", "chat"].map(|kind| {
+const LAYOUT: PersonalLayout = PersonalLayout {
+    preset: BundledTemplate::Friends,
+    board: Some(WindowRect {
+        x: -525,
+        y: 37,
+        width: 500,
+        height: 620,
+    }),
+    checklist: None,
+};
+
+fn profiles(directory: &Path) -> [Profile; 4] {
+    ["outbox", "draft", "chat", "layout"].map(|kind| {
         let mut p = Profile::open(directory).unwrap();
         p.service = SERVICE;
         p.account.push_str(&format!(".probe-{kind}"));
@@ -162,12 +175,12 @@ fn check_child(phase: &str) {
     assert!(id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()));
     let directory = env::temp_dir().join(name);
     assert!(fs::symlink_metadata(&directory).unwrap().is_dir());
-    let [outbox, draft, chat] = profiles(&directory);
+    let [outbox, draft, chat, layout] = profiles(&directory);
     // Children only read completed stores. Never resume staging or provision.
     assert_eq!(file_len(&directory.join(TEMP)).unwrap(), None);
     assert_eq!(file_len(&directory.join(MARKER)).unwrap(), Some(0));
     if phase == "cleaned" {
-        for profile in [&outbox, &draft, &chat] {
+        for profile in [&outbox, &draft, &chat, &layout] {
             assert_missing(profile);
         }
         return;
@@ -209,7 +222,7 @@ fn check_child(phase: &str) {
                 assert_eq!((item.sequence, item.attempt), (1, [7; 16]));
                 assert!(item.body.as_bytes() == TEXT);
             }
-            "deleted" => assert_eq!(slot.inspect().unwrap_err(), MISSING),
+            "deleted" | "cleared" => assert_eq!(slot.inspect().unwrap_err(), MISSING),
             _ => panic!("unknown probe phase"),
         })
         .unwrap();
@@ -225,6 +238,18 @@ fn check_child(phase: &str) {
         let draft = Delivery::open(read(&draft, "draft.sqlite3"), SESSION, false).unwrap();
         assert!(draft.checkpoint().unwrap().draft.unwrap().as_bytes() == DRAFT);
         assert!(transcript::read(read(&chat, "chat.sqlite3"), SESSION).unwrap() == lines());
+        let current = vault::Native
+            .with_profile(&layout, || room_layout::probe(&ChildVault, &layout, None))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            current,
+            if phase == "cleared" {
+                (2, None)
+            } else {
+                (1, Some(LAYOUT))
+            }
+        );
     }
 }
 
@@ -243,10 +268,11 @@ fn disposable_outbox() {
 
     let dir = TestDirectory::new();
     let directory = dir.profile().directory;
-    let [outbox, draft, chat] = profiles(&directory);
+    let [outbox, draft, chat, layout] = profiles(&directory);
     let mut queue = Disposable::new(&outbox);
     let mut draft_key = Disposable::new(&draft);
     let mut chat_key = Disposable::new(&chat);
+    let mut layout_key = Disposable::new(&layout);
     let slot = Slot {
         vault: &queue,
         profile: &outbox,
@@ -278,7 +304,12 @@ fn disposable_outbox() {
         b"iarsee-native-chat-store-key-v01",
     );
     transcript::create(store, SESSION, &lines()).unwrap();
-    let keys = [&queue, &draft_key, &chat_key].map(|key| key.attempted.get().unwrap());
+    let write_layout = |revision, value| {
+        layout_key.locked(|| room_layout::probe(&layout_key, &layout, Some((revision, value))))
+    };
+    assert_eq!(write_layout(0, Some(LAYOUT)).unwrap(), (1, Some(LAYOUT)));
+    assert!(write_layout(0, None).is_err());
+    let keys = [&queue, &draft_key, &chat_key, &layout_key].map(|key| key.attempted.get().unwrap());
     for (i, key) in keys.iter().enumerate() {
         assert!(keys[..i].iter().all(|other| other[..32] != key[..32]));
     }
@@ -292,7 +323,7 @@ fn disposable_outbox() {
         let file = file.unwrap();
         assert!(file.file_type().unwrap().is_file());
         let bytes = fs::read(file.path()).unwrap();
-        for secret in [TEXT, DRAFT, CHAT.as_bytes()]
+        for secret in [TEXT, DRAFT, CHAT.as_bytes(), &LAYOUT.encode()]
             .into_iter()
             .chain(keys.map(|k| &k[..32]))
         {
@@ -311,9 +342,12 @@ fn disposable_outbox() {
     check_in_fresh_process(&directory, "restart", revision);
     queue.locked(|| slot.delete(SESSION, revision)).unwrap();
     check_in_fresh_process(&directory, "deleted", revision);
+    assert_eq!(write_layout(1, None).unwrap(), (2, None));
+    check_in_fresh_process(&directory, "cleared", revision);
     queue.cleanup().unwrap();
     draft_key.cleanup().unwrap();
     chat_key.cleanup().unwrap();
+    layout_key.cleanup().unwrap();
     check_in_fresh_process(&directory, "cleaned", revision);
 
     // TestDirectory's fallback cleanup ignores errors. Require removal on success.
@@ -323,5 +357,5 @@ fn disposable_outbox() {
         fs::symlink_metadata(&directory),
         Err(error) if error.kind() == ErrorKind::NotFound
     ));
-    eprintln!("IARSEE_OUTBOX_PROBE_COMPLETE_V1");
+    eprintln!("IARSEE_OUTBOX_PROBE_COMPLETE_V2");
 }
