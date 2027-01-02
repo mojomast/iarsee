@@ -82,8 +82,14 @@ const MAX_WIRE: usize = 510;
 const MAX_ALIAS_DEPTH: usize = 16;
 pub(crate) fn reject_invitation(input: &str) -> Result<(), String> {
     let lower = input.to_ascii_lowercase();
-    if lower.contains("iarsee-room-v1.") || lower.contains("iarsee-device-v1.") {
-        Err("Keep native invitations and device cards out of IRC. Open /rooms.".into())
+    if lower.contains("iarsee-room-v1.")
+        || lower.contains("iarsee-device-v1.")
+        || lower.contains("iarsee-outbox-v1.")
+    {
+        Err(
+            "Keep native invitations, outbox codes and device cards out of IRC. Open /rooms."
+                .into(),
+        )
     } else if lower.contains("iarsee-peer-v1.") {
         Err("Keep peer invitations out of IRC. Open /peers to join privately.".into())
     } else {
@@ -465,6 +471,7 @@ mod tests {
         for input in [
             "IARSEE-ROOM-V1.example",
             "/msg nick iarsee-device-v1.example",
+            "/msg nick IARSEE-OUTBOX-V1.example",
         ] {
             assert!(p(input).unwrap_err().contains("/rooms"));
         }

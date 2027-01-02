@@ -3925,6 +3925,7 @@ dependencies = [
 name = "iarsee-native"
 version = "0.2.0"
 dependencies = [
+ "iarsee-delivery",
  "iarsee-direct",
  "iarsee-room-apps",
  "iarsee-room-core",

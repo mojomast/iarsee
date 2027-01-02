@@ -14,6 +14,7 @@ use zeroize::Zeroizing;
 mod apps;
 mod identity;
 mod keys;
+mod outbox;
 pub(crate) use keys::bind_room_keys;
 mod view;
 
@@ -48,6 +49,7 @@ pub(super) enum Action {
     RestoreIdentity,
     SaveDraft,
     SaveChat,
+    Outbox(outbox::Op),
     Recover(Slot),
     RevealCopy,
     ChatPage(usize),
@@ -228,6 +230,8 @@ impl PreviousChat {
 
 pub(super) struct Rooms {
     service: Service,
+    runtime: tokio::runtime::Handle,
+    outbox: Option<Box<outbox::Screen>>,
     identity: identity::Identity,
     binding: Option<Binding>,
     retry_peer: Option<String>,
@@ -288,6 +292,7 @@ impl Rooms {
                 && matches!(this.rooms.stage, Stage::Chat(_))
                 && this.rooms.apps.tab.is_none()
                 && this.rooms.previous_view().is_none()
+                && this.rooms.outbox.is_none()
             {
                 this.room_action(Action::Send, window, cx);
             }
@@ -295,6 +300,8 @@ impl Rooms {
         .detach();
         let rooms = Self {
             service: Service::new(runtime),
+            runtime: runtime.clone(),
+            outbox: None,
             identity: identity::Identity::new(runtime),
             binding: None,
             retry_peer: None,
@@ -346,6 +353,7 @@ impl Rooms {
     }
 
     pub(super) fn hide(&mut self, window: &mut Window, cx: &mut Context<Iarsee>) {
+        self.close_outbox(window, cx);
         self.identity.discard_result();
         self.keyboard = None;
         self.back_to_interruption(window, cx);
@@ -368,6 +376,7 @@ impl Rooms {
     }
 
     fn reset(&mut self, window: &mut Window, cx: &mut Context<Iarsee>) {
+        self.outbox = None;
         self.identity.discard_result();
         self.binding = None;
         self.retry_peer = None;
@@ -462,6 +471,9 @@ impl Rooms {
                 _ => {}
             }
             return Ok(());
+        }
+        if self.outbox.is_some() || matches!(action, Action::Outbox(_)) {
+            return self.outbox_action(action, window, cx);
         }
         match (action, &self.stage) {
             (
@@ -712,6 +724,7 @@ impl Iarsee {
             || matches!(
                 action,
                 Action::ChatPage(_)
+                    | Action::Outbox(_)
                     | Action::DeleteCopy
                     | Action::Cancel
                     | Action::ReviewUnconfirmed
@@ -738,6 +751,14 @@ impl Iarsee {
             .identity
             .poll(&mut rooms.service, &mut rooms.status, current);
         let mut changed = stored;
+        if rooms.poll_outbox(visible, window, cx) {
+            self.dialog_scroll = ScrollHandle::default();
+            rooms.keyboard = None;
+            if visible {
+                window.focus(&self.panel_focus, cx);
+            }
+            changed = true;
+        }
         // Retire expired setup controls even when no network event arrives.
         // Keep the original binding in Rooms for offline review and saving.
         if matches!(rooms.stage, Stage::Disconnected { .. })
@@ -813,6 +834,7 @@ impl Iarsee {
                         reviewing: false,
                     };
                     rooms.status = None;
+                    rooms.close_outbox(window, cx);
                     rooms.keyboard = None;
                     rooms.apps.reset(window, cx);
                     rooms.sharing = Sharing::Off;

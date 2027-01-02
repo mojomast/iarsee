@@ -116,6 +116,9 @@ impl Rooms {
     pub(super) fn focus_order(&self) -> Vec<Target> {
         use super::Action::*;
         use Target::{Button, Input};
+        if let Some(screen) = &self.outbox {
+            return screen.order();
+        }
         if let Some((previous, page)) = self.previous_view() {
             let mut order = chat_pages(previous.lines.len(), page);
             order.push(Button(Cancel));
@@ -148,6 +151,7 @@ impl Rooms {
                     ];
                     if self.identity.saved(&self.service) {
                         order.extend([Button(Recover(Slot::Draft)), Button(Recover(Slot::Chat))]);
+                        order.push(Button(Outbox(outbox::Op::Open)));
                     }
                     order
                 }
@@ -203,6 +207,7 @@ impl Rooms {
                     order.extend([Input(Field::Message), Button(Send)]);
                     if self.identity.saved(&self.service) {
                         order.extend([Button(SaveDraft), Button(SaveChat)]);
+                        order.push(Button(Outbox(outbox::Op::Setup)));
                     }
                 }
                 order.push(Button(Leave));
@@ -272,6 +277,11 @@ impl Iarsee {
         if let Target::Button(action) = target {
             use super::Action::*;
             let y = match action {
+                Outbox(op) => Some(if op.at_top() {
+                    px(0.)
+                } else {
+                    -self.dialog_scroll.max_offset().y
+                }),
                 Cancel
                     if self.rooms.retry_peer.is_some()
                         && matches!(self.rooms.stage, Stage::Create | Stage::Join) =>

@@ -29,6 +29,9 @@ impl Iarsee {
             .child(tag("RECONNECT · SAME TWO DEVICES", t.accent))
             .child(note("Compare fingerprints again. A fresh chat starts with no app access. The interrupted chat and draft stay read-only; nothing is resent."))
             .when(rooms.previous.is_some(), |panel| panel.child(note("Reconnecting replaces the chat and draft currently under Previous chat.").text_color(rgb(t.warning)))));
+        if let Some(screen) = &rooms.outbox {
+            return self.outbox_panel(panel, screen, cx);
+        }
         if let Some((previous, page)) = rooms.previous_view() {
             return panel
                 .child(tag("PREVIOUS CHAT · READ ONLY", t.accent))
@@ -103,7 +106,8 @@ impl Iarsee {
                                 .child(button("Restore identity", Action::RestoreIdentity, false))
                                 .when(rooms.identity.saved(&rooms.service), |row| row
                                     .child(button("Recover draft", Action::Recover(Slot::Draft), false))
-                                    .child(button("Review saved chat", Action::Recover(Slot::Chat), false))),
+                                    .child(button("Review saved chat", Action::Recover(Slot::Chat), false))
+                                    .child(button("Open protected outbox", Action::Outbox(outbox::Op::Open), false))),
                         )),
                 ),
             Stage::Create => panel
@@ -226,7 +230,7 @@ impl Iarsee {
         }
     }
 
-    fn original_devices(&self, binding: &Binding) -> Div {
+    pub(super) fn original_devices(&self, binding: &Binding) -> Div {
         let t = &self.ws.theme;
         col()
             .flex_none()
@@ -280,7 +284,12 @@ impl Iarsee {
             ))
             .child(self.room_button("Send", Action::Send, true, cx))
             .when(self.rooms.identity.saved(&self.rooms.service), |panel| {
-                panel.child(self.copy_buttons(cx))
+                panel.child(self.copy_buttons(cx)).child(self.room_button(
+                    "Set up protected outbox",
+                    Action::Outbox(outbox::Op::Setup),
+                    false,
+                    cx,
+                ))
             })
     }
 
@@ -339,6 +348,11 @@ impl Iarsee {
     }
 
     pub(in crate::ui) fn room_footer(&self, cx: &Context<Self>) -> AnyElement {
+        if let Some(screen) = &self.rooms.outbox {
+            return self
+                .room_button(screen.cancel_label(), Action::Cancel, false, cx)
+                .into_any_element();
+        }
         if self.rooms.previous_view().is_some() {
             return self
                 .room_button("Back to current chat", Action::Cancel, false, cx)
@@ -370,6 +384,13 @@ impl Iarsee {
     }
 
     pub(in crate::ui) fn room_close_label(&self) -> &'static str {
+        if self.rooms.outbox.is_some() {
+            return if matches!(self.rooms.stage, Stage::Chat(_)) {
+                "Hide room"
+            } else {
+                "Close outbox"
+            };
+        }
         match self.rooms.stage {
             Stage::Chat(_) | Stage::Disconnected { .. } => "Hide room",
             Stage::Home if self.rooms.identity.busy().is_some() => "Stop waiting & close",
