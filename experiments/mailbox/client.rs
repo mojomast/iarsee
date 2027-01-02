@@ -34,6 +34,36 @@ pub struct Health {
 /// No acknowledgement can be constructed from an ID or a head alone.
 pub struct Pending<'a>(Envelope, Client<'a>);
 
+/// An authenticated peek, including an empty result. Only `Client::observe`
+/// can construct this evidence. A failed request never yields an empty view.
+#[must_use]
+pub struct QueueView<'a>(Option<Pending<'a>>);
+
+impl<'a> QueueView<'a> {
+    pub fn into_pending(self) -> Option<Pending<'a>> {
+        self.0
+    }
+
+    /// Consume a fresh observation on the host's serialized storage worker.
+    /// A disappeared envelope can still have an authenticated staged receipt.
+    /// Promoting it never proves an ACK arrived or authorizes a new one.
+    pub fn recover(
+        self,
+        path: &Path,
+        key: &[u8; 32],
+        sender: &Pin,
+        recipient: &Pin,
+    ) -> Result<Option<Acknowledgement<'a>>, Failure> {
+        match self.0 {
+            Some(head) => head.recover(path, key, sender, recipient),
+            None => match receipt::reconcile(path, key, sender, recipient, None)? {
+                None => Ok(None),
+                Some(_) => Err(Failure::Conflict),
+            },
+        }
+    }
+}
+
 /// Single-use, volatile sender. The host independently verifies that both
 /// MLS pins and TLS cards belong to the intended directed service.
 pub struct Sender(mls::Device);
@@ -254,8 +284,13 @@ impl<'a> Client<'a> {
     }
 
     pub async fn peek(&self, invite: &str) -> Result<Option<Pending<'a>>, &'static str> {
+        Ok(self.observe(invite).await?.into_pending())
+    }
+
+    /// Use this instead of `peek` to retain evidence of a verified empty queue.
+    pub async fn observe(&self, invite: &str) -> Result<QueueView<'a>, &'static str> {
         let wire = head(call(self.device, self.service, invite, Request::Peek).await?)?;
-        Ok(wire.map(|wire| Pending(wire, *self)))
+        Ok(QueueView(wire.map(|wire| Pending(wire, *self))))
     }
 }
 
