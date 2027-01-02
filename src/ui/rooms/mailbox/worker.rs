@@ -44,7 +44,7 @@ pub trait Host: Send + 'static {
     fn advance(&mut self, profile: &Profile, expected: u64, committed: u64) -> bool;
     /// Consume one unused, operation-specific invitation. Never recycle one,
     /// including across process restarts, timeout or cancellation.
-    fn take_invitation(&mut self, call: Call) -> Option<Text>;
+    fn take_invitation(&mut self, call: Call) -> Option<handoff::Invitation>;
     /// Independently verified recipient publication and agreed delivery ID.
     fn take_package(&mut self) -> Option<(u64, Vec<u8>)>;
     /// Hand the public package to local host storage only.
@@ -307,22 +307,22 @@ impl Worker {
         Ok(scope)
     }
 
-    fn invitation(&mut self, call: Call, cancel: &Receiver<()>) -> ResultOf<Text> {
+    fn invitation(&mut self, call: Call, cancel: &Receiver<()>) -> ResultOf<handoff::Invitation> {
         active(cancel)?;
         if self.used.len() >= 4096 {
             return Err(Event::Unavailable);
         }
         let invite = self.host.take_invitation(call).ok_or(Event::MissingInput)?;
-        if invite.is_empty() || invite.len() > 32768 {
+        if invite.text.is_empty() || invite.text.len() > 32768 {
             return Err(Event::MissingInput);
         }
-        let token = hash(invite.as_bytes());
+        let token = hash(invite.text.as_bytes());
         if self.used.contains(&token) {
             return Err(Event::MissingInput);
         }
         self.used.push(token);
-        // transport::call inspects this invitation's current loopback address,
-        // expiry, service AND guest TLS pins before joining. Never cache a port.
+        // Keep the reviewed address separate from the token. Transport
+        // rechecks the exact socket, expiry and both pins before connecting.
         Ok(invite)
     }
 
@@ -452,12 +452,13 @@ impl Worker {
                     if id == current =>
                 {
                     let invite = self.invitation(*call, &job.cancel)?;
-                    once(rt, &job.cancel, ep.put(&invite))?;
+                    once(rt, &job.cancel, ep.put_at(&invite.text, invite.address))?;
                     return Ok(Outcome::Send(Outgoing::Pending));
                 }
                 (Call::PeekAndAccept, State::Published) => {
                     let invite = self.invitation(*call, &job.cancel)?;
-                    return once(rt, &job.cancel, ep.receive(&invite)).map(Outcome::Receive);
+                    return once(rt, &job.cancel, ep.receive_at(&invite.text, invite.address))
+                        .map(Outcome::Receive);
                 }
                 _ => return Err(Event::Changed),
             },
@@ -554,7 +555,12 @@ impl Worker {
         let preview = self.snapshot(ep, Outgoing::Uncertain, Some(Receive::AckPending(id)))?;
         let scope = preview.scope;
         let invite = self.invitation(Call::RecoverHead(id), &job.cancel)?;
-        let Some(authority) = once(rt, &job.cancel, ep.prepare_ack(&invite))? else {
+        let Some(authority) = once(
+            rt,
+            &job.cancel,
+            ep.prepare_ack_at(&invite.text, invite.address),
+        )?
+        else {
             self.current = Some(Grant::Manage(scope));
             return Ok(Some(Event::Loaded(Box::new(Snapshot {
                 contents: match preview.contents {
@@ -597,7 +603,11 @@ impl Worker {
             )
             .map_err(local)?;
             let invite = self.invitation(Call::SendAck(id), &send.cancel)?;
-            once(rt, &send.cancel, authority.send(&invite))
+            once(
+                rt,
+                &send.cancel,
+                authority.send_at(&invite.text, invite.address),
+            )
         })()
         .and_then(|()| {
             self.reconcile(ep)?;
@@ -644,7 +654,7 @@ mod tests {
             self.revision = new;
             true
         }
-        fn take_invitation(&mut self, _: Call) -> Option<Text> {
+        fn take_invitation(&mut self, _: Call) -> Option<handoff::Invitation> {
             panic!("unexpected network intent")
         }
         fn take_package(&mut self) -> Option<(u64, Vec<u8>)> {
@@ -682,7 +692,15 @@ mod tests {
     fn handoff_is_one_shot_and_cannot_fall_back_to_custody() {
         let slot = handoff::Slot::default();
         let mut host = slot.wrap(Box::new(Local { revision: 1 }));
-        let input = || handoff::Decision::Contact(Call::RecoverHead(8), Text::new("test".into()));
+        let input = || {
+            handoff::Decision::Contact(
+                Call::RecoverHead(8),
+                handoff::Invitation {
+                    address: "127.0.0.1:9000".parse().unwrap(),
+                    text: Text::new("test".into()),
+                },
+            )
+        };
         assert!(slot.put(input()));
         assert!(!slot.put(input()));
         assert!(host.take_invitation(Call::SendAck(8)).is_none());

@@ -71,7 +71,7 @@ pub(super) fn route(owner: Pin, local: &Binding, peer: &Binding, service: &str) 
     route.valid(owner).then_some(route)
 }
 
-pub(super) struct Invitation {
+pub(in crate::ui::rooms) struct Invitation {
     pub address: std::net::SocketAddr,
     pub text: Text,
 }
@@ -84,10 +84,7 @@ impl Invitation {
             Role::Sender => route.sender_tls,
             Role::Recipient => route.recipient_tls,
         };
-        (address.ip().is_loopback()
-            && address.port() != 0
-            && service == route.service
-            && guest == local)
+        (irc_mailbox::supported_destination(address) && service == route.service && guest == local)
             .then_some(Self { address, text })
     }
 }
@@ -136,7 +133,7 @@ impl Package {
 }
 
 pub(super) enum Decision {
-    Contact(Call, Text),
+    Contact(Call, Invitation),
     Seal(Package),
     Export(Vec<u8>),
 }
@@ -176,9 +173,9 @@ impl Host for Volatile {
     fn advance(&mut self, profile: &Profile, old: u64, new: u64) -> bool {
         self.inner.advance(profile, old, new)
     }
-    fn take_invitation(&mut self, call: Call) -> Option<Text> {
+    fn take_invitation(&mut self, call: Call) -> Option<Invitation> {
         match self.slot.take() {
-            Some(Decision::Contact(expected, text)) if call == expected => Some(text),
+            Some(Decision::Contact(expected, invitation)) if call == expected => Some(invitation),
             _ => None,
         }
     }

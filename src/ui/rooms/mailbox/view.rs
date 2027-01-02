@@ -1,8 +1,10 @@
 use super::super::*;
 use super::{
-    Choice, Op, Screen,
+    Choice, Mode, Op, Page, Screen,
     adapter::{Call, Change, Contents, ITEMS, Outgoing, Receive, Record, Role},
-    handoff, worker,
+    handoff,
+    settings::{Contact, location},
+    worker,
 };
 
 fn operation(call: Call) -> String {
@@ -29,6 +31,15 @@ fn operation(call: Call) -> String {
 fn label(choice: Choice) -> &'static str {
     use Choice::*;
     match choice {
+        SetMode(mode) => mode.label(),
+        PageTo(Page::Settings) => "Mailbox settings",
+        PageTo(Page::Route) => "Inspect route",
+        PageTo(Page::Retention) => "Retention",
+        PageTo(Page::Health) => "Mailbox health",
+        PageTo(Page::Main) => "Back to mailbox",
+        Pause => "Pause mailbox",
+        Unpause => "Resume mailbox",
+        ToggleReminder => "Toggle last-slot reminder",
         Select(Role::Sender) => "Set up as sender",
         Select(Role::Recipient) => "Set up as recipient",
         Create => "Create this local endpoint",
@@ -57,7 +68,7 @@ fn label(choice: Choice) -> &'static str {
         Plan(Call::PeekAndAccept) => "Review receive",
         Plan(Call::RecoverHead(_)) => "Review recovery",
         Plan(Call::SendAck(_)) => "Review acknowledgement",
-        Run => "Contact endpoint once",
+        Run => "Approve this request once",
         Older(1) => "Review oldest receipt",
         Older(2) => "Review oldest two",
         Older(_) => "Review oldest three",
@@ -89,13 +100,29 @@ impl Iarsee {
                 "Close this panel and finish saving or restoring the original device first.",
             ));
         } else {
+            let prefs = m.settings.prefs;
+            let page = m.settings.page;
+            panel = panel.child(self.panel_note(format!(
+                "Mode: {} · {}",
+                prefs.mode.label(),
+                if prefs.paused {
+                    "Paused"
+                } else {
+                    "No automatic requests"
+                }
+            )));
             if let Some(message) = m.notice {
                 panel = panel.child(note(message).text_color(rgb(t.warning)));
             }
             if let Some(r) = match &m.screen {
                 Screen::Compare(scope, _) => Some(scope.route),
                 Screen::Exchange(public) => public.route(m.owner.expect("visible owner")),
-                _ => m.snapshot.as_ref().map(|s| s.scope.route),
+                _ if page == Page::Route
+                    || matches!(m.screen, Screen::Network(_) | Screen::Transition(_)) =>
+                {
+                    m.snapshot.as_ref().map(|s| s.scope.route)
+                }
+                _ => None,
             } {
                 let role = if r.local == Role::Sender {
                     "Sender"
@@ -103,7 +130,7 @@ impl Iarsee {
                     "Recipient"
                 };
                 panel = panel.child(self.panel_note(format!(
-                    "Mailbox role: {role} · Loopback only · Fresh port per invitation"
+                    "Mailbox role: {role} · Sender → recipient · Address checked per invitation"
                 )));
                 for (name, pin) in [
                     ("SAVED DESKTOP OWNER", r.desktop),
@@ -122,12 +149,53 @@ impl Iarsee {
                     );
                 }
             }
-            if let Some(package) = &m.package {
+            if let Some(package) = &m.package
+                && page == Page::Main
+            {
                 panel=panel.child(self.panel_note(format!("One-time public package · Delivery #{} · SHA-256",package.id)))
                     .child(crate::native::display_pin(worker::hash(&package.bytes)))
                     .child(note("Compare this ID and package fingerprint with the other device before use. Never reuse a spent package."));
             }
             panel = match &m.screen {
+                _ if prefs.paused=>panel.child(note("Access paused. Resume to reopen locally. Check the saved state before retrying any interrupted request.")),
+                _ if prefs.mode==Mode::Off || page==Page::Settings=>{
+                    panel=panel.child(tag("DELIVERY SETTINGS",t.accent))
+                        .child(note("Changing modes or pausing closes the profile and discards drafts and invitations. It cannot undo a request already started."));
+                    for mode in [Mode::Off,Mode::LocalOnly,Mode::ReceiveOnly,Mode::Manual] {
+                        panel=panel.child(self.panel_note(format!("{} · {}",mode.label(),mode.explanation())));
+                    }
+                    panel
+                }
+                _ if page==Page::Route=>panel.child(note("Compare these identities independently. A service fingerprint does not identify a fixed IP address. Review the destination on every request.")),
+                _ if page==Page::Retention=>{
+                    panel=panel.child(self.panel_note(format!("Local limit: {ITEMS} receipts. The newest is kept for recovery. Review one or more copies starting with the oldest in the inbox. No automatic cleanup.")))
+                        .child(note("One outgoing message at a time. Retiring it gives up retry. Service copies can expire independently; expiry proves nothing about receipt."))
+                        .child(note(if prefs.warn_last_slot {"Last-slot reminder on."} else {"Last-slot reminder off."}));
+                    if let Some(s)=&m.snapshot && let Contents::Inbox(rows,_)=&s.contents {
+                        panel=panel.child(self.panel_note(format!("{} saved · {} free",rows.len(),ITEMS-rows.len())));
+                    }
+                    panel
+                }
+                _ if page==Page::Health=>{
+                    panel=panel.child(note("Service availability unknown. No background probes. Reopen locally to check the saved profile."))
+                        .child(note(match &m.contact {
+                            Contact::Unknown=>"No service result in this session.",
+                            Contact::Waiting(_)=>"Waiting for the worker.",
+                            Contact::Finished(call,ok)=>match (call,ok) {
+                                (_,false)=>"Last request failed or stopped. Check saved state before retrying.",
+                                (Call::Put(_) | Call::RetrySameWire(_),true)=>"Submission returned a result. Recipient acceptance remains unknown.",
+                                (Call::SendAck(_),true)=>"ACK operation returned. Review the local receipt status.",
+                                _=>"Receive check returned. Review the inbox for saved messages.",
+                            }
+                        }));
+                    panel.child(note(match m.snapshot.as_ref().map(|s|&s.contents) {
+                        None=>"No current profile snapshot.",
+                        Some(Contents::Inbox(rows,_)) if rows.len()==ITEMS=>"Inbox full. Review older copies in the mailbox.",
+                        Some(Contents::Inbox(..))=>"Local inbox has space.",
+                        Some(Contents::Send(None))=>"Outgoing slot available.",
+                        Some(Contents::Send(Some(_)))=>"Outgoing slot occupied. Check submission status before proceeding.",
+                    }))
+                }
                 Screen::Closed | Screen::Recover => panel,
                 Screen::Start if m.host.is_none() => panel
                     .child(tag("LOCAL SETUP",t.accent))
@@ -164,8 +232,10 @@ impl Iarsee {
                     .child(note("The clipboard still holds your text. Queuing uses local storage only.")),
                 Screen::Network(call) => panel.child(tag("ONE NETWORK REQUEST",t.warning))
                     .child(self.panel_note(operation(*call)))
-                    .child(note("Paste a new invitation for this request only. Clipboard history may retain it. The service can observe activity, timing and size."))
-                    .when_some(m.invitation.as_ref(),|p,i|p.child(self.panel_note(format!("Verified invitation pins · Loopback address {}",i.address)))),
+                    .child(note(if m.invitation.is_some() {"Invitation held for this request only. Go back to discard it. The service can observe timing and size."} else {"Paste a new invitation for this request only. Clipboard history may retain it. Pasting will preview the destination without connecting."}))
+                    .when_some(m.invitation.as_ref(),|p,i|p
+                        .child(self.panel_note(format!("{} · {}",location(i.address).unwrap_or("Blocked"),i.address)))
+                        .child(note("The operator can see your source IP. On a private LAN, others on the network may observe both IP addresses. Confirm this exact IP and port with the operator before approving.").text_color(rgb(t.warning)))),
                 Screen::Transition(e) => {
                     let mut review = panel.child(tag("PERMANENT LOCAL CHANGE", t.warning))
                         .child(note(match e.change {
@@ -188,10 +258,11 @@ impl Iarsee {
                     let s = m.snapshot.as_ref().expect("managed snapshot");
                     panel = panel.child(self.panel_note(format!("Replay floor: {} · New deliveries require a higher ID.", s.floor)));
                     match &s.contents {
+                        Contents::Send(_) if prefs.mode==Mode::ReceiveOnly=>panel.child(note("This is a sender profile. Choose Local only to inspect outgoing status or Manual to review a submission.")),
                         Contents::Send(None) => panel.child(note("Paste the recipient’s public package first. Then copy and preview only the message you intend to queue. Clipboard history may retain a copy.")),
                         Contents::Send(Some((id,status))) => panel.child(self.panel_note(format!("Outgoing #{id} · {}",match status {
                             Outgoing::Queued => "Queued locally · Awaiting submission",
-                            Outgoing::Pending => "Pending at service · Recipient acceptance unknown",
+                            Outgoing::Pending => "Previously accepted by service · Current storage and recipient acceptance unknown",
                             Outgoing::Uncertain => "Submission uncertain · Retry only the original sealed message",
                         }))),
                         Contents::Inbox(rows,state) => panel
@@ -206,6 +277,7 @@ impl Iarsee {
                                 Receive::NoHead => "Service head empty · No acknowledgement sent.".to_owned(),
                             }))
                             .when(rows.len()==ITEMS,|p|p.child(note("Full · Review older receipts before preparing another delivery.")))
+                            .when(prefs.warn_last_slot && rows.len()+1==ITEMS,|p|p.child(note("One local receipt slot left. Review retention before receiving again.")))
                             .children(rows.iter().map(record)),
                     }
                 }
