@@ -9,6 +9,7 @@ use iarsee_sdk::{
     },
     transfer::{Payload, Request},
 };
+use std::time::Instant;
 
 pub(super) struct Selection<'a> {
     pub target: Target,
@@ -70,6 +71,7 @@ impl Selection<'_> {
         launcher: &mut Launcher,
         access: &Access,
         budget: Budget,
+        expires: Instant,
     ) -> Result<TaskReview, Error> {
         let selected = self.selected(launcher, access)?;
         let mut binding = Request {
@@ -92,6 +94,9 @@ impl Selection<'_> {
             )?;
         }
         let (ticket, request, preview) = host.review(access)?;
+        if Instant::now() >= expires {
+            return Err(Error::Unauthorized);
+        }
         let Payload::TaskCounts { open, done } = preview else {
             return Err(Error::InvalidOperation);
         };
@@ -99,6 +104,7 @@ impl Selection<'_> {
             session: self.session.clone(),
             selected,
             request: *request,
+            expires,
             preview: TaskWidget {
                 open: *open,
                 done: *done,
@@ -114,6 +120,7 @@ pub(super) struct TaskReview {
     session: Arc<()>,
     selected: Vec<(Arc<()>, bool)>,
     request: Request,
+    expires: Instant,
     preview: TaskWidget,
     host: Host<Checklist>,
     ticket: Ticket,
@@ -141,6 +148,9 @@ impl TaskReview {
                 .any(|((id, done), (previous, old))| !Arc::ptr_eq(id, previous) || done != old)
         {
             return Err(Error::InvalidRevision);
+        }
+        if Instant::now() >= self.expires {
+            return Err(Error::Unauthorized);
         }
         self.host.confirm(self.ticket, access)?;
         self.host.widget(access)
@@ -194,7 +204,17 @@ mod tests {
         let import = Consent::issue(Direction::Import, request);
         let access = Access::lookup(request, Some(&export), Some(&import));
         let budget = Budget::new(1, 2);
-        let review = |launcher: &mut Launcher| selected().review(launcher, &access, budget.clone());
+        let expires = Instant::now() + std::time::Duration::from_secs(60);
+        let review =
+            |launcher: &mut Launcher| selected().review(launcher, &access, budget.clone(), expires);
+        // Bypass the UI timer to exercise the final deadline check. The one
+        // delivery in this budget must still be available for the fresh ticket.
+        let mut late = review(&mut launcher)?;
+        late.expires = Instant::now();
+        assert_eq!(
+            late.confirm(selected(), &mut launcher, &access),
+            Err(Error::Unauthorized)
+        );
         let stale = review(&mut launcher)?;
         let other = Arc::new(());
         assert_eq!(

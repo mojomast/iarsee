@@ -10,8 +10,21 @@ use iarsee_sdk::{
     transfer::{Direction, Request, TASK_WIDGET},
 };
 use ring::rand::{SecureRandom, SystemRandom};
+use std::time::{Duration, Instant};
 
 const UPDATES: usize = 32;
+const PERMISSION_MINUTES: u64 = 5;
+
+struct PermissionRecord {
+    consent: Consent,
+    expires: Instant,
+}
+
+impl PermissionRecord {
+    fn live(&self, now: Instant) -> Option<&Consent> {
+        (now < self.expires).then_some(&self.consent)
+    }
+}
 
 pub(super) enum Action {
     Select(usize, Arc<()>),
@@ -27,6 +40,7 @@ pub(super) struct Widget {
     budget: Budget,
     pub(super) epoch: Arc<()>,
     generation: Option<Arc<()>>,
+    timer_running: bool,
     projection: Option<Projection>,
     warning: Option<&'static str>,
 }
@@ -37,6 +51,7 @@ impl Default for Widget {
             budget: Budget::new(UPDATES, UPDATES * 2),
             epoch: Arc::new(()),
             generation: None,
+            timer_running: false,
             projection: None,
             warning: None,
         }
@@ -48,8 +63,8 @@ struct Projection {
     slots: u32,
     rows: Vec<(Arc<()>, bool)>,
     request: Request,
-    export: Option<Consent>,
-    import: Option<Consent>,
+    export: Option<PermissionRecord>,
+    import: Option<PermissionRecord>,
     pending: Option<Box<TaskReview>>,
     totals: Option<TaskWidget>,
 }
@@ -101,7 +116,12 @@ impl Projection {
         if current != self.request {
             return Err(Error::WrongScope);
         }
-        let access = Access::lookup(current, self.export.as_ref(), self.import.as_ref());
+        let now = Instant::now();
+        let access = Access::lookup(
+            current,
+            self.export.as_ref().and_then(|p| p.live(now)),
+            self.import.as_ref().and_then(|p| p.live(now)),
+        );
         let rows = selection.selected(launcher, &access)?;
         if rows.len() != self.rows.len()
             || rows
@@ -122,20 +142,76 @@ impl Projection {
             Direction::Import => &mut self.import,
         };
         if let Some(mut old) = record.take() {
-            old.withdraw();
+            old.consent.withdraw();
         }
         if enabled {
-            *record = Some(Consent::issue(side, self.request));
+            *record = Some(PermissionRecord {
+                consent: Consent::issue(side, self.request),
+                expires: Instant::now() + Duration::from_secs(60 * PERMISSION_MINUTES),
+            });
         }
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        [self.export.as_ref(), self.import.as_ref()]
+            .into_iter()
+            .flatten()
+            .map(|permission| permission.expires)
+            .min()
     }
 }
 
 impl Widget {
+    fn next_expiry(&self) -> Option<Instant> {
+        self.projection.as_ref()?.deadline()
+    }
+
+    // Never infer authority from a timer firing on time. Each interaction
+    // checks both deadlines, including when the host window was suspended.
+    fn expire(&mut self, now: Instant) -> bool {
+        let Some(p) = &mut self.projection else {
+            return false;
+        };
+        let export = p
+            .export
+            .as_ref()
+            .is_some_and(|record| record.expires <= now);
+        let import = p
+            .import
+            .as_ref()
+            .is_some_and(|record| record.expires <= now);
+        self.warning = Some(match (export, import) {
+            (true, true) => "Export and import expired. Allow both again to review.",
+            (true, false) => "Checklist export expired. Allow export again to review.",
+            (false, true) => "Widget import expired. Allow import again to review.",
+            (false, false) => return false,
+        });
+        if export {
+            p.permission(Direction::Export, false);
+        }
+        if import {
+            p.permission(Direction::Import, false);
+        }
+        self.epoch = Arc::new(());
+        true
+    }
+
     pub(super) fn clear(&mut self) {
         self.epoch = Arc::new(());
         self.projection = None;
         self.generation = None;
         self.warning = None;
+    }
+
+    pub(super) fn new_editor_session(&mut self) -> Arc<()> {
+        self.clear();
+        Arc::new(())
+    }
+
+    pub(super) fn source_changed(&mut self, list: &Checklist, rows: &mut Vec<Item>) {
+        // Even an identical-looking replacement must be selected again.
+        self.clear();
+        *rows = Item::read_all(list, rows);
     }
 
     fn current(&self, generation: &Arc<()>) -> bool {
@@ -169,6 +245,9 @@ impl Widget {
             self.clear();
             self.generation = Some(generation.clone());
         }
+        if self.expire(Instant::now()) && matches!(action, Action::Confirm | Action::Review) {
+            return;
+        }
         selection.slots = self.slots(generation);
         self.warning = None;
         if let Err(error) = self.apply(action, launcher, selection) {
@@ -176,6 +255,9 @@ impl Widget {
             self.warning = Some(match error {
                 Error::Capacity => {
                     "Task widget limit reached for this window (32 updates, 64 bytes)."
+                }
+                Error::InvalidRevision => {
+                    "The checklist changed. Select items again to review the new counts."
                 }
                 _ => "Task sharing stopped. Select items again and check both permissions.",
             });
@@ -221,6 +303,7 @@ impl Widget {
                     launcher,
                     &access,
                     self.budget.clone(),
+                    projection.deadline().ok_or(Error::Unauthorized)?,
                 )?));
             }
             Action::Confirm => {
@@ -235,6 +318,38 @@ impl Widget {
 }
 
 impl Iarsee {
+    // A single wake-up loop per window. It uses the current records on each
+    // wake, so an old deadline cannot revoke a subsequently renewed permission.
+    pub(super) fn arm_widget_expiry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let widget = &mut self.workspace_apps.widget;
+        if widget.timer_running {
+            return;
+        }
+        let Some(mut deadline) = widget.next_expiry() else {
+            return;
+        };
+        widget.timer_running = true;
+        cx.spawn_in(window, async move |weak, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(deadline.saturating_duration_since(Instant::now()))
+                    .await;
+                let mut next = None;
+                Self::update_host(&weak, cx, |this, _, cx| {
+                    let widget = &mut this.workspace_apps.widget;
+                    if widget.expire(Instant::now()) {
+                        cx.notify();
+                    }
+                    next = widget.next_expiry();
+                    widget.timer_running = next.is_some();
+                });
+                let Some(at) = next else { break };
+                deadline = at;
+            }
+        })
+        .detach();
+    }
+
     pub(super) fn task_widget_panel(&self, target: Target, cx: &Context<Self>) -> Div {
         let widget = &self.workspace_apps.widget;
         let current = widget.current(&self.workspace_manager.generation());
@@ -262,8 +377,17 @@ impl Iarsee {
         let button = |id: &'static str, label: &'static str, action| {
             self.workspace_app_button(target, id, label, Control::Widget(action), cx)
         };
-        let export = p.export.is_some();
-        let import = p.import.is_some();
+        let now = Instant::now();
+        let export = p
+            .export
+            .as_ref()
+            .and_then(|record| record.live(now))
+            .is_some();
+        let import = p
+            .import
+            .as_ref()
+            .and_then(|record| record.live(now))
+            .is_some();
         let permissions = row()
             .flex_wrap()
             .gap_1()
@@ -288,13 +412,21 @@ impl Iarsee {
             .child(button("task-clear", "Clear selection", Action::Clear));
         panel = panel
             .child(self.panel_note(format!(
-                "Checklist → Task widget · this copy, revision {} · selected: {slots}",
+                "Checklist → Task widget · workspace revision {} · selected slots: {slots}",
                 target.revision.get()
             )))
             .child(self.panel_note(
                 "Only counts leave the checklist. Editing the list, changing the selection or closing the editor clears permissions and totals.",
             ))
+            .child(self.panel_note(format!(
+                "Each permission lasts {PERMISSION_MINUTES} minutes. Expiry or revocation clears the preview and totals."
+            )))
             .child(permissions);
+        if !export || !import {
+            return panel.child(
+                self.panel_note("Allow Checklist export and Task widget import to review."),
+            );
+        }
         if let Some(totals) = p.totals {
             panel = panel.child(tag(
                 format!("Widget · {} open · {} done", totals.open, totals.done),
@@ -302,11 +434,11 @@ impl Iarsee {
             ));
         }
         if let Some(review) = &p.pending {
-            let (request, preview) = review.preview();
+            let (_, preview) = review.preview();
             panel
                 .child(self.panel_note(format!(
                     "Send once: {} open, {} done · {} selected · 2 bytes. No automatic updates. Limit: {UPDATES} sends per window.",
-                    preview.open, preview.done, request.revision
+                    preview.open, preview.done, p.slots.count_ones()
                 )))
                 .child(
                     row()
@@ -318,10 +450,8 @@ impl Iarsee {
                         )
                         .child(button("task-cancel", "Cancel", Action::Cancel)),
                 )
-        } else if export && import {
-            panel.child(row().child(button("task-review", "Review counts", Action::Review)))
         } else {
-            panel.child(self.panel_note("Allow Checklist export and Task widget import to review."))
+            panel.child(row().child(button("task-review", "Review counts", Action::Review)))
         }
     }
 }
@@ -392,6 +522,140 @@ mod tests {
             self.click(Action::Allow(Direction::Import, true));
             self.click(Action::Review);
         }
+
+        fn reopen(&mut self) {
+            self.session = self.widget.new_editor_session();
+            let Some(Surface::Checklist(list)) = self.target.access(&mut self.launcher) else {
+                panic!()
+            };
+            self.rows = Item::read_all(list, &[]);
+        }
+
+        fn preview(&self) -> TaskWidget {
+            self.widget
+                .projection
+                .as_ref()
+                .unwrap()
+                .pending
+                .as_ref()
+                .unwrap()
+                .preview()
+                .1
+        }
+    }
+
+    #[test]
+    fn edited_checklist_revoke_reopen_and_duplicate_confirmation() {
+        let mut editor = Editor::open();
+        editor.widget.budget = Budget::new(2, 4);
+        editor.prepare();
+        assert_eq!(editor.preview(), TaskWidget { open: 0, done: 1 });
+        let before_edit = editor.widget.epoch.clone();
+        let Some(Surface::Checklist(list)) = editor.target.access(&mut editor.launcher) else {
+            panic!()
+        };
+        assert!(editor.rows[1].change(list, &editor.rows, false));
+        assert_eq!(list.item(31), Some(("Included", false)));
+        editor.widget.source_changed(list, &mut editor.rows);
+        assert!(editor.widget.projection.is_none());
+
+        editor.prepare();
+        let expected = TaskWidget { open: 1, done: 0 };
+        assert_eq!(editor.preview(), expected);
+        editor.dispatch(Action::Confirm, &before_edit);
+        for side in [Direction::Import, Direction::Export] {
+            let stale = editor.widget.epoch.clone();
+            editor.click(Action::Allow(side, false));
+            let p = editor.widget.projection.as_ref().unwrap();
+            assert!(p.pending.is_none() && p.totals.is_none());
+            assert_eq!(p.export.is_some(), side == Direction::Import);
+            assert_eq!(p.import.is_some(), side == Direction::Export);
+            editor.click(Action::Allow(side, true));
+            editor.click(Action::Review);
+            editor.dispatch(Action::Confirm, &stale);
+            assert_eq!(editor.preview(), expected);
+        }
+        let send = editor.widget.epoch.clone();
+        editor.dispatch(Action::Confirm, &send);
+        editor.dispatch(Action::Confirm, &send);
+        assert_eq!(
+            editor.widget.projection.as_ref().unwrap().totals,
+            Some(expected)
+        );
+        editor.click(Action::Review);
+        let before_close = editor.widget.epoch.clone();
+        editor.reopen();
+        assert!(editor.widget.projection.is_none());
+        editor.prepare();
+        editor.dispatch(Action::Confirm, &before_close);
+        assert_eq!(editor.preview(), expected);
+        assert!(editor.widget.projection.as_ref().unwrap().totals.is_none());
+        editor.click(Action::Confirm);
+        assert_eq!(
+            editor.widget.projection.as_ref().unwrap().totals,
+            Some(expected)
+        );
+        editor.click(Action::Review);
+        assert!(editor.widget.warning.unwrap().contains("limit"));
+    }
+
+    #[test]
+    fn launcher_edit_before_editor_refresh_invalidates_review_even_if_counts_match() {
+        let mut editor = Editor::open();
+        editor.prepare();
+        let Some(Surface::Checklist(list)) = editor.target.access(&mut editor.launcher) else {
+            panic!()
+        };
+        list.set_item(31, "Replacement", true).unwrap();
+        // Confirmation sees the old row cache but must read the live launcher.
+        editor.click(Action::Confirm);
+        assert!(editor.widget.projection.is_none());
+        assert!(editor.widget.warning.unwrap().contains("changed"));
+        editor.reopen();
+        editor.prepare();
+        assert_eq!(editor.preview(), TaskWidget { open: 0, done: 1 });
+        editor
+            .launcher
+            .review(Application::Checklist, AppReview::Declined)
+            .unwrap();
+        editor.click(Action::Confirm);
+        assert!(editor.widget.projection.is_none());
+    }
+
+    #[test]
+    fn independent_expiry_blocks_late_confirmation_and_clears_delivered_totals() {
+        for side in [Direction::Export, Direction::Import] {
+            let mut editor = Editor::open();
+            editor.widget.budget = Budget::new(1, 2);
+            editor.prepare();
+            let stale = editor.widget.epoch.clone();
+            let p = editor.widget.projection.as_mut().unwrap();
+            let expired = match side {
+                Direction::Export => p.export.as_mut().unwrap(),
+                Direction::Import => p.import.as_mut().unwrap(),
+            };
+            // Boundary already reached, with no timer callback yet.
+            let deadline = std::time::Instant::now();
+            expired.expires = deadline;
+            editor.click(Action::Confirm);
+            let p = editor.widget.projection.as_ref().unwrap();
+            assert!(p.pending.is_none() && p.totals.is_none());
+            assert_eq!(p.export.is_some(), side == Direction::Import);
+            assert_eq!(p.import.is_some(), side == Direction::Export);
+            editor.click(Action::Allow(side, true));
+            assert!(!editor.widget.expire(deadline));
+            editor.click(Action::Review);
+            editor.dispatch(Action::Confirm, &stale);
+            let expected = editor.preview();
+            editor.click(Action::Confirm);
+            assert_eq!(
+                editor.widget.projection.as_ref().unwrap().totals,
+                Some(expected)
+            );
+            let at = editor.widget.next_expiry().unwrap();
+            assert!(editor.widget.expire(at));
+            assert!(editor.widget.projection.as_ref().unwrap().totals.is_none());
+        }
     }
 
     #[test]
@@ -457,8 +721,7 @@ mod tests {
         editor.prepare();
         editor.click(Action::Confirm);
         assert!(editor.widget.projection.as_ref().unwrap().totals.is_some());
-        editor.widget.clear();
-        editor.session = Arc::new(());
+        editor.reopen();
         editor.prepare();
         assert!(editor.widget.projection.is_none());
         assert!(editor.widget.warning.unwrap().contains("limit"));

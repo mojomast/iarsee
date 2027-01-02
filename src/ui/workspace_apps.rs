@@ -141,8 +141,7 @@ impl Apps {
     }
 
     fn set_editor(&mut self, editor: Option<(Target, Editor)>) {
-        self.widget.clear();
-        self.session = Arc::new(());
+        self.session = self.widget.new_editor_session();
         self.expanded = editor;
     }
 
@@ -253,9 +252,7 @@ impl Apps {
                     _ => return,
                 }
                 *warning = None;
-                // A slot may be reused, even with the very same label.
-                self.widget.clear();
-                *items = Item::read_all(list, items);
+                self.widget.source_changed(list, items);
             }
             (Surface::PixelBoard(board), Editor::Board { pixels, brush }) => match *control {
                 Control::Brush(color) if color < PixelBoard::PALETTE_SIZE => *brush = color,
@@ -313,6 +310,7 @@ impl Iarsee {
                             slots: 0,
                         },
                     );
+                    this.arm_widget_expiry(window, cx);
                     cx.notify();
                     return;
                 }
