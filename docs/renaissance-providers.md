@@ -71,7 +71,7 @@ buffer is zeroized. The host owns the original secret and its lifetime.
    one-use confirmation to the destination, credential selection, model,
    prompt, context and exact draft. Invalidate it on changes or cancellation.
 3. **Generate or iterate.** `POST /v1/chat/completions` requests a single
-   non-streaming strict `json_schema` layout. Use the previous candidate as
+   strict `json_schema` layout. Use the previous candidate as
    `base` to iterate, with fresh review for every request. No conversation
    history is retained. Abort the Tokio task or drop the request future to
    cancel. Dropping a `JoinHandle` alone detaches its task. Cancellation
@@ -83,6 +83,48 @@ buffer is zeroized. The host owns the original secret and its lifetime.
    complete a separate remix first. Never resume provider output as a trusted
    snapshot. Treat suggested strings as plain text and verify rights before
    distributing any resulting project.
+
+### Optional streaming
+
+The original `preview` and `generate` methods still use ordinary JSON.
+For server-sent events (SSE), use this pair **instead**. Switching modes
+changes the reviewed request and requires fresh confirmation.
+
+```rust
+let body = endpoint.preview_stream(model, prompt, &draft, context)?;
+// After confirming this exact body and destination:
+let candidate = endpoint.generate_stream(
+    model, prompt, &draft, context, key,
+    |content_bytes, content_deltas| {
+        // Publish only these cumulative counts to the current UI operation.
+    },
+).await?;
+```
+
+`preview_stream` returns `Result<String, &'static str>` without I/O. Its JSON
+sets `stream: true`. `generate_stream` returns `Result<Project, &'static str>`
+and takes a final `impl FnMut(usize, usize) + Send` callback. Each nonempty
+content delta reports cumulative decoded UTF-8 bytes and the number of such
+deltas. Counts can advance before a later failure. They do not indicate token
+usage or successful validation. Keep the callback nonblocking, coalesce UI
+updates and discard counts when the request is cancelled or superseded.
+
+The adapter sends one POST with `Accept: text/event-stream`. It accepts
+UTF-8 `data:` events separated by blank lines (LF or CRLF), including
+multiline data and comments before completion. Network chunks can split
+UTF-8 characters, lines and events. Limits are 256 KiB for the response
+body, 64 KiB per line and joined event payload, 4096 JSON events, and
+32 KiB of assembled content. The same 90-second deadline covers the entire
+stream, including the terminal HTTP framing.
+
+Each completion chunk must describe choice zero. A `stop` finish reason,
+at most one optional usage-only event, `[DONE]` and clean HTTP completion
+must precede Studio validation. The caller never receives partial text.
+Malformed frames, incompatible delta fields, refusals, tool calls, truncation,
+trailing events, timeouts and interrupted transfers yield no candidate.
+Dropping the future or aborting its Tokio task discards the decoder. There
+is no reconnection, automatic retry or fallback request. The ordinary
+capability test checks non-streaming generation only.
 
 ### Disclosure and limits
 

@@ -7,6 +7,7 @@ use serde::Deserialize;
 use std::time::Duration;
 
 mod layout;
+mod stream;
 #[cfg(test)]
 mod tests;
 
@@ -119,10 +120,31 @@ impl Endpoint {
         base: &Project,
         context: Context,
     ) -> Result<String, &'static str> {
+        self.body(model, prompt, base, context, false)
+    }
+
+    pub(crate) fn preview_stream(
+        &self,
+        model: &str,
+        prompt: &str,
+        base: &Project,
+        context: Context,
+    ) -> Result<String, &'static str> {
+        self.body(model, prompt, base, context, true)
+    }
+
+    fn body(
+        &self,
+        model: &str,
+        prompt: &str,
+        base: &Project,
+        context: Context,
+        streaming: bool,
+    ) -> Result<String, &'static str> {
         if !self.valid_model(model) {
             return Err("Select a supported model ID. Cloud models are excluded on loopback.");
         }
-        layout::request(model, prompt, base, context, self.local)
+        layout::request(model, prompt, base, context, self.local, streaming)
     }
 
     /// The caller supplies an explicitly selected canvas and protected-host
@@ -140,11 +162,42 @@ impl Endpoint {
         layout::candidate(&bytes, base)
     }
 
+    /// Progress is cumulative UTF-8 content bytes and nonempty content deltas.
+    /// Only a completely terminated and validated stream yields a project.
+    pub(crate) async fn generate_stream(
+        &self,
+        model: &str,
+        prompt: &str,
+        base: &Project,
+        context: Context,
+        key: Option<&str>,
+        progress: impl FnMut(usize, usize) + Send,
+    ) -> Result<Project, &'static str> {
+        let body = self.preview_stream(model, prompt, base, context)?;
+        let (request, deadline) = self.prepare(Some(body), key, "text/event-stream")?;
+        let text = tokio::time::timeout(deadline, stream::receive(request, progress))
+            .await
+            .map_err(|_| TIMEOUT)??;
+        layout::from_text(&text, base)
+    }
+
     async fn request(
         &self,
         body: Option<String>,
         key: Option<&str>,
     ) -> Result<Vec<u8>, &'static str> {
+        let (request, deadline) = self.prepare(body, key, "application/json")?;
+        tokio::time::timeout(deadline, receive(request))
+            .await
+            .map_err(|_| TIMEOUT)?
+    }
+
+    fn prepare(
+        &self,
+        body: Option<String>,
+        key: Option<&str>,
+        accept: &'static str,
+    ) -> Result<(reqwest::RequestBuilder, Duration), &'static str> {
         let deadline = Duration::from_secs(if body.is_some() { 90 } else { 12 });
         let client = Client::builder()
             .redirect(redirect::Policy::none())
@@ -178,11 +231,9 @@ impl Endpoint {
             return Err(AUTH);
         }
         let request = request
-            .header(header::ACCEPT, "application/json")
+            .header(header::ACCEPT, accept)
             .header(header::ACCEPT_ENCODING, "identity");
-        tokio::time::timeout(deadline, receive(request))
-            .await
-            .map_err(|_| TIMEOUT)?
+        Ok((request, deadline))
     }
 }
 
@@ -194,8 +245,8 @@ fn transport(error: reqwest::Error) -> &'static str {
     }
 }
 
-async fn receive(request: reqwest::RequestBuilder) -> Result<Vec<u8>, &'static str> {
-    let mut response = request.send().await.map_err(transport)?;
+async fn open(request: reqwest::RequestBuilder) -> Result<reqwest::Response, &'static str> {
+    let response = request.send().await.map_err(transport)?;
     match response.status().as_u16() {
         200 => {}
         401 | 403 => return Err("Provider denied access. Check the protected credential."),
@@ -217,6 +268,11 @@ async fn receive(request: reqwest::RequestBuilder) -> Result<Vec<u8>, &'static s
     {
         return Err(INVALID);
     }
+    Ok(response)
+}
+
+async fn receive(request: reqwest::RequestBuilder) -> Result<Vec<u8>, &'static str> {
+    let mut response = open(request).await?;
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(transport)? {
         if chunk.len() > MAX_RESPONSE - bytes.len() {

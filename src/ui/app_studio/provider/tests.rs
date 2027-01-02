@@ -25,6 +25,10 @@ async fn local() -> (Endpoint, TcpListener) {
 }
 
 async fn serve(listener: TcpListener, response: String) -> String {
+    serve_bytes(listener, response.as_bytes()).await
+}
+
+async fn serve_bytes(listener: TcpListener, response: &[u8]) -> String {
     tokio::time::timeout(Duration::from_secs(5), async {
         let (mut stream, _) = listener.accept().await.unwrap();
         let mut request = String::new();
@@ -51,7 +55,7 @@ async fn serve(listener: TcpListener, response: String) -> String {
                 }
             }
         }
-        let _ = stream.write_all(response.as_bytes()).await;
+        let _ = stream.write_all(response).await;
         request
     })
     .await
@@ -64,6 +68,147 @@ fn ok(body: Value) -> String {
         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{s}",
         s.len()
     )
+}
+
+fn frame(content: &str, reason: Option<&str>) -> String {
+    let chunk = json!({"id":"fixture","choices":[{"index":0,"delta":{"content":content},"finish_reason":reason}]});
+    format!("data: {chunk}\r\n\r\n")
+}
+
+const DONE: &str = "data: [DONE]\r\n\r\n";
+
+#[tokio::test]
+async fn stream_receives_fragmented_utf8_and_reports_counts_only() {
+    let (endpoint, listener) = local().await;
+    let base = bundled_project();
+    let expected = endpoint
+        .preview_stream("demo", "Fruit", &base, Context::None)
+        .unwrap();
+    let mut standard: Value = serde_json::from_str(
+        &endpoint
+            .preview("demo", "Fruit", &base, Context::None)
+            .unwrap(),
+    )
+    .unwrap();
+    standard["stream"] = json!(true);
+    assert_eq!(expected, standard.to_string());
+    let mut layout = output();
+    layout["title"] = json!("Café 🍎");
+    let text = layout.to_string();
+    let split = text.find('🍎').unwrap();
+    let data = format!(
+        "{}{}{DONE}",
+        frame(&text[..split], None),
+        frame(&text[split..], Some("stop"))
+    );
+    let mut response = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+    for &byte in data.as_bytes() {
+        response.extend_from_slice(b"1\r\n");
+        response.push(byte);
+        response.extend_from_slice(b"\r\n");
+    }
+    response.extend_from_slice(b"0\r\n\r\n");
+    let mut counts = Vec::new();
+    let (request, result) = tokio::join!(
+        serve_bytes(listener, &response),
+        endpoint.generate_stream(
+            "demo",
+            "Fruit",
+            &base,
+            Context::None,
+            None,
+            |bytes, deltas| counts.push((bytes, deltas))
+        )
+    );
+    assert!(
+        request
+            .to_ascii_lowercase()
+            .contains("accept: text/event-stream")
+    );
+    assert_eq!(request.split_once("\r\n\r\n").unwrap().1, expected);
+    assert_eq!(counts, [(split, 1), (text.len(), 2)]);
+    let candidate = result.unwrap();
+    assert_eq!(candidate.title, "Café 🍎");
+    assert_eq!(candidate.lineage, base.lineage);
+}
+
+#[tokio::test]
+async fn stream_fails_closed_on_interrupts_wrong_mime_and_bad_layout() {
+    let base = bundled_project();
+    let stopped = frame(&output().to_string(), Some("stop"));
+    let complete = format!("{stopped}{DONE}");
+    let sse = "text/event-stream";
+    for (mime, body, missing) in [
+        (sse, stopped, 0),
+        (sse, complete.clone(), 1),
+        (sse, format!("{complete}data: private\r\n\r\n"), 0),
+        (sse, format!("{}{DONE}", frame("{}", Some("stop"))), 0),
+        ("application/json", reply(output()).to_string(), 0),
+    ] {
+        let (endpoint, listener) = local().await;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len() + missing
+        );
+        let (_, result) = tokio::join!(
+            serve(listener, response),
+            endpoint.generate_stream("demo", "Fruit", &base, Context::None, None, |_, _| {})
+        );
+        assert!(!result.unwrap_err().contains("private"));
+    }
+}
+
+#[tokio::test]
+async fn rejected_stream_does_not_retry_as_json() {
+    let (endpoint, listener) = local().await;
+    let base = bundled_project();
+    let request = endpoint.generate_stream("demo", "Fruit", &base, Context::None, None, |_, _| {});
+    let server = async {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut buf = [0; 4096];
+        assert!(socket.read(&mut buf).await.unwrap() > 0);
+        socket.write_all(b"HTTP/1.1 422 Unprocessable Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+        drop(socket);
+        listener.accept().await
+    };
+    tokio::select! {
+        result = request => assert_eq!(result.unwrap_err(), "Check the API base, model and JSON schema support."),
+        _ = server => panic!("unexpected second request"),
+        _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("fixture timed out"),
+    }
+}
+
+#[tokio::test]
+async fn stream_abort_after_progress_discards_even_a_complete_layout() {
+    let (endpoint, listener) = local().await;
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let task = tokio::spawn(async move {
+        endpoint
+            .generate_stream(
+                "demo",
+                "Fruit",
+                &bundled_project(),
+                Context::None,
+                None,
+                move |bytes, deltas| {
+                    let _ = tx.try_send((bytes, deltas));
+                },
+            )
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(5),async {
+        let (mut socket,_) = listener.accept().await.unwrap();
+        let mut buf = [0;4096];
+        assert!(socket.read(&mut buf).await.unwrap()>0);
+        let text = output().to_string();
+        let data = frame(&text,Some("stop"));
+        let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{data}",data.len()+DONE.len());
+        socket.write_all(response.as_bytes()).await.unwrap();
+        assert_eq!(rx.recv().await,Some((text.len(),1)));
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_eq!(rx.recv().await,None);
+    }).await.unwrap();
 }
 
 #[test]
