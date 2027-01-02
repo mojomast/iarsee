@@ -393,8 +393,26 @@ pub(super) fn run(
         now,
     };
     for step in &live.suffix {
-        let successor = anchor.view.successor(step).map_err(abort)?;
-        active.advance(step, review(&active.policy.head(), step))?;
+        let approval = review(&active.policy.head(), step);
+        let successor = if step.action() == Action::SelfUpdated {
+            if !matches!(approval, Approval::Accept) {
+                return Err(Error::Aborted);
+            }
+            anchor
+                .view
+                .apply_self_update(
+                    step,
+                    &mut active.policy,
+                    (&mut active.group, active.p),
+                    &active.local,
+                    now,
+                )
+                .map_err(abort)?
+        } else {
+            let next = anchor.view.successor(step).map_err(abort)?;
+            active.advance(step, approval)?;
+            next
+        };
         if !successor.matches_public_head(&active.policy.head())
             || successor
                 .approved()
