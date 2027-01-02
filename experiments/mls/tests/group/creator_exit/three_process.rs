@@ -18,7 +18,11 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+use zeroize::Zeroizing;
 
+const REFUSED: i32 = 74;
+const KEY_AND_REVISION: usize = 32 + 8;
+const HANDOFF_BYTES: usize = KEY_AND_REVISION + 32;
 const DIRECTORY: &str = "IARSEE_MLS_CHARLIE_SCRATCH";
 const REQUEST: &str = "restart-request";
 const QUESTION: &[u8] = b"Back after restart?";
@@ -65,7 +69,7 @@ fn check_survivors(group: &MlsGroup, id: &GroupId, epoch: u64, pins: [&Credentia
     }
 }
 
-fn run_charlie() {
+fn run_charlie(withhold_witness: bool) {
     assert!(std::env::args_os().skip(1).eq(CHARLIE_ARGS));
     let mut input = io::stdin().lock();
     let mut output = io::stderr().lock();
@@ -97,13 +101,19 @@ fn run_charlie() {
     assert_eq!(input.read(&mut [0]).unwrap(), 0);
     // Bob has consumed the last response and closed his input pipe. From
     // here only the replacement child reads this pipe, including the raw key.
-    Checkpoint::save_for_successor(
-        PathBuf::from(std::env::var_os(DIRECTORY).unwrap()),
-        charlie,
-        group,
-        &mut output,
-    )
-    .unwrap();
+    let directory = PathBuf::from(std::env::var_os(DIRECTORY).unwrap());
+    if withhold_witness {
+        // Save normally. Lose only the external digest before the pipe
+        // handoff, leaving the protected database and its key intact.
+        let mut handoff = Zeroizing::new([0u8; HANDOFF_BYTES]);
+        let mut sink = &mut handoff[..];
+        Checkpoint::save_for_successor(directory, charlie, group, &mut sink).unwrap();
+        assert!(sink.is_empty());
+        output.write_all(&handoff[..KEY_AND_REVISION]).unwrap();
+        output.flush().unwrap();
+    } else {
+        Checkpoint::save_for_successor(directory, charlie, group, &mut output).unwrap();
+    }
 }
 
 // Supplied by the still-live trusted Bob after the first Charlie exited.
@@ -123,10 +133,22 @@ struct Request {
 fn resume_charlie() {
     assert!(std::env::args_os().skip(1).eq(CHARLIE_ARGS));
     let directory = PathBuf::from(std::env::var_os(DIRECTORY).unwrap());
+    let limit = HANDOFF_BYTES as u64 + 1;
+    let mut input = io::stdin().lock().take(limit);
+    let mut saved = match Checkpoint::from_predecessor(directory.clone(), &mut input) {
+        Ok(saved) => saved,
+        Err(RecoveryError::MissingWitness) => {
+            // Require exactly the key and revision, followed by EOF. Neither
+            // a broken pipe nor an empty handoff qualifies as the injected loss.
+            assert_eq!(limit - input.limit(), KEY_AND_REVISION as u64);
+            assert_eq!(input.read(&mut [0]).unwrap(), 0);
+            std::process::exit(REFUSED);
+        }
+        Err(error) => panic!("unexpected recovery failure: {error:?}"),
+    };
     let mut file = File::open(directory.join(REQUEST)).unwrap();
     let request: Request = read_frame(&mut file);
     assert_eq!(file.read(&mut [0]).unwrap(), 0);
-    let mut saved = Checkpoint::from_predecessor(directory, &mut io::stdin().lock()).unwrap();
     let pins = [&request.bob, &request.charlie];
     let (charlie, mut group, ()) = saved
         .restore_with(&request.id, &request.charlie, &pins)
@@ -174,9 +196,13 @@ impl Guard {
     }
 
     fn require_success(&mut self, deadline: Instant, name: &str) {
+        self.require_exit(deadline, name, 0);
+    }
+
+    fn require_exit(&mut self, deadline: Instant, name: &str, code: i32) {
         loop {
             if let Some(status) = self.0.try_wait().unwrap() {
-                assert!(status.success(), "{name} exited with {status}");
+                assert_eq!(status.code(), Some(code), "{name} exited with {status}");
                 return;
             }
             assert!(Instant::now() < deadline, "{name} timed out");
@@ -203,15 +229,31 @@ fn independent_peers_after_creator_exit() {
         if role == "Resume" {
             return resume_charlie();
         }
+        if role == "WithholdWitness" {
+            return run_charlie(true);
+        }
         assert_eq!(role, "Charlie");
-        return run_charlie();
+        return run_charlie(false);
     }
+    run_scenario(false);
+}
 
+#[test]
+fn missing_witness_after_creator_removal_refuses_restart() {
+    run_scenario(true);
+}
+
+fn run_scenario(withhold_witness: bool) {
     let deadline = Instant::now() + Duration::from_secs(30);
     let directory = checkpoint_directory();
     let (mut alice, mut to_alice, mut from_alice) = Guard::start(ARGS, "Alice", directory.path());
+    let role = if withhold_witness {
+        "WithholdWitness"
+    } else {
+        "Charlie"
+    };
     let (mut charlie, mut to_charlie, mut from_charlie) =
-        Guard::start(CHARLIE_ARGS, "Charlie", directory.path());
+        Guard::start(CHARLIE_ARGS, role, directory.path());
     let (exited, gate) = mpsc::channel();
     let worker = thread::spawn(move || {
         let bob = Device::new("Bob");
@@ -275,6 +317,24 @@ fn independent_peers_after_creator_exit() {
         thread::sleep(Duration::from_millis(10));
     }
     let (bob, mut group, pin, consumed, recovery) = worker.join().unwrap();
+    if withhold_witness {
+        // Stop before Bob advances his send ratchet or supplies a request.
+        let mut successor = Guard::spawn(
+            CHARLIE_ARGS,
+            "Resume",
+            directory.path(),
+            Stdio::from(recovery),
+        );
+        let mut output = successor.0.stderr.take().unwrap();
+        let reader = thread::spawn(move || output.read(&mut [0]));
+        successor.require_exit(deadline, "Charlie without witness", REFUSED);
+        while !reader.is_finished() {
+            assert!(Instant::now() < deadline, "refusal pipe timed out");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(reader.join().unwrap().unwrap(), 0, "unexpected reply");
+        return;
+    }
     let request = Request {
         id: group.group_id().clone(),
         epoch: group.epoch().as_u64(),
