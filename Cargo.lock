@@ -4281,6 +4281,7 @@ dependencies = [
  "libc",
  "notify",
  "openmls",
+ "openmls_basic_credential",
  "rand 0.8.8",
  "raw-window-handle",
  "rcgen",
