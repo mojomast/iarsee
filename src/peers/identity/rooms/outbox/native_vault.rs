@@ -1,10 +1,14 @@
 //! Operator-only native vault probe. Never resolve the application data directory.
+use super::super::definitions::{Definition, Kind, Probe};
 use super::super::room_layout;
 use super::super::tests::TestDirectory;
 use super::tests::{SESSION, TEXT};
 use super::*;
 use iarsee_delivery::transcript::{self, Line, Source};
-use iarsee_workspaces::{BundledTemplate, PersonalLayout, WindowRect};
+use iarsee_workspaces::{
+    Application, BundledTemplate, Permission, PermissionRequest, PersonalLayout, Template,
+    WindowRect,
+};
 use std::{cell::OnceCell, env, fs::TryLockError, io::Write, process::Command};
 
 const OPT_IN: &str = "IARSEE_TEST_OUTBOX_VAULT";
@@ -13,6 +17,7 @@ const REVISION: &str = "IARSEE_OUTBOX_PROBE_REVISION";
 const SERVICE: &str = "com.mojomast.iarsee.test.outbox.v1";
 const DRAFT: &[u8] = b"disposable unsent draft";
 const CHAT: &str = "disposable received line";
+const STUDIO_TITLE: &str = "Disposable Studio poll";
 
 const LAYOUT: PersonalLayout = PersonalLayout {
     preset: BundledTemplate::Friends,
@@ -25,8 +30,8 @@ const LAYOUT: PersonalLayout = PersonalLayout {
     checklist: None,
 };
 
-fn profiles(directory: &Path) -> [Profile; 4] {
-    ["outbox", "draft", "chat", "layout"].map(|kind| {
+fn profiles(directory: &Path) -> [Profile; 6] {
+    ["outbox", "draft", "chat", "layout", "studio", "workspace"].map(|kind| {
         let mut p = Profile::open(directory).unwrap();
         p.service = SERVICE;
         p.account.push_str(&format!(".probe-{kind}"));
@@ -133,6 +138,84 @@ fn lines() -> [Line; 1] {
     }]
 }
 
+fn studio_project() -> iarsee_studio::Project {
+    let mut editor = iarsee_studio::Editor::remix(
+        &iarsee_studio::bundled_project(),
+        "Disposable author",
+        "bundled:community-poll-v1",
+        "CC0-1.0",
+    )
+    .unwrap();
+    editor.set_appearance(STUDIO_TITLE, "#123456").unwrap();
+    // Only the remix ID is random. Make the whole fixture reproducible in the
+    // child without passing it the saved definition or any key material.
+    let mut project = editor.project().clone();
+    project.id = "remix-0123456789abcdef0123456789abcdef".into();
+    project.lineage.last_mut().unwrap().project = project.id.clone();
+    project
+}
+
+fn workspace_template() -> Template {
+    let mut shared = BundledTemplate::CreativeStudio.template().shared().clone();
+    shared.permission_requests.push(PermissionRequest {
+        application: Application::PixelBoard,
+        permission: Permission::EditSharedContent,
+    });
+    Template::new(shared).unwrap()
+}
+
+fn save_definition(slot: &Probe, key: &Disposable<'_>, value: &Definition) {
+    let owner = SESSION.local_pin;
+    let wrong = SESSION.peer_pin;
+    let mut changed = value.clone();
+    match &mut changed {
+        Definition::Studio(project) => project.title = "Other review".into(),
+        Definition::Workspace(template) => *template = BundledTemplate::CreativeStudio.template(),
+    }
+    assert_ne!(&changed, value);
+    key.locked(|| {
+        assert_eq!(slot.load(key, owner).unwrap(), (0, None));
+        assert!(key.attempted.get().is_none());
+        assert_eq!(
+            slot.save(key, owner, 0, None, Some(value.clone())).unwrap(),
+            (1, Some(value.clone()))
+        );
+        assert_eq!(slot.load(key, owner).unwrap(), (1, Some(value.clone())));
+        assert_eq!(slot.load(key, wrong).unwrap_err(), Probe::WRONG_OWNER);
+        for candidate in [None, Some(changed.clone())] {
+            assert_eq!(
+                slot.save(key, wrong, 1, Some(value), candidate.clone())
+                    .unwrap_err(),
+                Probe::WRONG_OWNER
+            );
+            assert_eq!(
+                slot.save(key, owner, 1, Some(&changed), candidate)
+                    .unwrap_err(),
+                Probe::CHANGED
+            );
+        }
+        assert_eq!(slot.load(key, owner).unwrap(), (1, Some(value.clone())));
+    });
+}
+
+fn clear_definition(slot: &Probe, key: &Disposable<'_>, value: &Definition) {
+    let owner = SESSION.local_pin;
+    key.locked(|| {
+        let (revision, reviewed) = slot.load(key, owner).unwrap();
+        assert_eq!((revision, reviewed.as_ref()), (1, Some(value)));
+        assert_eq!(
+            slot.save(key, owner, revision, reviewed.as_ref(), None)
+                .unwrap(),
+            (2, None)
+        );
+        assert_eq!(slot.load(key, owner).unwrap(), (2, None));
+        assert_eq!(
+            slot.load(key, SESSION.peer_pin).unwrap_err(),
+            Probe::WRONG_OWNER
+        );
+    });
+}
+
 fn check_in_fresh_process(directory: &Path, phase: &str, revision: u64) {
     let test = module_path!().split_once("::").unwrap().1;
     let output = Command::new(env::current_exe().unwrap())
@@ -175,12 +258,12 @@ fn check_child(phase: &str) {
     assert!(id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()));
     let directory = env::temp_dir().join(name);
     assert!(fs::symlink_metadata(&directory).unwrap().is_dir());
-    let [outbox, draft, chat, layout] = profiles(&directory);
+    let [outbox, draft, chat, layout, studio, workspace] = profiles(&directory);
     // Children only read completed stores. Never resume staging or provision.
     assert_eq!(file_len(&directory.join(TEMP)).unwrap(), None);
     assert_eq!(file_len(&directory.join(MARKER)).unwrap(), Some(0));
     if phase == "cleaned" {
-        for profile in [&outbox, &draft, &chat, &layout] {
+        for profile in [&outbox, &draft, &chat, &layout, &studio, &workspace] {
             assert_missing(profile);
         }
         return;
@@ -250,6 +333,31 @@ fn check_child(phase: &str) {
                 (1, Some(LAYOUT))
             }
         );
+        for (definition, expected) in [
+            (
+                Probe::new(studio, Kind::Studio),
+                Definition::Studio(studio_project()),
+            ),
+            (
+                Probe::new(workspace, Kind::Workspace),
+                Definition::Workspace(workspace_template()),
+            ),
+        ] {
+            vault::Native
+                .with_profile(definition.profile(), || {
+                    let saved = definition.load(&ChildVault, SESSION.local_pin).unwrap();
+                    if phase == "cleared" {
+                        assert_eq!(saved, (2, None));
+                    } else {
+                        assert_eq!(saved, (1, Some(expected)));
+                    }
+                    assert_eq!(
+                        definition.load(&ChildVault, SESSION.peer_pin).unwrap_err(),
+                        Probe::WRONG_OWNER
+                    );
+                })
+                .unwrap();
+        }
     }
 }
 
@@ -268,11 +376,15 @@ fn disposable_outbox() {
 
     let dir = TestDirectory::new();
     let directory = dir.profile().directory;
-    let [outbox, draft, chat, layout] = profiles(&directory);
+    let [outbox, draft, chat, layout, studio, workspace] = profiles(&directory);
+    let studio = Probe::new(studio, Kind::Studio);
+    let workspace = Probe::new(workspace, Kind::Workspace);
     let mut queue = Disposable::new(&outbox);
     let mut draft_key = Disposable::new(&draft);
     let mut chat_key = Disposable::new(&chat);
     let mut layout_key = Disposable::new(&layout);
+    let mut studio_key = Disposable::new(studio.profile());
+    let mut workspace_key = Disposable::new(workspace.profile());
     let slot = Slot {
         vault: &queue,
         profile: &outbox,
@@ -312,7 +424,23 @@ fn disposable_outbox() {
     };
     assert_eq!(write_layout(0, Some(LAYOUT)).unwrap(), (1, Some(LAYOUT)));
     assert_eq!(write_layout(0, None).unwrap_err(), room_layout::CHANGED);
-    let keys = [&queue, &draft_key, &chat_key, &layout_key].map(|key| key.attempted.get().unwrap());
+    let project = studio_project();
+    let template = workspace_template();
+    let project_json = iarsee_studio::export(&project).unwrap();
+    let template_json = template.export_json().unwrap();
+    let project = Definition::Studio(project);
+    let template = Definition::Workspace(template);
+    save_definition(&studio, &studio_key, &project);
+    save_definition(&workspace, &workspace_key, &template);
+    let keys = [
+        &queue,
+        &draft_key,
+        &chat_key,
+        &layout_key,
+        &studio_key,
+        &workspace_key,
+    ]
+    .map(|key| key.attempted.get().unwrap());
     for (i, key) in keys.iter().enumerate() {
         assert!(keys[..i].iter().all(|other| other[..32] != key[..32]));
     }
@@ -324,17 +452,30 @@ fn disposable_outbox() {
         BUSY
     );
     drop(lease);
-    for file in fs::read_dir(&directory).unwrap() {
-        let file = file.unwrap();
-        assert!(file.file_type().unwrap().is_file());
-        let bytes = fs::read(file.path()).unwrap();
-        for secret in [TEXT, DRAFT, CHAT.as_bytes(), &LAYOUT.encode()]
+    let scan = || {
+        for file in fs::read_dir(&directory).unwrap() {
+            let file = file.unwrap();
+            assert!(file.file_type().unwrap().is_file());
+            let bytes = fs::read(file.path()).unwrap();
+            for secret in [
+                TEXT,
+                DRAFT,
+                CHAT.as_bytes(),
+                &LAYOUT.encode(),
+                STUDIO_TITLE.as_bytes(),
+                &project_json,
+                &template_json,
+                b"edit_shared_content",
+                &SESSION.local_pin,
+            ]
             .into_iter()
             .chain(keys.map(|k| &k[..32]))
-        {
-            assert!(!bytes.windows(secret.len()).any(|w| w == secret));
+            {
+                assert!(!bytes.windows(secret.len()).any(|w| w == secret));
+            }
         }
-    }
+    };
+    scan();
     queue.locked(|| {
         let wrong = Binding {
             peer_pin: [9; 32],
@@ -351,11 +492,16 @@ fn disposable_outbox() {
         .unwrap();
     check_in_fresh_process(&directory, "deleted", revision);
     assert_eq!(write_layout(1, None).unwrap(), (2, None));
+    clear_definition(&studio, &studio_key, &project);
+    clear_definition(&workspace, &workspace_key, &template);
     check_in_fresh_process(&directory, "cleared", revision);
+    scan();
     queue.cleanup().unwrap();
     draft_key.cleanup().unwrap();
     chat_key.cleanup().unwrap();
     layout_key.cleanup().unwrap();
+    studio_key.cleanup().unwrap();
+    workspace_key.cleanup().unwrap();
     check_in_fresh_process(&directory, "cleaned", revision);
 
     // TestDirectory's fallback cleanup ignores errors. Require removal on success.
@@ -365,5 +511,5 @@ fn disposable_outbox() {
         fs::symlink_metadata(&directory),
         Err(error) if error.kind() == ErrorKind::NotFound
     ));
-    eprintln!("IARSEE_OUTBOX_PROBE_COMPLETE_V2");
+    eprintln!("IARSEE_OUTBOX_PROBE_COMPLETE_V3");
 }

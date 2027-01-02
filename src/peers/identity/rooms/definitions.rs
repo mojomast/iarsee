@@ -244,6 +244,54 @@ fn run(
         .map_err(|_| UNAVAILABLE)?
 }
 
+// Use the production record format and transaction with a disposable vault target.
+// Move the profile into its final location before the cleanup guard borrows it.
+#[cfg(all(test, any(windows, target_os = "macos", target_os = "linux")))]
+pub(super) struct Probe(Slot);
+
+#[cfg(all(test, any(windows, target_os = "macos", target_os = "linux")))]
+impl Probe {
+    pub(super) const CHANGED: &str = self::CHANGED;
+    pub(super) const WRONG_OWNER: &str = self::WRONG_OWNER;
+
+    pub(super) fn new(profile: Profile, kind: Kind) -> Self {
+        assert_eq!(profile.service, "com.mojomast.iarsee.test.outbox.v1");
+        let mut expected = Profile::open(&profile.directory).unwrap().account;
+        expected.push_str(match kind {
+            Kind::Studio => ".probe-studio",
+            Kind::Workspace => ".probe-workspace",
+        });
+        assert_eq!(profile.account, expected);
+        let mut slot = Slot::new(&profile.directory, kind).unwrap();
+        slot.profile = profile;
+        Self(slot)
+    }
+
+    pub(super) fn profile(&self) -> &Profile {
+        &self.0.profile
+    }
+
+    pub(super) fn load(
+        &self,
+        vault: &impl Vault,
+        owner: [u8; 32],
+    ) -> Result<(u64, Option<Definition>), String> {
+        self.0.operate(vault, owner, Request::Load)
+    }
+
+    pub(super) fn save(
+        &self,
+        vault: &impl Vault,
+        owner: [u8; 32],
+        expected: u64,
+        reviewed: Option<&Definition>,
+        value: Option<Definition>,
+    ) -> Result<(u64, Option<Definition>), String> {
+        self.0
+            .operate(vault, owner, Request::Save(expected, reviewed, value))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::tests::TestDirectory;
