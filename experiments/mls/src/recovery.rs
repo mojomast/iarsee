@@ -30,7 +30,9 @@
 //! independence, or exactly-once external delivery is provided. Maintain
 //! independent operator floors on both sides as described in ordering.md.
 //!
-//! Supports reviewed role changes and peer standalone Add/Remove commits.
+//! Supports reviewed role changes, standalone peer Add/Remove commits and
+//! proposal-free peer self-updates. Locally authored MLS commits require
+//! a separate sender installation path.
 //! Other transitions stop catch-up. Commands never release pending data
 //! from a previous policy revision; explicitly clear those slots by ID.
 //! Application messages use public MLS AAD `MLSAPP01` followed by policy

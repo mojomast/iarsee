@@ -388,9 +388,92 @@ async fn registered_delivery_restart_and_membership_catch_up() {
         Some(Error::Local(durable::Error::Aborted))
     );
 
-    // Bob misses a public role change and an encrypted standalone removal.
+    // Bob misses a public role change followed by Alice's encrypted update.
     let role = ordering::Proposal::role(bob.pin.clone(), Role::Admin);
     let promoted = exchange!(service, admin, |invite| client.select(&invite, &view, role)).unwrap();
+    let update = group
+        .self_update(&p, &signer, LeafNodeParameters::default())
+        .unwrap();
+    let update_wire = update.commit().to_bytes().unwrap();
+    let proposal = ordering::Proposal::self_update(alice.clone(), update_wire.clone()).unwrap();
+    let updated = exchange!(service, admin, |invite| client.select(
+        &invite,
+        &promoted.current,
+        proposal
+    ))
+    .unwrap();
+    group.merge_pending_commit(&p).unwrap();
+    let updated_head = Head::from_roster(&verified_roster(&group, &alice).unwrap(), 2);
+    assert!(updated.current.matches_public_head(&updated_head));
+    assert!(updated.current.approved() == promoted.current.approved());
+    let before = sender.record.revision();
+    let deny_update = |_: &Head, step: &Transition| {
+        if step.action() == Action::SelfUpdated {
+            Approval::Reject
+        } else {
+            Approval::Accept
+        }
+    };
+    assert_eq!(
+        run(&mut service, &bob, &mut sender, Command::Sync, deny_update)
+            .await
+            .err(),
+        Some(Error::Local(durable::Error::Aborted))
+    );
+    assert_eq!(sender.record.revision(), before);
+    assert!(sender.record.view() == &view);
+
+    // The operator accepts the updated epoch, but the host loses the final
+    // witness write. Keep only the serialized awaiting record across restart.
+    let approve_update = |base: &Head, step: &Transition| {
+        assert!(step.actor() == &alice);
+        match step.action() {
+            Action::RoleChanged(Role::Admin) if base == &head && step.subject() == &bob.pin => {
+                Approval::Accept
+            }
+            Action::SelfUpdated
+                if promoted.current.matches_public_head(base)
+                    && step.subject() == &alice
+                    && step.commit() == update_wire =>
+            {
+                Approval::Accept
+            }
+            _ => Approval::Reject,
+        }
+    };
+    sender.interrupt_after_acceptance = true;
+    assert_eq!(
+        run(
+            &mut service,
+            &bob,
+            &mut sender,
+            Command::Sync,
+            approve_update
+        )
+        .await
+        .err(),
+        Some(Error::Uncertain)
+    );
+    assert!(sender.record.awaiting_registration());
+    assert_eq!(sender.record.revision(), before + 1);
+    assert!(sender.record.view() == &updated.current);
+    let saved = zeroize::Zeroizing::new(serde_json::to_vec(&sender.record).unwrap());
+    drop(sender);
+    let floor = service.operator.generation();
+    drop(service.operator);
+    service.operator = Operator::resume(
+        Store::open_existing(&dir.path().join("operator"), [33; 32]).unwrap(),
+        &service.host,
+        view.group_id(),
+        floor,
+    )
+    .unwrap();
+    let mut sender = Evidence {
+        record: serde_json::from_slice(&saved).unwrap(),
+        interrupt_after_acceptance: false,
+    };
+
+    // A subsequent removal must use the verified post-update authenticator.
     let index = group
         .members()
         .find(|m| m.signature_key.as_slice() == carol.pin.signing_key())
@@ -402,7 +485,7 @@ async fn registered_delivery_restart_and_membership_catch_up() {
         ordering::Proposal::membership(carol.pin.clone(), Action::Removed, exact.clone()).unwrap();
     let removed = exchange!(service, admin, |invite| client.select(
         &invite,
-        &promoted.current,
+        &updated.current,
         proposal
     ))
     .unwrap();
@@ -420,15 +503,8 @@ async fn registered_delivery_restart_and_membership_catch_up() {
         Some(Error::SyncRequired)
     );
     let before = sender.record.revision();
-    let deny_second = |_: &Head, step: &Transition| {
-        if step.revision() == 1 {
-            Approval::Accept
-        } else {
-            Approval::Reject
-        }
-    };
     assert_eq!(
-        run(&mut service, &bob, &mut sender, Command::Sync, deny_second)
+        run(&mut service, &bob, &mut sender, Command::Sync, reject)
             .await
             .err(),
         Some(Error::Local(durable::Error::Aborted))
@@ -437,11 +513,8 @@ async fn registered_delivery_restart_and_membership_catch_up() {
     let approve = |base: &Head, step: &Transition| {
         assert!(step.actor() == &alice);
         match step.action() {
-            Action::RoleChanged(Role::Admin) if base == &head && step.subject() == &bob.pin => {
-                Approval::Accept
-            }
             Action::Removed
-                if base.revision() == 1
+                if base == &updated_head
                     && step.subject() == &carol.pin
                     && step.commit() == exact =>
             {
@@ -454,6 +527,9 @@ async fn registered_delivery_restart_and_membership_catch_up() {
         .await
         .unwrap();
     assert!(sender.record.view() == &removed.current);
+    assert!(!sender.record.awaiting_registration());
+    assert_eq!(sender.record.revision(), before + 1);
+    assert_eq!(sender.record.view().epoch(), view.epoch() + 2);
     assert_eq!(
         run(&mut service, &bob, &mut sender, Command::Retry(7), reject)
             .await
