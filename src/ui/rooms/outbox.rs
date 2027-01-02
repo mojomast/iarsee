@@ -30,6 +30,8 @@ pub(in crate::ui) enum Op {
     Create,
     Open,
     Reveal,
+    Remember,
+    Forget,
     QueueText,
     RetryWrite,
     History,
@@ -49,9 +51,69 @@ impl Op {
     pub(super) fn at_top(self, screen: Option<&Screen>) -> bool {
         matches!(
             self,
-            Self::CopyCard | Self::Generate | Self::Page(_) | Self::QueueText
-        ) || (self == Self::History
-            && matches!(screen, Some(Screen(State::Ready(loaded))) if loaded.page.is_some()))
+            Self::CopyCard | Self::Generate | Self::Page(_) | Self::QueueText | Self::Remember
+        ) || (self == Self::Forget && screen.is_some())
+            || (self == Self::History
+                && matches!(screen, Some(Screen(State::Ready(loaded))) if loaded.page.is_some()))
+    }
+}
+
+// Owned by the current device in this process. Only Reveal records a manual
+// comparison. The user can opt in only after the matching text view opens.
+#[derive(Default)]
+pub(super) enum OfflineReview {
+    #[default]
+    Required,
+    Compared(Binding),
+    Remembered(Binding),
+}
+
+impl OfflineReview {
+    pub(super) fn forget(&mut self) {
+        *self = Self::Required;
+    }
+
+    pub(super) fn remembered(&self) -> Option<Binding> {
+        match self {
+            Self::Remembered(binding) => Some(*binding),
+            _ => None,
+        }
+    }
+
+    fn check(&mut self, actual: Binding, pin: Option<[u8; 32]>) -> bool {
+        let valid = matches!(self, Self::Compared(b) | Self::Remembered(b) if *b == actual)
+            && pin == Some(actual.local_pin);
+        if !valid {
+            self.forget();
+        }
+        valid
+    }
+
+    fn remember(&mut self, actual: Binding, pin: Option<[u8; 32]>) -> bool {
+        if self.check(actual, pin) && matches!(self, Self::Compared(_)) {
+            *self = Self::Remembered(actual);
+            return true;
+        }
+        false
+    }
+
+    fn close(&mut self, in_flight: bool) {
+        if in_flight || matches!(self, Self::Compared(_)) {
+            self.forget();
+        }
+    }
+
+    fn accept_result(&mut self, result: &Result<Reply, String>, pin: Option<[u8; 32]>) -> bool {
+        match result {
+            Ok(Reply::Preview(state)) => self.check(state.binding, pin),
+            Ok(Reply::Loaded(loaded)) => self.check(loaded.state.binding, pin),
+            Ok(Reply::Queued(_) | Reply::Exchanged(_)) => true,
+            Err(_)
+            | Ok(Reply::RetryWrite(_) | Reply::Deleted | Reply::Created | Reply::Inspect(_)) => {
+                self.forget();
+                true
+            }
+        }
     }
 }
 
@@ -252,6 +314,23 @@ enum State {
 pub(super) struct Screen(State);
 
 impl Screen {
+    fn opened_binding(&self) -> Option<Binding> {
+        match &self.0 {
+            State::Ready(loaded) => Some(loaded.state.binding),
+            State::Preview(state, _) => Some(state.binding),
+            _ => None,
+        }
+    }
+
+    pub(super) fn review_control(&self, review: &OfflineReview) -> Option<Op> {
+        let binding = self.opened_binding()?;
+        match review {
+            OfflineReview::Compared(b) if *b == binding => Some(Op::Remember),
+            OfflineReview::Remembered(b) if *b == binding => Some(Op::Forget),
+            _ => None,
+        }
+    }
+
     pub(super) fn cancel_label(&self, in_room: bool) -> &'static str {
         match &self.0 {
             State::Job(job) if job.work != Work::Storage => "Cancel exchange",
@@ -346,6 +425,9 @@ impl Rooms {
 
     pub(super) fn close_outbox(&mut self, window: &mut Window, cx: &mut Context<Iarsee>) {
         if let Some(screen) = self.outbox.take() {
+            self.identity
+                .offline_review
+                .close(matches!(&screen.0, State::Job(_)));
             if let State::Job(job) = &screen.0 {
                 if job.work == Work::Storage {
                     self.identity
@@ -356,6 +438,19 @@ impl Rooms {
             self.clear_setup(window, cx);
             self.keyboard = None;
         }
+    }
+
+    // One explicit Open (remembered) or Reveal (manual). The store checks
+    // the entire expected binding under its lease. Never retry on mismatch.
+    fn open_checked(&mut self, pin: [u8; 32], expected: Binding) {
+        let preview = !matches!(self.stage, Stage::Home);
+        self.outbox_work(move || {
+            let (queue, lease) = store::open(pin, expected, false)?;
+            if preview {
+                return Loaded::snapshot(&queue).map(Box::new).map(Reply::Preview);
+            }
+            Loaded::read(queue, lease).map(Reply::Loaded)
+        });
     }
 
     pub(super) fn outbox_action(
@@ -372,14 +467,28 @@ impl Rooms {
         let Action::Outbox(op) = action else {
             return Ok(());
         };
+        if op == Forget {
+            self.identity.offline_review.forget();
+            self.status = Some("Forgot the outbox comparison. Check both devices and the outbox ID on the next open.".into());
+            return Ok(());
+        }
         if !self.identity.saved(&self.service)
             || self.identity.busy().is_some()
             || self.identity.background_notice().is_some()
         {
+            self.identity.offline_review.forget();
             return Err("Finish saving or restoring this device first.".into());
         }
         let pin = self.service.device_pin().ok_or(INVALID)?;
         if !self.focus_order().contains(&Target::Button(action)) {
+            return Ok(());
+        }
+        if op == Remember {
+            if let Some(binding) = self.outbox.as_deref().and_then(Screen::opened_binding)
+                && self.identity.offline_review.remember(binding, Some(pin))
+            {
+                self.status = Some("Remembered this outbox for this launch only.".into());
+            }
             return Ok(());
         }
         let copy = |text: String, cx: &mut Context<Iarsee>| {
@@ -389,6 +498,7 @@ impl Rooms {
         let screen = self.outbox.as_deref_mut().map(|s| &mut s.0);
         match (op, screen) {
             (Setup, None) => {
+                self.identity.offline_review.forget();
                 let session = self
                     .service
                     .session_binding()
@@ -422,18 +532,19 @@ impl Rooms {
             }
             (Open, None) => {
                 self.clear_setup(window, cx);
-                self.outbox_work(move || store::inspect(pin).map(Reply::Inspect));
+                if let Some(expected) = self.identity.offline_review.remembered()
+                    && self.identity.offline_review.check(expected, Some(pin))
+                {
+                    self.open_checked(pin, expected);
+                } else {
+                    self.identity.offline_review.forget();
+                    self.outbox_work(move || store::inspect(pin).map(Reply::Inspect));
+                }
             }
             (Reveal, Some(State::Review(binding))) => {
                 let binding = *binding;
-                let preview = !matches!(self.stage, Stage::Home);
-                self.outbox_work(move || {
-                    let (queue, lease) = store::open(pin, binding, false)?;
-                    if preview {
-                        return Loaded::snapshot(&queue).map(Box::new).map(Reply::Preview);
-                    }
-                    Loaded::read(queue, lease).map(Reply::Loaded)
-                });
+                self.identity.offline_review = OfflineReview::Compared(binding);
+                self.open_checked(pin, binding);
             }
             (Page(page), Some(State::Preview(state, current))) if page < pages(state) => {
                 *current = page
@@ -455,6 +566,7 @@ impl Rooms {
             }
             (ConfirmDelete, Some(State::Delete(binding, revision))) => {
                 let (binding, revision) = (*binding, *revision);
+                self.identity.offline_review.forget();
                 self.outbox_work(move || {
                     store::delete(pin, binding, revision).map(|()| Reply::Deleted)
                 });
@@ -591,6 +703,15 @@ impl Rooms {
         };
         let work = job.work;
         self.outbox = None;
+        let remembered = self.identity.offline_review.remembered().is_some();
+        if !self
+            .identity
+            .offline_review
+            .accept_result(&result, self.service.device_pin())
+        {
+            self.status = Some(INVALID.into());
+            return true;
+        }
         self.status = Some(match result {
             Ok(Reply::Created) => {
                 "Protected outbox created. Review it here or leave chat to queue and exchange messages in LAN Rooms.".into()
@@ -635,6 +756,7 @@ impl Rooms {
             }
             Err(error) if work == Work::SendFirst => format!("Needs attention · {error} Delivery may be unconfirmed. {UNCERTAIN}"),
             Err(error) if work == Work::ReceiveOnly => format!("Receive-only exchange failed. {error} {UNCERTAIN}"),
+            Err(error) if remembered => format!("{error} Comparison forgotten. Open again to check the fingerprints and outbox ID."),
             Err(error) => error,
         });
         true
@@ -644,8 +766,93 @@ impl Rooms {
 #[cfg(test)]
 mod tests {
     use super::{
-        Action, Binding, Op, PREFIX, Screen, State, Target, Work, generate, history_order, import,
+        Action, Binding, OfflineReview, Op, PREFIX, Reply, Screen, State, Target, Work, generate,
+        history_order, import,
     };
+
+    const OUTBOX: Binding = Binding {
+        room: [1; 32],
+        local_pin: [2; 32],
+        peer_pin: [3; 32],
+    };
+
+    #[test]
+    fn manual_open_needs_a_separate_opt_in_and_forget_requires_a_new_comparison() {
+        let pin = Some(OUTBOX.local_pin);
+        let mut review = OfflineReview::default();
+        assert!(!review.remember(OUTBOX, pin));
+        review = OfflineReview::Compared(OUTBOX);
+        assert!(review.remembered().is_none());
+        for screen in [
+            Screen(State::Review(OUTBOX)),
+            Screen(State::Setup(OUTBOX)),
+            Screen(State::Create(OUTBOX, None)),
+            Screen(State::Delete(OUTBOX, 1)),
+        ] {
+            assert!(screen.review_control(&review).is_none());
+        }
+        review.close(false);
+        assert!(!review.remember(OUTBOX, pin));
+        review = OfflineReview::Compared(OUTBOX);
+        assert!(review.remember(OUTBOX, pin));
+        review.close(false);
+        assert_eq!(review.remembered(), Some(OUTBOX));
+        review.forget();
+        assert!(!review.remember(OUTBOX, pin));
+        assert!(!review.check(OUTBOX, pin));
+    }
+
+    #[test]
+    fn any_binding_or_device_change_invalidates_even_if_the_original_returns() {
+        let pin = Some(OUTBOX.local_pin);
+        for (actual, device) in [
+            (
+                Binding {
+                    room: [9; 32],
+                    ..OUTBOX
+                },
+                pin,
+            ),
+            (
+                Binding {
+                    local_pin: [9; 32],
+                    ..OUTBOX
+                },
+                Some([9; 32]),
+            ),
+            (
+                Binding {
+                    peer_pin: [9; 32],
+                    ..OUTBOX
+                },
+                pin,
+            ),
+            (OUTBOX, Some([9; 32])),
+            (OUTBOX, None),
+        ] {
+            let mut review = OfflineReview::Remembered(OUTBOX);
+            assert!(!review.check(actual, device));
+            assert!(review.remembered().is_none());
+            assert!(!review.check(OUTBOX, pin));
+        }
+    }
+
+    #[test]
+    fn cancellation_deletion_and_storage_errors_drop_the_comparison() {
+        let mut review = OfflineReview::Remembered(OUTBOX);
+        review.close(true);
+        assert!(review.remembered().is_none());
+        for result in [
+            Err("storage unavailable".into()),
+            Ok(Reply::Deleted),
+            Ok(Reply::Created),
+            Ok(Reply::Inspect(OUTBOX)),
+        ] {
+            let mut review = OfflineReview::Remembered(OUTBOX);
+            assert!(review.accept_result(&result, Some(OUTBOX.local_pin)));
+            assert!(review.remembered().is_none());
+        }
+    }
 
     #[test]
     fn offline_preview_only_navigates_retained_pages() {

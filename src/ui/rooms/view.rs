@@ -119,6 +119,7 @@ impl Iarsee {
                             .child(button("Review saved chat", Action::Recover(Slot::Chat), false)))
                         .child(note("One protected outbox per profile. Set it up in live chat, then open it here to review, queue or exchange text. Exchanges start in receive-only mode."))
                         .child(button("Open protected outbox", Action::Outbox(outbox::Op::Open), false))
+                        .when(rooms.identity.offline_review.remembered().is_some(), |p| p.child(self.outbox_review_option(outbox::Op::Forget, cx)))
                 )),
             Stage::Create => panel
                 .when(!retry, |panel| panel.child(templates())
@@ -221,7 +222,8 @@ impl Iarsee {
                     .child(self.room_messages(peer, true))
                     .when(rooms.identity.saved(&rooms.service), |panel| panel
                         .child(self.copy_buttons(cx))
-                        .child(self.review_outbox_button(cx)))
+                        .child(self.review_outbox_button(cx))
+                        .when(rooms.identity.offline_review.remembered().is_some(), |p| p.child(self.outbox_review_option(outbox::Op::Forget, cx))))
                     .when(!draft.is_empty(), |panel| {
                         panel.child(
                             col()
@@ -310,6 +312,7 @@ impl Iarsee {
                             cx,
                         ))
                         .child(self.review_outbox_button(cx)))
+                    .when(self.rooms.identity.offline_review.remembered().is_some(), |p| p.child(self.outbox_review_option(outbox::Op::Forget, cx)))
             })
     }
 

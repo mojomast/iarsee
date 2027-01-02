@@ -400,6 +400,9 @@ impl Rooms {
     }
 
     fn discard(&mut self, window: &mut Window, cx: &mut Context<Iarsee>) {
+        if !matches!(self.stage, Stage::Home) {
+            self.identity.offline_review.forget();
+        }
         self.service.leave();
         self.reset(window, cx);
     }
@@ -503,7 +506,11 @@ impl Rooms {
             return Ok(());
         }
         if self.outbox.is_some() || matches!(action, Action::Outbox(_)) {
-            return self.outbox_action(action, window, cx);
+            let result = self.outbox_action(action, window, cx);
+            if result.is_err() && !matches!(action, Action::Outbox(outbox::Op::QueueText)) {
+                self.identity.offline_review.forget();
+            }
+            return result;
         }
         match (action, &self.stage) {
             (

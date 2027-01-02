@@ -1,4 +1,5 @@
 //! Serialize explicit device and protected copy operations off the UI thread.
+use super::outbox::OfflineReview;
 use crate::{
     native::Service,
     peers::identity::{
@@ -43,6 +44,7 @@ pub(super) struct Identity {
     pending: Option<Pending>,
     cancelled_outbox: Option<tokio::task::AbortHandle>,
     saved_pin: Option<[u8; 32]>,
+    pub(super) offline_review: OfflineReview,
     pub(super) recovery: Option<Recovery>,
 }
 
@@ -53,6 +55,7 @@ impl Identity {
             pending: None,
             cancelled_outbox: None,
             saved_pin: None,
+            offline_review: OfflineReview::default(),
             recovery: None,
         }
     }
@@ -97,6 +100,7 @@ impl Identity {
     }
 
     pub(super) fn start(&mut self, operation: Operation, service: &Service) -> Result<(), String> {
+        self.offline_review.forget();
         // Stopping the wait releases setup, but the OS call still owns the only vault slot.
         if self.pending.is_some() || self.cancelled_outbox.is_some() {
             return Err(
@@ -160,6 +164,9 @@ impl Identity {
     }
 
     pub(super) fn copy(&mut self, service: &Service, request: Request) -> Result<(), String> {
+        if !self.saved(service) || matches!(&request, Request::Delete(..)) {
+            self.offline_review.forget();
+        }
         let pin = self
             .saved_pin
             .filter(|_| self.saved(service))
@@ -183,6 +190,7 @@ impl Identity {
     pub(super) fn discard_result(&mut self) {
         self.recovery = None;
         if let Some(pending) = &mut self.pending {
+            self.offline_review.forget();
             pending.discarded = true;
         }
     }
@@ -193,6 +201,9 @@ impl Identity {
         status: &mut Option<String>,
         requesting_view_visible: bool,
     ) -> bool {
+        if !self.saved(service) {
+            self.offline_review.forget();
+        }
         if let Some(task) = &self.cancelled_outbox {
             if !task.is_finished() {
                 return false;
@@ -215,6 +226,9 @@ impl Identity {
         };
         let show_result = !pending.discarded;
         self.pending = None;
+        if !show_result || result.is_err() {
+            self.offline_review.forget();
+        }
         if show_result {
             *status = Some(match result {
                 Ok(Outcome::Saved) => {
@@ -269,6 +283,29 @@ mod tests {
             discarded: false,
         });
         (identity, send)
+    }
+
+    #[tokio::test]
+    async fn a_failed_copy_or_device_replacement_retires_the_offline_comparison() {
+        let runtime = Handle::current();
+        let mut service = Service::new(&runtime);
+        let pin = service.device_pin().unwrap();
+        let binding = Binding {
+            room: [1; 32],
+            local_pin: pin,
+            peer_pin: [2; 32],
+        };
+        let (mut identity, tx) = waiting(Operation::Copy(pin, Slot::Chat));
+        identity.saved_pin = Some(pin);
+        identity.offline_review = OfflineReview::Remembered(binding);
+        assert!(tx.send(Err("storage unavailable".into())).is_ok());
+        assert!(identity.poll(&mut service, &mut None, true));
+        assert!(identity.offline_review.remembered().is_none());
+
+        identity.offline_review = OfflineReview::Remembered(binding);
+        service = Service::new(&runtime);
+        identity.poll(&mut service, &mut None, true);
+        assert!(identity.offline_review.remembered().is_none());
     }
 
     #[tokio::test]

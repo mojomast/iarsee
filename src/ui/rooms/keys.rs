@@ -114,6 +114,24 @@ impl Rooms {
     }
 
     pub(super) fn focus_order(&self) -> Vec<Target> {
+        let mut order = self.base_focus_order();
+        let review = &self.identity.offline_review;
+        let control = match &self.outbox {
+            Some(screen) => screen.review_control(review),
+            None if review.remembered().is_some()
+                && order.contains(&Target::Button(Action::Outbox(outbox::Op::Open))) =>
+            {
+                Some(outbox::Op::Forget)
+            }
+            None => None,
+        };
+        if let Some(op) = control {
+            order.push(Target::Button(Action::Outbox(op)));
+        }
+        order
+    }
+
+    fn base_focus_order(&self) -> Vec<Target> {
         use super::Action::*;
         use Target::{Button, Input};
         if let Some(screen) = &self.outbox {

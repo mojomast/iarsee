@@ -14,6 +14,25 @@ fn pending_label(submitted_through: u64, sequence: u64) -> String {
 }
 
 impl Iarsee {
+    pub(in crate::ui::rooms) fn outbox_review_option(&self, op: Op, cx: &Context<Self>) -> Div {
+        let (label, explanation) = if op == Op::Remember {
+            (
+                "Remember for this launch",
+                "Optional: skip the offline comparison on future opens only when both fingerprints and the outbox ID match. Exchange still requires confirmation.",
+            )
+        } else {
+            (
+                "Forget comparison",
+                "Remembered for this launch. Open shows local text immediately if both fingerprints and the outbox ID match. Every exchange still needs confirmation.",
+            )
+        };
+        col()
+            .flex_none()
+            .gap_1()
+            .child(self.panel_note(explanation))
+            .child(self.room_button(label, Action::Outbox(op), false, cx))
+    }
+
     pub(in crate::ui::rooms) fn outbox_panel(
         &self,
         panel: Div,
@@ -27,7 +46,8 @@ impl Iarsee {
         let button = |text, op, primary| self.room_button(text, Action::Outbox(op), primary, cx);
         let panel = panel.child(tag("PROTECTED OUTBOX · TWO DEVICES", t.accent))
             .when(matches!(rooms.stage, Stage::Chat(_)), |p| p.child(note("Live chat and any app sharing stay active. Live messages stay separate from the outbox.")))
-            .when(rooms.unread, |p| p.child(tag("UNREAD IN CURRENT CHAT", t.warning)));
+            .when(rooms.unread, |p| p.child(tag("UNREAD IN CURRENT CHAT", t.warning)))
+            .when_some(screen.review_control(&rooms.identity.offline_review), |p, op| p.child(self.outbox_review_option(op, cx)));
         let devices = |b: &Binding| {
             self.original_devices(b)
                 .child(tag("OUTBOX ID", t.secondary))
