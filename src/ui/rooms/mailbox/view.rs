@@ -1,5 +1,8 @@
 use super::super::*;
-use super::{Choice, Op, Screen, adapter::*};
+use super::{
+    Choice, Op, Screen,
+    adapter::{Call, Change, Contents, ITEMS, Outgoing, Receive, Record, Role},
+};
 
 fn operation(call: Call) -> String {
     match call {
@@ -32,6 +35,9 @@ fn label(choice: Choice) -> &'static str {
         Stop => "Cancel request",
         Paste => "Preview clipboard message",
         Queue => "Seal and queue locally",
+        Publish => "Prepare public package locally",
+        ReviewChange => "Review next delivery",
+        ConfirmChange => "I independently verified this change · Apply",
         Plan(Call::Put(_)) => "Review submission",
         Plan(Call::RetrySameWire(_)) => "Review retry",
         Plan(Call::PeekAndAccept) => "Review receive",
@@ -84,10 +90,11 @@ impl Iarsee {
                 } else {
                     "Recipient"
                 };
-                panel = panel.child(
-                    self.panel_note(format!("Local role: {role} · Endpoint: {}", r.address)),
-                );
+                panel = panel.child(self.panel_note(format!(
+                    "Mailbox role: {role} · Loopback only · Fresh port per invitation"
+                )));
                 for (name, pin) in [
+                    ("SAVED DESKTOP OWNER", r.desktop),
                     ("SERVICE TLS", r.service),
                     ("SENDER TLS", r.sender_tls),
                     ("SENDER MLS", r.sender_mls),
@@ -105,10 +112,10 @@ impl Iarsee {
             }
             panel = match &m.screen {
                 Screen::Closed | Screen::Recover => panel,
-                Screen::Start => panel.child(note("Use a locally provisioned route. After restart, reopen the existing store and compare identities again. Setup creates a new store only.")),
+                Screen::Start => panel.child(note("First setup binds an existing unbound profile. After restart, reopen the protected mailbox and compare identities again.")),
                 Screen::Compare(_,setup) => panel
-                    .child(note("Check the exact address and every fingerprint through an independent trusted channel. Stop if any detail differs."))
-                    .child(note(if *setup { "Continuing opts in and creates protected local storage." } else { "Continuing opens existing private records locally. Interrupted requests stay paused." })),
+                    .child(note("Compare every fingerprint through an independent trusted channel. The desktop owner and mailbox TLS identity use separate credentials. Stop on any difference."))
+                    .child(note(if *setup { "Continuing opts in and saves this route in the unbound profile." } else { "Continuing opens existing private records locally. Interrupted requests stay paused." })),
                 Screen::Waiting(_) => panel.child(note("Request in progress · Checking the result only reads the local reply. Cancellation cannot undo a completed write or request.")),
                 Screen::Draft(body) => panel.child(tag("UNSAVED · LOCAL PREVIEW",t.warning))
                     .child(format!("{:?}",body.as_str()))
@@ -116,12 +123,27 @@ impl Iarsee {
                 Screen::Network(call) => panel.child(tag("ONE NETWORK REQUEST",t.warning))
                     .child(self.panel_note(operation(*call)))
                     .child(note("Requires a fresh invitation for this endpoint. The service can observe activity, timing and size.")),
+                Screen::Transition(e) => {
+                    let mut review = panel.child(tag("PERMANENT LOCAL CHANGE", t.warning))
+                        .child(note(match e.change {
+                            Change::Retire => "Retire this sealed message permanently. This loses the retry even if submission was uncertain.",
+                            Change::Rotate => "Keep this receipt and create a new one-time package. Prepare its public copy separately.",
+                            Change::Replace => "Abandon this interrupted opening without receipt or acknowledgement. Replace the locked package.",
+                        }))
+                        .child(self.panel_note(format!("Delivery #{} · SHA-256",e.delivery.0)))
+                        .child(crate::native::display_pin(e.delivery.1));
+                    if let Some(reference) = e.publication {
+                        review = review.child(tag("USED PACKAGE REFERENCE",t.secondary))
+                            .child(crate::native::display_pin(reference));
+                    }
+                    review.child(note("Independently verify both endpoints, service, delivery evidence and intended change. An empty service queue cannot establish delivery."))
+                }
                 Screen::Removal(review) => panel.child(tag("REMOVE OLDER LOCAL RECEIPTS", t.warning))
                     .child(note("Review each ID and message. Removal loses these local copies and keeps the newest receipt for recovery. Service copies are unchanged. Secure erasure is not guaranteed."))
                     .children(review.selected.iter().map(record)),
                 Screen::Manage => {
                     let s = m.snapshot.as_ref().expect("managed snapshot");
-                    panel = panel.child(self.panel_note(format!("Local wire bytes: {} / {BYTES}", s.bytes)));
+                    panel = panel.child(self.panel_note(format!("Replay floor: {} · New deliveries require a higher ID.", s.floor)));
                     match &s.contents {
                         Contents::Send(None) => panel.child(note("No local message queued. Preview only text intended for this recipient. Clipboard history may retain a copy.")),
                         Contents::Send(Some((id,status))) => panel.child(self.panel_note(format!("Outgoing #{id} · {}",match status {
@@ -132,13 +154,15 @@ impl Iarsee {
                         Contents::Inbox(rows,state) => panel
                             .child(self.panel_note(format!("Received locally: {} / {ITEMS} · Newest receipt retained",rows.len())))
                             .child(self.panel_note(match state {
-                                Receive::Ready if rows.len() == ITEMS || s.bytes == BYTES => "Full · Review older receipts to free local space.".to_owned(),
-                                Receive::Ready => "Ready for a manual receive.".to_owned(),
-                                Receive::Interrupted(id) => format!("Receive #{id} interrupted · Check recovery before continuing."),
-                                Receive::AckPending(id) => format!("Saved #{id} · Acknowledgement pending."),
-                                Receive::AckUncertain(id) => format!("Saved #{id} · Acknowledgement uncertain. Check the service head first."),
-                                Receive::NeedsNewSession => "Session unavailable. Arrange new verified provisioning.".to_owned(),
+                                Receive::Unpublished => "Prepare a one-time public package locally for independent transfer.".to_owned(),
+                                Receive::Ready => "Package available · Prepare a local copy for transfer or review a receive.".to_owned(),
+                                Receive::Interrupted(id) => format!("Opening #{id} interrupted · Never retry or acknowledge this opening. Review replacement separately."),
+                                Receive::AckPending(id) => format!("Exact service head matched #{id} · Approve the ACK separately within 90 seconds or reopen."),
+                                Receive::AckUncertain(id) => format!("Saved #{id} · Check the service head before acknowledgement."),
+                                Receive::Acknowledged => "Service acknowledged the request. Local receipt retained.".to_owned(),
+                                Receive::NoHead => "Service head empty · No acknowledgement sent.".to_owned(),
                             }))
+                            .when(rows.len()==ITEMS,|p|p.child(note("Full · Review older receipts before preparing another delivery.")))
                             .children(rows.iter().map(record)),
                     }
                 }
