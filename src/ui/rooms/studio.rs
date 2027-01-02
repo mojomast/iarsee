@@ -2,6 +2,24 @@
 use super::*;
 use iarsee_native::studio::{Phase, Snapshot as StudioSnapshot};
 use iarsee_studio::{Control, Project, View, live::Edit};
+use sha2::{Digest, Sha256};
+
+mod history;
+pub(super) use history::HistoryState;
+
+fn project_digest(project: &Project) -> Option<[u8; 32]> {
+    Some(Sha256::digest(iarsee_studio::export(project).ok()?).into())
+}
+
+fn instance_label(instance: [u8; 16]) -> String {
+    format!("{:032X}", u128::from_be_bytes(instance))
+}
+
+fn valid_snapshot(snapshot: &StudioSnapshot) -> bool {
+    snapshot.instance != [0; 16]
+        && project_digest(&snapshot.project) == Some(snapshot.digest)
+        && snapshot.progress.iter().all(|count| *count <= 50)
+}
 
 pub(in crate::ui) enum StudioAction {
     Share(Project),
@@ -62,7 +80,25 @@ impl Iarsee {
         cx: &mut Context<Self>,
     ) {
         use iarsee_native::studio::Request;
-        if !self.rooms.studio_open || !self.rooms.room_controls_visible() {
+        if !self.rooms.studio_open
+            || !self.rooms.room_controls_visible()
+            || expected != self.rooms.studio.as_ref().map(|s| s.instance)
+            || !matches!(self.rooms.stage, Stage::Chat(_))
+            || !self.rooms.studio_pair_current()
+        {
+            return;
+        }
+        if !matches!(action, StudioAction::Stop)
+            && self
+                .rooms
+                .studio
+                .as_ref()
+                .is_some_and(|s| !valid_snapshot(s))
+        {
+            self.rooms.status = Some(
+                "Studio package or instance changed. Stop sharing and review a fresh offer.".into(),
+            );
+            cx.notify();
             return;
         }
         let request = match action {
@@ -105,6 +141,7 @@ impl Iarsee {
         }
         if stop && self.rooms.status.is_none() {
             self.rooms.studio = None;
+            self.rooms.custom.history = Default::default();
         }
         cx.notify();
     }
@@ -112,11 +149,16 @@ impl Iarsee {
     pub(in crate::ui) fn room_studio_panel(&self, cx: &Context<Self>) -> Div {
         let t = &self.ws.theme;
         let panel = col().flex_none().gap_2();
-        if !matches!(self.rooms.stage, Stage::Chat(_))
-            || self.rooms.service.session_binding().is_none()
-        {
+        if !matches!(self.rooms.stage, Stage::Chat(_)) || !self.rooms.studio_pair_current() {
             return panel;
         }
+        let Some(binding) = self.rooms.service.session_binding() else {
+            return panel;
+        };
+        let panel = panel.child(self.panel_note(format!(
+            "Peer fingerprint · {}",
+            iarsee_native::display_pin(binding.peer_pin)
+        )));
         if self.rooms.studio_pending {
             return panel
                 .child(self.panel_note("Waiting for this device to finish the Studio request…"))
@@ -137,7 +179,12 @@ impl Iarsee {
                 );
             };
             let share = project.clone();
+            let Some(digest) = project_digest(project) else {
+                return panel
+                    .child(self.panel_note("Review a valid Studio definition before sharing."));
+            };
             return panel
+                .child(self.panel_note(format!("Definition SHA-256 · {}", iarsee_native::display_pin(digest))))
                 .child(self.panel_note(
                     "Sharing sends the current definition and all attribution to the other device. They can keep a copy. Preview votes and counts stay local.",
                 ))
@@ -153,6 +200,11 @@ impl Iarsee {
                 )));
         };
 
+        if !valid_snapshot(snapshot) {
+            return panel
+                .child(self.panel_note("Studio package or instance could not be verified."))
+                .child(self.studio_button(("Stop sharing", 0), false, || StudioAction::Stop, cx));
+        }
         let (title, stop, access) = match snapshot.phase {
             Phase::Recovery => (
                 "STUDIO · REVIEW RECOVERY",
@@ -201,7 +253,8 @@ impl Iarsee {
                     .child(self.studio_button((stop, 0), false, || StudioAction::Stop, cx)),
             )
             .child(self.panel_note(access))
-            .child(self.panel_note("Review a local copy before stopping if you want to keep this project. Stopping clears the room copy and live values. Sent copies and edits in transit cannot be recalled."))
+            .child(self.panel_note("To share your own version back, review a remix, then stop this instance and send a new offer. Stopping revokes live access. Saved copies remain; sent edits cannot be recalled."))
+            .child(self.panel_note(format!("Instance · {}", instance_label(snapshot.instance))))
             .child(self.panel_note(format!(
                 "Definition SHA-256 · {}",
                 iarsee_native::display_pin(snapshot.digest)
@@ -404,8 +457,9 @@ impl Iarsee {
         let hover = if primary { t.secondary } else { t.border };
         let binding = self.rooms.service.session_binding();
         // An approval must not survive a phase change, even on the same instance.
-        let key = |s: &StudioSnapshot| (s.instance, s.digest, std::mem::discriminant(&s.phase));
+        let key = |s: &StudioSnapshot| (s.instance, s.digest, s.phase);
         let rendered = self.rooms.studio.as_ref().map(key);
+        let canvas = self.app_studio.click_token.clone();
         let button = row()
             .id(id)
             .flex_none()
@@ -435,7 +489,10 @@ impl Iarsee {
                 }
                 let action = action();
                 match &action {
-                    StudioAction::Share(p) if this.app_studio.current_project() != Some(p) => {
+                    StudioAction::Share(p)
+                        if this.app_studio.current_project() != Some(p)
+                            || !std::rc::Rc::ptr_eq(&canvas, &this.app_studio.click_token) =>
+                    {
                         return;
                     }
                     StudioAction::Edit(_)
@@ -448,5 +505,15 @@ impl Iarsee {
                 this.room_studio_action(rendered.map(|key| key.0), action, window, cx);
             },
         )
+    }
+}
+
+impl Rooms {
+    fn studio_pair_current(&self) -> bool {
+        self.service.session_binding().is_some_and(|binding| {
+            binding.local_pin != binding.peer_pin
+                && self.service.device_pin() == Some(binding.local_pin)
+                && self.binding == Some(copies::binding(binding))
+        })
     }
 }
