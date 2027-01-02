@@ -391,6 +391,26 @@ fn theme_name(theme: SuggestedTheme) -> &'static str {
 }
 
 impl Iarsee {
+    pub(super) fn workspace_view(&self) -> (bool, u32) {
+        let Some(launcher) = self.workspace_manager.selected_launcher() else {
+            return (false, self.ws.theme.accent);
+        };
+        let accent = match launcher.effective_theme() {
+            SuggestedTheme::Classic => self.ws.theme.accent,
+            SuggestedTheme::Studio => self.ws.theme.secondary,
+            SuggestedTheme::Terminal => 0x59bf83,
+        };
+        (launcher.preferences().compact, accent)
+    }
+
+    pub(super) fn workspace_action_current(&self, generation: &Arc<()>) -> bool {
+        self.workspace_manager.accepts(
+            generation,
+            self.overlay,
+            self.creator_storage.blocking() || self.file_pending() || self.ws.results.is_some(),
+        )
+    }
+
     pub(super) fn workspace_file_key(
         &mut self,
         k: &Keystroke,
@@ -440,26 +460,6 @@ impl Iarsee {
         }
         cx.notify();
         true
-    }
-
-    pub(super) fn workspace_view(&self) -> (bool, u32) {
-        let Some(launcher) = self.workspace_manager.selected_launcher() else {
-            return (false, self.ws.theme.accent);
-        };
-        let accent = match launcher.effective_theme() {
-            SuggestedTheme::Classic => self.ws.theme.accent,
-            SuggestedTheme::Studio => self.ws.theme.secondary,
-            SuggestedTheme::Terminal => 0x59bf83,
-        };
-        (launcher.preferences().compact, accent)
-    }
-
-    pub(super) fn workspace_action_current(&self, generation: &Arc<()>) -> bool {
-        self.workspace_manager.accepts(
-            generation,
-            self.overlay,
-            self.creator_storage.blocking() || self.file_pending() || self.ws.results.is_some(),
-        )
     }
 
     fn workspace_button(
