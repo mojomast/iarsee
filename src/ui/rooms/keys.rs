@@ -27,6 +27,11 @@ pub(super) enum Target {
     Inline(&'static str, usize, Option<[u8; 16]>),
 }
 
+pub(super) fn retain_cancel(current: Option<Target>, available: &[Target]) -> bool {
+    let cancel = Target::Button(Action::Cancel);
+    current == Some(cancel) && available.contains(&cancel)
+}
+
 // Share the rendered, generation-checked callbacks with keyboard activation.
 // Rebuild on every room render; never retain a project after hiding the room.
 type Activate = Rc<dyn Fn(&mut Iarsee, &mut Window, &mut Context<Iarsee>)>;
@@ -655,6 +660,17 @@ mod tests {
         Action, Binding, CHAT_PAGE, ChatReview, Content, FocusOrder, LineSource, PreviousChat,
         Recovery, RoomLine, Slot, Target::Button, Transcript, Zeroizing,
     };
+
+    #[test]
+    fn outbox_progress_preserves_only_an_eligible_cancel_button() {
+        let cancel = Button(Action::Cancel);
+        let confirm = Button(Action::Outbox(super::outbox::Op::ConfirmHost(1)));
+        let order = [cancel, confirm];
+        assert!(super::retain_cancel(Some(cancel), &order));
+        assert!(!super::retain_cancel(Some(cancel), &[confirm]));
+        assert!(!super::retain_cancel(Some(confirm), &order));
+        assert!(!super::retain_cancel(None, &order));
+    }
 
     #[test]
     fn all_transcripts_page_without_changing_tab_order_or_stealing_scroll_keys() {
