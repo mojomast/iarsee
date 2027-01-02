@@ -7,6 +7,7 @@ mod bundled;
 mod launcher;
 mod personal;
 mod portable;
+pub mod resources;
 
 pub use apps::{Checklist, PixelBoard};
 pub use bundled::BundledTemplate;

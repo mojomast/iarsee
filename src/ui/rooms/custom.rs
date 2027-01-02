@@ -1,4 +1,9 @@
 //! A reviewed layout changes only the local order and starting tab of a LAN room.
+use super::{Iarsee, Overlay, Stage, col, row, tag};
+use gpui_kit::{
+    Context, Div, InteractiveElement, ParentElement, StatefulInteractiveElement, Styled,
+    prelude::FluentBuilder, px, rgb,
+};
 use iarsee_native::Panel;
 use iarsee_workspaces::{Application, Launcher, Panel as WorkspacePanel, Template, WorkspaceId};
 
@@ -67,6 +72,111 @@ impl Custom {
             });
         }
         tabs
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Choice {
+    Apply,
+    Restore,
+    Send,
+    Review,
+    Decline,
+}
+
+impl Iarsee {
+    pub(super) fn custom_workspace_panel(&self, cx: &Context<Self>) -> Div {
+        let t = &self.ws.theme;
+        let rooms = &self.rooms;
+        let binding = rooms.service.session_binding();
+        let current = self.workspace_manager.selected_template();
+        let selected = rooms.custom.template();
+        let button = |label: &'static str, choice: Choice| {
+            let offered = rooms.suggestion.clone();
+            let active = selected.cloned();
+            let template = current.clone();
+            let stage = std::mem::discriminant(&rooms.stage);
+            let generation = self.workspace_manager.generation();
+            row().id(label).px_2().py_1().rounded_sm().cursor_pointer()
+                .text_size(px(12.)).bg(rgb(t.raised)).child(label)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    let rooms = &this.rooms;
+                    if !this.room_visible() || !rooms.room_controls_visible()
+                        || !rooms.workspace_open || rooms.retry_peer.is_some()
+                        || stage != std::mem::discriminant(&rooms.stage)
+                        || rooms.service.session_binding() != binding
+                        || rooms.custom.template() != active.as_ref()
+                        || rooms.suggestion != offered
+                        || !std::sync::Arc::ptr_eq(&generation, &this.workspace_manager.generation())
+                        || this.workspace_manager.selected_template() != template {
+                        return;
+                    }
+                    if choice == Choice::Review {
+                        if this.workspace_manager.reviewing() { return; }
+                        if let Some(suggestion) = this.rooms.suggestion.take() {
+                            this.workspace_manager.review_file(suggestion);
+                            this.open(Overlay::Workspaces, window, cx);
+                        }
+                    } else {
+                        let rooms = &mut this.rooms;
+                        let result = match choice {
+                            Choice::Apply => rooms.custom.apply(template.clone()).map(|_| "Local layout applied. App decisions are unchanged."),
+                            Choice::Restore if rooms.custom.restore() => Ok("Previous layout restored."),
+                            Choice::Send => {
+                                let Some(peer) = binding else { return };
+                                rooms.service.share_workspace(peer, &template).map(|_| "Workspace offer queued. Your peer decides whether to import it.")
+                            }
+                            Choice::Decline => {
+                                rooms.suggestion = None;
+                                Ok("Workspace declined.")
+                            }
+                            _ => return,
+                        };
+                        if result.is_ok() && matches!(choice, Choice::Apply | Choice::Restore) {
+                            if matches!(rooms.stage, Stage::Chat(_)) {
+                                rooms.apps.tab = rooms.initial_tab();
+                            }
+                            rooms.workspace_open = false;
+                        }
+                        rooms.status = Some(result.map(str::to_owned).unwrap_or_else(|e| e));
+                        rooms.keyboard = None;
+                        window.focus(&this.panel_focus, cx);
+                    }
+                    cx.notify();
+                }))
+        };
+        let preview = |template: &Template| {
+            col().gap_1().children(
+                iarsee_workspaces::resources::inspect(template)
+                    .into_iter()
+                    .map(|text| self.panel_note(text)),
+            )
+        };
+        let mut pane = col().flex_none().gap_2();
+        if let Some(suggestion) = &rooms.suggestion {
+            pane = pane
+                .child(tag("FROM YOUR PEER · NOT APPLIED", t.accent))
+                .child(preview(suggestion))
+                .child(
+                    row()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(button("Decline workspace", Choice::Decline))
+                        .when(!self.workspace_manager.reviewing(), |r| {
+                            r.child(button("Review in Workspace Manager", Choice::Review))
+                        }),
+                );
+        }
+        if self.workspace_manager.reviewing() {
+            return pane.child(self.panel_note("Finish the pending review in /workspaces first."));
+        }
+        pane.child(tag("SELECTED IN WORKSPACE MANAGER", t.accent))
+            .child(preview(&current))
+            .child(self.panel_note("Apply changes your starting tab and tab order only. Sharing sends the suggestions above, without names, messages, app contents or grants."))
+            .child(row().flex_wrap().gap_2()
+                .child(button("Apply tab layout", Choice::Apply))
+                .when(rooms.custom.previous.is_some(), |r| r.child(button("Restore previous layout", Choice::Restore)))
+                .when(binding.is_some(), |r| r.child(button("Share these suggestions", Choice::Send))))
     }
 }
 

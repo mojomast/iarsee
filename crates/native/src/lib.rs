@@ -6,6 +6,8 @@ pub mod exchange;
 mod retry;
 #[cfg(test)]
 mod retry_tests;
+pub mod studio;
+mod workspace;
 use apps::{Apps, Command, Gate};
 pub use apps::{Panel, Snapshot};
 use iarsee_direct::{Device, Host, fingerprint, inspect, join};
@@ -67,6 +69,9 @@ impl From<iarsee_direct::Error> for EndReason {
 
 pub enum Event {
     Apps(Box<Snapshot>),
+    Studio(Option<Box<studio::Snapshot>>),
+    StudioError(String),
+    Workspace(iarsee_workspaces::Template),
     Invitation(String),
     Connected(String),
     Text(String),
@@ -97,6 +102,8 @@ struct Session {
     peer_revoked: [u64; 2],
     checklist: apps::ChecklistSlots,
     displayed: [Option<[u8; 16]>; 2],
+    studio: Option<([u8; 16], studio::Phase)>,
+    retired: Option<[u8; 16]>,
     next: u64,
     connected: bool,
     binding: Arc<OnceLock<SessionBinding>>,
@@ -264,8 +271,8 @@ impl Service {
             Pairing::Retry => Some(self.begin_retry(remote, &start)?),
         };
         let (commands, edits) = mpsc::channel(32);
-        // One outstanding approval and one cancellation per built-in app.
-        let (controls, priority) = mpsc::channel(4);
+        // One approval and one cancellation per built-in, plus Studio stop.
+        let (controls, priority) = mpsc::channel(5);
         // A transient write must never compete with receipts for event slots.
         let (progress, writing) = watch::channel(None);
         let rx = Commands {
@@ -303,12 +310,65 @@ impl Service {
             peer_revoked: [0; 2],
             checklist,
             displayed: [None; 2],
+            studio: None,
+            retired: None,
             next: 1,
             connected: false,
             binding,
         });
         Ok(())
     }
+    /// Offer shared suggestions only. This grants no application access.
+    pub fn share_workspace(
+        &mut self,
+        binding: SessionBinding,
+        template: &iarsee_workspaces::Template,
+    ) -> Result<(), String> {
+        if self.session_binding() != Some(binding) {
+            return Err(LOST.into());
+        }
+        let op = workspace::encode(template)?;
+        self.session
+            .as_ref()
+            .ok_or(LOST)?
+            .commands
+            .try_send(Command::Workspace(op))
+            .map_err(|_| BUSY.into())
+    }
+
+    /// A decision is valid only for the displayed offer in this session.
+    /// Stop overtakes queued edits; an in-flight write cannot be withdrawn.
+    pub fn studio(
+        &mut self,
+        expected: Option<[u8; 16]>,
+        request: studio::Request,
+    ) -> Result<(), String> {
+        use studio::{Phase, Request};
+        let s = self.session.as_mut().filter(|s| s.connected).ok_or(LOST)?;
+        if expected != s.studio.map(|(id, _)| id) {
+            return Err("The Studio instance changed. Review it again.".into());
+        }
+        match (&request, s.studio) {
+            (Request::Share(project), None) => {
+                iarsee_studio::export(project)?;
+                studio::check_size(project)?;
+            }
+            (Request::Approve, Some((_, Phase::Review)))
+            | (Request::Edit(_), Some((_, Phase::Active))) => {}
+            (Request::Stop, Some((id, _))) => {
+                let permit = s.controls.try_reserve().map_err(|_| BUSY)?;
+                s.retired = Some(id);
+                s.studio = None;
+                permit.send(Command::Studio(expected, Box::new(request)));
+                return Ok(());
+            }
+            _ => return Err("This Studio action is no longer available.".into()),
+        }
+        s.commands
+            .try_send(Command::Studio(expected, Box::new(request)))
+            .map_err(|_| BUSY.into())
+    }
+
     pub fn send(&mut self, text: &str) -> Result<u64, String> {
         if !printable(text, 4096) {
             return Err("Send 1–4096 UTF-8 bytes without control characters.".into());
@@ -349,6 +409,15 @@ impl Service {
             Err(mpsc::error::TryRecvError::Disconnected) => Event::Ended(EndReason::Interrupted),
         };
         match event {
+            Event::Studio(ref mut next) => {
+                if next
+                    .as_ref()
+                    .is_some_and(|state| Some(state.instance) == s.retired)
+                {
+                    *next = None;
+                }
+                s.studio = next.as_ref().map(|state| (state.instance, state.phase));
+            }
             Event::Apps(ref mut snapshot) => {
                 snapshot.reconcile(&s.gate, &mut s.requested);
                 s.checklist.observe(snapshot);
@@ -589,6 +658,20 @@ async fn run(
                             pending.insert(sent.1,id);
                             events.try_send(Event::Submitted(id)).map_err(|_|Limit)?;
                         }
+                        Some(Command::Workspace(op))=>{
+                            let (_, bytes) = room.application(op).map_err(|_|Limit)?;
+                            write(&mut writer, &bytes).await?;
+                        }
+                        Some(Command::Studio(expected, request))=>{
+                            match apps.studio.local(*request, expected) {
+                                Ok(op) => {
+                                    let (_,bytes)=room.application(op).map_err(|_|Limit)?;
+                                    write(&mut writer,&bytes).await?;
+                                    publish_studio(&apps.studio, events)?;
+                                }
+                                Err(error) => events.try_send(Event::StudioError(error)).map_err(|_|Limit)?,
+                            }
+                        }
                         Some(cmd)=>{
                             if let Some(op)=apps.local(cmd).map_err(|_|Protocol)? {
                                 let (_,bytes)=room.application(op).map_err(|_|Limit)?;
@@ -631,6 +714,16 @@ async fn run(
                 }
                 return Err(EndReason::PeerLeft);
             }
+            Effect::Applied(_, Change::App(op)) if workspace::handles(&op) => {
+                let template = workspace::decode(op).map_err(|_| Protocol)?;
+                events
+                    .try_send(Event::Workspace(template))
+                    .map_err(|_| Limit)?;
+            }
+            Effect::Applied(_, Change::App(op)) if studio::handles(&op) => {
+                apps.studio.remote(op).map_err(|_| Protocol)?;
+                publish_studio(&apps.studio, events)?;
+            }
             Effect::Applied(_, Change::App(op)) => {
                 apps.remote(op).map_err(|_| Protocol)?;
                 apps.notify(events).map_err(|_| Limit)?;
@@ -655,4 +748,10 @@ async fn run(
             write(&mut writer, &reply).await?;
         }
     }
+}
+
+fn publish_studio(state: &studio::Studio, events: &Events) -> Result<(), EndReason> {
+    events
+        .try_send(Event::Studio(state.snapshot().map(Box::new)))
+        .map_err(|_| EndReason::Limit)
 }

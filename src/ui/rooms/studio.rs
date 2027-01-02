@@ -28,6 +28,77 @@ fn live_view(snapshot: &StudioSnapshot) -> Option<&View> {
 }
 
 impl Iarsee {
+    pub(in crate::ui) fn studio_room_link(&self, cx: &Context<Self>) -> Option<Stateful<Div>> {
+        let binding = self.rooms.service.session_binding()?;
+        let token = self.app_studio.click_token.clone();
+        Some(
+            row()
+                .id("studio-room")
+                .cursor_pointer()
+                .px_2()
+                .py_1()
+                .bg(rgb(self.ws.theme.raised))
+                .child("Review in live room…")
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if this.rooms.service.session_binding() == Some(binding)
+                        && this.ws.results.is_none()
+                        && this.take_studio_click(&token)
+                    {
+                        this.open(Overlay::Rooms, window, cx);
+                        this.rooms.studio_open = true;
+                        this.rooms.workspace_open = false;
+                        cx.notify();
+                    }
+                })),
+        )
+    }
+
+    pub(super) fn room_studio_action(
+        &mut self,
+        expected: Option<[u8; 16]>,
+        action: StudioAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use iarsee_native::studio::Request;
+        if !self.rooms.studio_open || !self.rooms.room_controls_visible() {
+            return;
+        }
+        let request = match action {
+            StudioAction::Inspect | StudioAction::Remix => {
+                let Some(state) = &self.rooms.studio else {
+                    return;
+                };
+                match self
+                    .app_studio
+                    .review_room(state.project.clone(), matches!(action, StudioAction::Remix))
+                {
+                    Ok(()) => self.open(Overlay::AppStudio, window, cx),
+                    Err(error) => self.rooms.status = Some(error),
+                }
+                cx.notify();
+                return;
+            }
+            StudioAction::Share(project) => Request::Share(project),
+            StudioAction::Approve => Request::Approve,
+            StudioAction::Edit(edit) => Request::Edit(edit),
+            StudioAction::Stop => Request::Stop,
+        };
+        let stop = matches!(request, Request::Stop);
+        let decision = matches!(request, Request::Share(_) | Request::Approve);
+        if self.rooms.studio_pending && !stop {
+            return;
+        }
+        self.rooms.status = self.rooms.service.studio(expected, request).err();
+        if self.rooms.status.is_none() && (decision || stop) {
+            self.rooms.studio_pending = true;
+        }
+        if stop && self.rooms.status.is_none() {
+            self.rooms.studio = None;
+        }
+        cx.notify();
+    }
+
     pub(in crate::ui) fn room_studio_panel(&self, cx: &Context<Self>) -> Div {
         let t = &self.ws.theme;
         let panel = col().flex_none().gap_2();
@@ -35,6 +106,18 @@ impl Iarsee {
             || self.rooms.service.session_binding().is_none()
         {
             return panel;
+        }
+        if self.rooms.studio_pending {
+            return panel
+                .child(self.panel_note("Waiting for this device to finish the Studio request…"))
+                .when(self.rooms.studio.is_some(), |p| {
+                    p.child(self.studio_button(
+                        ("Stop sharing", 0),
+                        false,
+                        || StudioAction::Stop,
+                        cx,
+                    ))
+                });
         }
         let Some(snapshot) = &self.rooms.studio else {
             let panel = panel.child(tag("LIVE STUDIO · OFF", t.accent));
@@ -88,6 +171,7 @@ impl Iarsee {
                     .child(self.studio_button((stop, 0), false, || StudioAction::Stop, cx)),
             )
             .child(self.panel_note(access))
+            .child(self.panel_note("Stopping discards live values. Copies already sent and edits in transit cannot be recalled."))
             .child(self.panel_note(format!(
                 "Definition SHA-256 · {}",
                 iarsee_native::display_pin(snapshot.digest)

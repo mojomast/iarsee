@@ -6,6 +6,14 @@ use iarsee_studio::{Project, View, live::Live};
 use sha2::{Digest, Sha256};
 
 const MAX_DATA: usize = 2048;
+const OFFER_HEADER: usize = 17;
+
+pub(crate) fn check_size(project: &Project) -> Result<(), String> {
+    if serde_json::to_vec(project).map_err(|_| INVALID)?.len() + OFFER_HEADER > MAX_DATA {
+        return Err("Studio offer exceeds 2,048 bytes.".into());
+    }
+    Ok(())
+}
 const INVALID: &str = "Invalid Studio operation.";
 const STALE: &str = "This Studio instance is no longer available.";
 const INACTIVE: &str = "Both devices must approve this Studio project first.";

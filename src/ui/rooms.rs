@@ -13,10 +13,12 @@ use zeroize::Zeroizing;
 
 mod apps;
 mod companion;
+mod custom;
 mod identity;
 mod keys;
 mod outbox;
 mod personal;
+mod studio;
 mod template;
 pub(crate) use keys::bind_room_keys;
 mod view;
@@ -68,6 +70,8 @@ pub(super) enum Action {
     JoinAgain,
     PreviousChat,
     Preset(BundledTemplate),
+    WorkspaceOptions,
+    LiveStudio,
     CopyTemplate,
     ReviewTemplate,
     UseTemplate(BundledTemplate),
@@ -356,6 +360,12 @@ pub(super) struct Rooms {
     invite: Entity<InputState>,
     message: Entity<InputState>,
     apps: apps::Apps,
+    studio: Option<iarsee_native::studio::Snapshot>,
+    studio_open: bool,
+    studio_pending: bool,
+    custom: custom::Custom,
+    workspace_open: bool,
+    suggestion: Option<iarsee_workspaces::Template>,
     unread: bool,
     lines: VecDeque<RoomLine>,
     status: Option<String>,
@@ -485,6 +495,12 @@ impl Rooms {
             invite: cx.new(|cx| InputState::new(window, cx).masked(true)),
             message,
             apps: apps::Apps::new(window, cx),
+            studio: None,
+            studio_open: false,
+            studio_pending: false,
+            custom: Default::default(),
+            workspace_open: false,
+            suggestion: None,
             unread: false,
             lines: VecDeque::new(),
             status: None,
@@ -525,6 +541,8 @@ impl Rooms {
     }
 
     pub(super) fn hide(&mut self, window: &mut Window, cx: &mut Context<Iarsee>) {
+        self.studio_open = false;
+        self.workspace_open = false;
         self.apps.close_companions();
         let closing_outbox = self.outbox.is_some();
         self.close_outbox(window, cx);
@@ -556,6 +574,7 @@ impl Rooms {
     }
 
     fn reset(&mut self, window: &mut Window, cx: &mut Context<Iarsee>) {
+        self.reset_extensions();
         self.outbox = None;
         self.layout_review = None;
         self.identity.discard_result();
@@ -572,6 +591,33 @@ impl Rooms {
         self.apps.reset(window, cx);
         self.clear_setup(window, cx);
         self.clear_composer(window, cx);
+    }
+
+    fn reset_extensions(&mut self) {
+        self.custom.reset();
+        self.suggestion = None;
+        self.studio = None;
+        self.studio_pending = false;
+        self.studio_open = false;
+        self.workspace_open = false;
+    }
+
+    fn initial_tab(&self) -> Option<Panel> {
+        if self.custom.template().is_some() {
+            self.custom.first()
+        } else {
+            first_tool(self.preset)
+        }
+    }
+
+    fn room_controls_visible(&self) -> bool {
+        self.chat_review.is_none()
+            && self.layout_review.is_none()
+            && self.outbox.is_none()
+            && !self
+                .previous
+                .as_ref()
+                .is_some_and(|chat| chat.page.is_some())
     }
 
     fn name(&self, cx: &Context<Iarsee>) -> Result<String, String> {
@@ -723,15 +769,36 @@ impl Rooms {
                     Request::Save(binding, Content::Draft(Zeroizing::new(value.to_string()))),
                 )?;
             }
+            (Action::LiveStudio, Stage::Chat(_)) => {
+                self.studio_open = !self.studio_open;
+                self.workspace_open = false;
+            }
+            (Action::WorkspaceOptions, Stage::Create | Stage::Join | Stage::Chat(_))
+                if self.retry_peer.is_none() =>
+            {
+                self.workspace_open = !self.workspace_open;
+                self.studio_open = false;
+            }
             (Action::Preset(preset), Stage::Create | Stage::Join) if self.retry_peer.is_none() => {
+                self.custom.reset();
                 self.preset = preset
             }
             (Action::CopyTemplate, Stage::Create | Stage::Join) if self.retry_peer.is_none() => {
-                let text = template::export(self.preset)?;
+                let text = match self.custom.template() {
+                    Some(t) => {
+                        String::from_utf8(t.export_json().map_err(|_| "Invalid workspace.")?)
+                            .map_err(|_| "Invalid workspace.")?
+                    }
+                    None => template::export(self.preset)?,
+                };
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
                 self.status = Some(format!(
                     "{} template copied as JSON. Clipboard history may keep a copy.",
-                    self.preset.name()
+                    if self.custom.template().is_some() {
+                        "Custom"
+                    } else {
+                        self.preset.name()
+                    }
                 ));
             }
             (Action::ReviewTemplate, Stage::Create | Stage::Join) if self.retry_peer.is_none() => {
@@ -741,7 +808,12 @@ impl Rooms {
                     suggestion: template::review(text.as_deref().unwrap_or_default())?,
                 };
             }
-            (_, Stage::Template { .. }) => self.stage.finish_template(action, &mut self.preset),
+            (_, Stage::Template { suggestion, .. }) => {
+                if action == Action::UseTemplate(*suggestion) {
+                    self.custom.reset();
+                }
+                self.stage.finish_template(action, &mut self.preset);
+            }
             (Action::SaveIdentity, Stage::Home) => {
                 self.identity
                     .start(identity::Operation::Save, &self.service)?;
@@ -1039,7 +1111,8 @@ impl Iarsee {
                     rooms.binding = rooms.service.session_binding().map(copies::binding);
                     rooms.unread = false;
                     rooms.stage = Stage::Chat(name);
-                    rooms.apps.tab = first_tool(rooms.preset);
+                    rooms.apps.tab = rooms.initial_tab();
+                    rooms.workspace_open = false;
                     rooms.status = retried.then(|| {
                         "Reconnected. No messages were resent. Apps require new approvals.".into()
                     });
@@ -1065,6 +1138,22 @@ impl Iarsee {
                         rooms.status = None;
                     }
                 }
+                (Event::Workspace(template), Stage::Chat(_)) => {
+                    // Never swap a pending review under the user's pointer.
+                    if rooms.suggestion.is_none() {
+                        rooms.suggestion = Some(template);
+                    } else {
+                        rooms.status = Some("Another workspace arrived while a review was pending. Ask your peer to resend it after review.".into());
+                    }
+                }
+                (Event::Studio(snapshot), Stage::Chat(_)) => {
+                    rooms.studio_pending = false;
+                    rooms.studio = snapshot.map(|state| *state);
+                }
+                (Event::StudioError(error), Stage::Chat(_)) => {
+                    rooms.studio_pending = false;
+                    rooms.status = Some(error);
+                }
                 (Event::Apps(snapshot), Stage::Chat(_)) => {
                     rooms.apps.apply(*snapshot, window, cx);
                     if visible
@@ -1087,6 +1176,7 @@ impl Iarsee {
                         reason,
                         reviewing: false,
                     };
+                    rooms.reset_extensions();
                     if !outbox_changed {
                         rooms.status = None;
                     }

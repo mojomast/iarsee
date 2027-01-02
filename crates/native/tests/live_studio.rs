@@ -200,6 +200,41 @@ fn remix(received: &Project) -> Project {
     editor.project().clone()
 }
 
+async fn workspace_roundtrip(service: &mut Service, host: bool) {
+    use iarsee_workspaces::{
+        Application, BundledTemplate, Panel, RecipePosition, Theme, WorkspaceRecipe,
+    };
+    let binding = service.session_binding().unwrap();
+    let mut recipe = WorkspaceRecipe::from_preset(BundledTemplate::CreativeStudio);
+    recipe.set_theme(Theme::Terminal).unwrap();
+    recipe
+        .move_panel(
+            Panel::Application(Application::PixelBoard),
+            RecipePosition::Primary(0),
+        )
+        .unwrap();
+    if host {
+        service.share_workspace(binding, recipe.template()).unwrap();
+    } else {
+        let Event::Workspace(received) = next(service).await else {
+            panic!("missing layout")
+        };
+        assert_eq!(&received, recipe.template());
+        recipe = WorkspaceRecipe::from_template(received);
+    }
+    recipe.set_theme(Theme::Classic).unwrap();
+    if host {
+        let Event::Workspace(returned) = next(service).await else {
+            panic!("missing variation")
+        };
+        assert_eq!(&returned, recipe.template());
+    } else {
+        service.share_workspace(binding, recipe.template()).unwrap();
+    }
+    assert!(service.paint(0, 0, 1).is_err());
+    assert!(service.add_item("still disabled").is_err());
+}
+
 async fn exercise(dir: &Path, host: bool) {
     let mut service = Service::new(&Handle::current());
     publish(
@@ -208,6 +243,8 @@ async fn exercise(dir: &Path, host: bool) {
         &service.card().unwrap(),
     );
     let room = pair(&mut service, dir, host, "invite").await;
+    let original_binding = service.session_binding().unwrap();
+    workspace_roundtrip(&mut service, host).await;
     let source = host.then(original);
     let first = offer(&mut service, dir, "original", source.as_ref()).await;
     assert_eq!(first.project.title, "Club picnic");
@@ -272,6 +309,14 @@ async fn exercise(dir: &Path, host: bool) {
     }
     assert!(service.session_binding().is_none());
     assert_ne!(pair(&mut service, dir, host, "reinvite").await, room);
+    assert!(
+        service
+            .share_workspace(
+                original_binding,
+                &iarsee_workspaces::BundledTemplate::Classic.template()
+            )
+            .is_err()
+    );
     denied(&mut service, reverse.instance, increment()).await;
     if host {
         publish(dir, "repaired", "ready");

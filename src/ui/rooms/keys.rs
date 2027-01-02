@@ -274,6 +274,7 @@ impl Rooms {
             Stage::Create | Stage::Join => {
                 let mut order = vec![Button(CopyTemplate), Button(ReviewTemplate)];
                 order.extend(PRESETS.map(|preset| Button(Preset(preset))));
+                order.push(Button(WorkspaceOptions));
                 order.extend(if matches!(self.stage, Stage::Create) {
                     [
                         Input(Field::Name),
@@ -296,11 +297,8 @@ impl Rooms {
             Stage::Waiting(_) => vec![Button(CopyInvite), Button(Cancel)],
             Stage::StartingHost | Stage::Connecting => vec![Button(Cancel)],
             Stage::Chat(_) => {
-                let mut order = vec![
-                    Button(Tab(None)),
-                    Button(Tab(Some(Panel::Board))),
-                    Button(Tab(Some(Panel::List))),
-                ];
+                let mut order = self.custom.tabs().map(|tab| Button(Tab(tab))).to_vec();
+                order.extend([Button(LiveStudio), Button(WorkspaceOptions)]);
                 if let Some(panel) = self.apps.tab {
                     self.apps.append_focus_order(panel, &mut order);
                 } else {

@@ -268,6 +268,17 @@ impl Studio {
         Ok(())
     }
 
+    pub(super) fn review_room(&mut self, project: Project, remix: bool) -> Result<(), String> {
+        if !self.on_canvas() {
+            return Err("Finish the current Studio review or edit first.".into());
+        }
+        self.begin_review(project, if remix { Intent::Remix } else { Intent::Open })?;
+        self.status = Ok(
+            "Room copy · Check attribution. Opening replaces the current canvas. Cancel to keep it.",
+        );
+        Ok(())
+    }
+
     pub(super) fn review_file(&mut self, project: Project) -> Result<(), String> {
         let result = self.begin_review(project, Intent::Open);
         self.status = result
@@ -969,7 +980,7 @@ impl Panel<'_> {
         if editing {
             actions = actions.child(self.button("Controls", 0, Op::Controls));
         }
-        pane = pane.child(actions);
+        pane = pane.child(actions.children(self.ui.studio_room_link(cx)));
         if let Some(i) = studio.slot {
             let saved = &studio.snapshots[i];
             let status = if saved.project == *p {

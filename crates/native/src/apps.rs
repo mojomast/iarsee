@@ -110,6 +110,8 @@ impl ChecklistSlots {
 pub(super) type Gate = Arc<[AtomicU64; 2]>;
 pub(super) enum Command {
     Text(u64, String),
+    Studio(Option<[u8; 16]>, Box<super::studio::Request>),
+    Workspace(Operation),
     Allow(Panel, bool, u64, u64),
     Edit(Panel, [u8; 16], sdk::Action),
 }
@@ -281,6 +283,7 @@ impl Slot {
     }
 }
 pub(super) struct Apps {
+    pub(super) studio: super::studio::Studio,
     room: [u8; 32],
     slots: [Slot; 2],
     local: usize,
@@ -297,6 +300,7 @@ impl Apps {
         gate: Gate,
     ) -> Self {
         Self {
+            studio: super::studio::Studio::new(id, creator),
             room: Sha256::digest(id.0).into(),
             slots: [
                 Slot::new(sdk::Package::PixelBoard, "iarsee.pixel-board/1"),
@@ -310,7 +314,7 @@ impl Apps {
     }
     pub(super) fn local(&mut self, cmd: Command) -> Result<Option<Operation>, &'static str> {
         let (app, instance, data) = match cmd {
-            Command::Text(..) => unreachable!(),
+            Command::Text(..) | Command::Studio(..) | Command::Workspace(_) => unreachable!(),
             Command::Allow(panel, enable, serial, seen) => {
                 let slot = &mut self.slots[panel as usize];
                 if serial != slot.serial[self.local] + 1 {

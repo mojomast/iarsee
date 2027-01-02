@@ -37,12 +37,31 @@ impl Iarsee {
                             false,
                         )),
                 )
-                .child(row().flex_wrap().gap_1().children(
-                    PRESETS.map(|p| button(p.name(), Action::Preset(p), rooms.preset == p)),
+                .child(row().flex_wrap().gap_1().children(PRESETS.map(|p| {
+                    button(
+                        p.name(),
+                        Action::Preset(p),
+                        rooms.custom.template().is_none() && rooms.preset == p,
+                    )
+                })))
+                .child(button(
+                    if rooms.custom.template().is_some() {
+                        "Custom workspace selected"
+                    } else {
+                        "Use Workspace Manager layout"
+                    },
+                    Action::WorkspaceOptions,
+                    rooms.workspace_open,
                 ))
-                .when(rooms.preset == BundledTemplate::Friends, |panel| {
-                    panel.child(note("Start in Chat. Use Checklist later to plan together."))
+                .when(rooms.workspace_open, |panel| {
+                    panel.child(self.custom_workspace_panel(cx))
                 })
+                .when(
+                    rooms.custom.template().is_none() && rooms.preset == BundledTemplate::Friends,
+                    |panel| {
+                        panel.child(note("Start in Chat. Use Checklist later to plan together."))
+                    },
+                )
         };
         let restore_hint = || note("Saved device? Cancel setup and restore it in LAN Rooms first.");
         let retry = rooms.retry_peer.is_some();
@@ -254,10 +273,19 @@ impl Iarsee {
                 .child(button("Copy invitation", Action::CopyInvite, true)),
             Stage::Connecting => panel.child(note("Connecting to the verified host…")),
             Stage::Chat(peer) => panel
-                .child(tag(format!("{}  /  Direct TLS  ·  {peer}",rooms.preset.name()), t.accent).truncate())
+                .child(tag(format!("{}  /  Direct TLS  ·  {peer}",if rooms.custom.template().is_some() {"Custom"} else {rooms.preset.name()}), t.accent).truncate())
                 .when(rooms.can_review_chat(), |panel| panel.child(self.review_chat_button(cx)))
                 .child(note("Hiding closes read-only windows while chat and app sharing continue. Return with /rooms. Leaving clears live chat and the composer. Saved copies stay on this device."))
-                .child(self.room_tabs(cx))
+                .child(self.room_tabs(cx)
+                    .child(button(match rooms.studio.as_ref().map(|s| s.phase) {
+                        Some(iarsee_native::studio::Phase::Review) => "Studio · Review offer",
+                        Some(iarsee_native::studio::Phase::Active) => "Studio · Live",
+                        Some(iarsee_native::studio::Phase::Offered) => "Studio · Waiting",
+                        None => "Live Studio",
+                    }, Action::LiveStudio, rooms.studio_open))
+                    .child(button(if rooms.suggestion.is_some() { "Workspace · Review" } else { "Workspace" }, Action::WorkspaceOptions, rooms.workspace_open)))
+                .when(rooms.studio_open, |panel| panel.child(self.room_studio_panel(cx)))
+                .when(rooms.workspace_open, |panel| panel.child(self.custom_workspace_panel(cx)))
                 .child(match rooms.apps.tab {
                     Some(app) => self.room_app(app, cx),
                     None => self.room_chat(peer, cx),

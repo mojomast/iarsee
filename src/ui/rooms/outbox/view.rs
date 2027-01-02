@@ -1,4 +1,5 @@
 use super::*;
+use iarsee_delivery::lifecycle::Lifecycle;
 
 fn body_text(body: &iarsee_delivery::Body) -> String {
     // Loaded::read validates every body before the panel becomes visible.
@@ -6,11 +7,8 @@ fn body_text(body: &iarsee_delivery::Body) -> String {
 }
 
 fn pending_label(submitted_through: u64, sequence: u64) -> String {
-    if sequence <= submitted_through {
-        format!("Outgoing #{sequence} · Needs attention · Delivery unconfirmed · May have arrived")
-    } else {
-        format!("Outgoing #{sequence} · Queued locally")
-    }
+    let status = Lifecycle::pending(submitted_through, sequence);
+    format!("Outgoing #{sequence} · {}", status.label())
 }
 
 fn exchange_selection(pending: usize, first: Option<u64>, send: bool) -> String {
@@ -28,17 +26,7 @@ fn exchange_selection(pending: usize, first: Option<u64>, send: bool) -> String 
 // Submission records intent before network I/O. Even a failed exchange can
 // leave a delivered message here if the local receipt was never committed.
 fn retry_hint(submitted_through: u64, sequence: u64, selected: bool) -> Option<&'static str> {
-    if sequence > submitted_through {
-        None
-    } else if selected {
-        Some(
-            "Retry selected. Check with your peer before confirming. Their device may have acknowledged this message even if the receipt wasn’t saved.",
-        )
-    } else {
-        Some(
-            "A failed exchange can still deliver text. Check with your peer before retrying. Use Include first message; retyping creates a new message.",
-        )
-    }
+    Lifecycle::pending(submitted_through, sequence).retry_hint(selected)
 }
 
 fn draft_hint(has_text: bool, pending: usize) -> &'static str {
