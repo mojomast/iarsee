@@ -197,6 +197,8 @@ impl Membership {
             revision -= 1;
             let subject = members.iter().position(|(p, _)| *p == event.subject);
             match (event.action, event.previous_role, subject) {
+                (Action::SelfUpdated, Some(old), Some(i))
+                    if event.actor == event.subject && members[i].1 == old => {}
                 (Action::RoleChanged(role), Some(old), Some(i))
                     if role != old && members[i].1 == role =>
                 {
@@ -217,10 +219,12 @@ impl Membership {
             if !matches!(event.action, Action::RoleChanged(_)) {
                 epoch = epoch.checked_sub(1).ok_or(Error::InvalidCheckpoint)?;
             }
-            // Leave is committed by any survivor. All other decisions
-            // require admin authority immediately *before* the transition.
+            // Any survivor may commit a leave or update its own leaf.
+            // Other decisions require admin authority before the transition.
             if !members.iter().any(|(p, r)| {
-                *p == event.actor && (event.action == Action::Left || *r == Role::Admin)
+                *p == event.actor
+                    && (matches!(event.action, Action::Left | Action::SelfUpdated)
+                        || *r == Role::Admin)
             }) {
                 return Err(Error::InvalidCheckpoint);
             }
@@ -319,6 +323,10 @@ mod tests {
         assert_eq!(policy.history()[3].action, Action::Removed);
         for departed in [pin(1), pin(3)] {
             assert_eq!(policy.role(&departed), None);
+            assert_eq!(
+                policy.advance_epoch(&head, &departed, roster(5, &[2]), 8),
+                Err(Error::NotMember)
+            );
             assert_eq!(
                 policy.invite(&head, &departed, &pin(5), 8, 12).err(),
                 Some(Error::NotMember)
@@ -471,6 +479,49 @@ mod tests {
                 Some(Error::StaleHead)
             );
         }
+    }
+
+    #[test]
+    fn self_update_history_requires_the_same_member_and_role_at_that_epoch() {
+        let mut policy = initial();
+        let approved = [(pin(1), Admin), (pin(2), Member)];
+        let current = || roster(2, &[1, 2]);
+        policy
+            .advance_epoch(&policy.head(), &pin(2), current(), 7)
+            .unwrap();
+        policy
+            .set_role(&policy.head(), &pin(1), &pin(2), Admin)
+            .unwrap();
+        policy
+            .set_role(&policy.head(), &pin(2), &pin(2), Member)
+            .unwrap();
+        let bytes = policy.encode_checkpoint(&current()).unwrap();
+        let restore = |data: &[u8]| {
+            Membership::restore_checkpoint(data, current(), &approved, &policy.head())
+        };
+        let mut restored = restore(&bytes).unwrap();
+        assert!(restored.encode_checkpoint(&current()).unwrap() == bytes);
+        assert_eq!(
+            restored.advance_epoch(&restored.head(), &pin(2), roster(3, &[1, 2]), 6),
+            Err(Error::ClockRegressed)
+        );
+        let reject = |edit: fn(&mut StoredEvent)| {
+            let mut snapshot: Snapshot = serde_json::from_slice(&bytes).unwrap();
+            edit(&mut snapshot.history[0]);
+            assert_eq!(
+                restore(&serde_json::to_vec(&snapshot).unwrap()).err(),
+                Some(Error::InvalidCheckpoint)
+            );
+        };
+        reject(|e| e.actor = (&pin(1)).into());
+        reject(|e| e.subject = (&pin(1)).into());
+        reject(|e| e.previous_role = Some(Admin));
+        reject(|e| e.previous_role = None);
+        reject(|e| e.epoch = 1);
+        reject(|e| {
+            e.actor = (&pin(3)).into();
+            e.subject = (&pin(3)).into();
+        });
     }
 
     #[test]

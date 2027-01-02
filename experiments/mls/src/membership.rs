@@ -7,10 +7,11 @@
 //! has no wire format, identity service, consensus or freshness mechanism.
 //! The local checkpoint requires authenticated, confidential host storage.
 //!
-//! Before merging, check the entire authenticated Commit (including proposal
+//! For membership changes, check the entire authenticated Commit (including proposal
 //! origins and any update path) and call [`Membership::authorize`]. Serialize
 //! selection, merge and [`Membership::accept`]; release a Welcome only after
-//! success. If MLS advanced and acceptance failed, stop using that session.
+//! success. For an independently selected self-update use [`Membership::advance_epoch`].
+//! If MLS advanced and acceptance failed, stop using that session.
 //! Role changes and invitations are local decisions. MLS does not distribute
 //! them or authenticate the policy revision; that is the caller's responsibility.
 
@@ -171,6 +172,8 @@ pub enum Action {
     Removed,
     Left,
     RoleChanged(Role),
+    /// The actor updated its own MLS leaf without changing any pin or role.
+    SelfUpdated,
 }
 
 /// Recent successful transitions only. Eviction never restores authority.
@@ -535,6 +538,48 @@ impl Membership {
             return Err(Error::WrongRoster);
         }
         self.record(selected.epoch, members, commit.committer, subject, action)
+    }
+
+    /// Record one externally ordered, authenticated MLS self-update.
+    ///
+    /// Before merging, the caller must check the source roster and original
+    /// head, authenticate the member sender and matching update path, reject
+    /// all proposals, and independently select this exact Commit. Serialize
+    /// selection, merge and this call. Supply the settled successor `next`
+    /// after comparing its authenticator with the selected staged Commit.
+    /// Pins and roster equality alone cannot establish origin or ordering.
+    pub fn advance_epoch(
+        &mut self,
+        base: &Head,
+        actor: &Pin,
+        next: Roster,
+        now: u64,
+    ) -> Result<(), Error> {
+        self.check_head(base)?;
+        self.role(actor).ok_or(Error::NotMember)?;
+        if next.epoch.group != base.epoch.group {
+            return Err(Error::WrongGroup);
+        }
+        if base.epoch().checked_add(1) != Some(next.epoch.number)
+            || next.epoch.authenticator == base.epoch.authenticator
+        {
+            return Err(Error::WrongEpoch);
+        }
+        if !next.matches(&self.members) {
+            return Err(Error::WrongRoster);
+        }
+        // Keep the successor checkpointable even at counter boundaries.
+        if next.epoch.number == u64::MAX || base.revision >= u64::MAX - 1 || now == u64::MAX {
+            return Err(Error::Capacity);
+        }
+        self.advance_clock(now)?;
+        self.record(
+            next.epoch,
+            self.members.clone(),
+            actor,
+            actor,
+            Action::SelfUpdated,
+        )
     }
 
     fn record(

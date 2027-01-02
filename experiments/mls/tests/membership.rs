@@ -340,6 +340,78 @@ fn reopen_checkpoint(policy: Membership, current: &Roster) -> Zeroizing<Vec<u8>>
 }
 
 #[test]
+fn ordered_member_self_update_survives_restart_and_admin_removal() {
+    let [alice, bob, carol] = ["Alice", "Bob", "Carol"].map(Device::new);
+    let (mut policy, [a, mut b, mut c]) = bootstrap([&alice, &bob, &carol]);
+    let base = policy.head();
+    policy
+        .check_roster(&verified_roster(&b, &bob.pin).unwrap())
+        .unwrap();
+    let update = c
+        .self_update(
+            &carol.provider,
+            &carol.signer,
+            mls::LeafNodeParameters::default(),
+        )
+        .unwrap();
+    // The fixture orders Carol's exact proposal-free Commit at this head.
+    let msg = process(&bob, &mut b, update.commit());
+    let actor = sender(&b, msg.sender());
+    assert!(actor == carol.pin && policy.head() == base);
+    let mls::ProcessedMessageContent::StagedCommitMessage(staged) = msg.into_content() else {
+        panic!("expected self-update")
+    };
+    assert_eq!(staged.queued_proposals().count(), 0);
+    assert!(leaf_pin(staged.update_path_leaf_node().unwrap()) == actor);
+    let selected = staged.epoch_authenticator().unwrap().as_slice().to_vec();
+    b.merge_staged_commit(&bob.provider, *staged).unwrap();
+    assert!(b.epoch_authenticator().as_slice() == selected.as_slice());
+    let next = verified_roster(&b, &bob.pin).unwrap();
+    assert_eq!(policy.check_roster(&next), Err(Error::WrongEpoch));
+    policy.advance_epoch(&base, &actor, next, 5).unwrap();
+    c.merge_pending_commit(&carol.provider).unwrap();
+    let expected = Head::from_roster(&verified_roster(&c, &carol.pin).unwrap(), 1);
+    assert!(policy.head() == expected);
+    assert_eq!(policy.check_roster(&roster(&a)), Err(Error::WrongEpoch));
+
+    let saved = reopen_checkpoint(policy, &roster(&b));
+    drop(b);
+    let mut b = mls::MlsGroup::load(bob.provider.storage(), c.group_id())
+        .unwrap()
+        .unwrap();
+    let approved = [
+        (alice.pin.clone(), Role::Admin),
+        (bob.pin.clone(), Role::Admin),
+        (carol.pin.clone(), Role::Member),
+    ];
+    let mut policy = Membership::restore_checkpoint(
+        &saved,
+        verified_roster(&b, &bob.pin).unwrap(),
+        &approved,
+        &expected,
+    )
+    .unwrap();
+    let event = &policy.history()[0];
+    assert_eq!(event.action, Action::SelfUpdated);
+    assert!(event.actor == carol.pin && event.subject == carol.pin);
+    assert_eq!(event.previous_role, Some(Role::Member));
+    assert_eq!(
+        policy.set_role(&expected, &carol.pin, &carol.pin, Role::Admin),
+        Err(Error::NotAdmin)
+    );
+    let (remove, _, _) = b
+        .remove_members(&bob.provider, &bob.signer, &[a.own_leaf_index()])
+        .unwrap();
+    select(&mut policy, &expected, &carol, &mut c, &remove, None).unwrap();
+    b.merge_pending_commit(&bob.provider).unwrap();
+    assert_eq!(policy.role(&alice.pin), None);
+    assert_eq!(policy.head().revision(), 2);
+    assert_eq!(policy.history()[1].action, Action::Removed);
+    policy.encode_checkpoint(&roster(&b)).unwrap();
+    deliver(&policy, (&carol, &mut c), (&bob, &mut b), b"resumed").unwrap();
+}
+
+#[test]
 fn returning_creator_must_catch_up_to_send_and_keeps_the_current_role() {
     let [alice, bob, carol, dana] = ["Alice", "Bob", "Carol", "Dana"].map(Device::new);
     let (mut policy, [a, mut b, mut c]) = bootstrap([&alice, &bob, &carol]);
@@ -996,6 +1068,79 @@ fn expiration_reclaims_capacity_without_clock_rollback_or_replay() {
     policy
         .invite(&base, &a, &d, 10, 10 + MAX_LIFETIME_SECONDS)
         .unwrap();
+}
+
+#[test]
+fn self_update_requires_exact_head_and_pins_and_voids_pending_work() {
+    let (mut policy, source, [a, b, c, d]) = fixture();
+    let base = policy.head();
+    let offer = policy.invite(&base, &a, &d, 1, 20).unwrap();
+    policy.approve(&offer, &d, 2).unwrap();
+    let add = policy.authorize(&source, admission(&offer), 3).unwrap();
+    let remove = policy
+        .authorize(
+            &source,
+            Commit {
+                base: &base,
+                committer: &a,
+                change: Change::Remove { removed: &b },
+                next_authenticator: [3; 32],
+            },
+            3,
+        )
+        .unwrap();
+    let next = || view(2, 4, &[3, 1, 2]);
+    let fork = Head::from_roster(&view(1, 9, &[1, 2, 3]), 0);
+    assert_eq!(
+        policy.advance_epoch(&fork, &c, next(), 3),
+        Err(Error::StaleHead)
+    );
+    assert_eq!(
+        policy.advance_epoch(&base, &d, next(), 3),
+        Err(Error::NotMember)
+    );
+    assert_eq!(
+        policy.advance_epoch(&base, &c, next(), 2),
+        Err(Error::ClockRegressed)
+    );
+    let replacement = Pin::new(c.identity(), d.signing_key()).unwrap();
+    for (wrong, error) in [
+        (
+            Roster::new(b"other", 2, &[4; 32], [1, 2, 3].map(device)).unwrap(),
+            Error::WrongGroup,
+        ),
+        (view(1, 4, &[1, 2, 3]), Error::WrongEpoch),
+        (view(3, 4, &[1, 2, 3]), Error::WrongEpoch),
+        (view(2, 1, &[1, 2, 3]), Error::WrongEpoch),
+        (view(2, 4, &[1, 2]), Error::WrongRoster),
+        (view(2, 4, &[1, 2, 3, 4]), Error::WrongRoster),
+        (
+            Roster::new(b"group", 2, &[4; 32], [a.clone(), b.clone(), replacement]).unwrap(),
+            Error::WrongRoster,
+        ),
+    ] {
+        assert_eq!(policy.advance_epoch(&base, &c, wrong, 3), Err(error));
+    }
+    assert!(policy.head() == base && policy.history().is_empty());
+    policy.advance_epoch(&base, &c, next(), 4).unwrap();
+    assert_eq!(
+        policy.advance_epoch(&base, &b, next(), 4),
+        Err(Error::StaleHead)
+    );
+    assert_eq!(
+        policy.accept(add, view(2, 2, &[1, 2, 3, 4]), 4),
+        Err(Error::StaleHead)
+    );
+    assert_eq!(
+        policy.accept(remove, view(2, 3, &[1, 3]), 4),
+        Err(Error::StaleHead)
+    );
+    assert_eq!(policy.approve(&offer, &d, 4), Err(Error::StaleHead));
+    let fresh = policy.invite(&policy.head(), &a, &d, 4, 20).unwrap();
+    assert_eq!(
+        policy.authorize(&next(), admission(&fresh), 4).err(),
+        Some(Error::ApprovalRequired)
+    );
 }
 
 #[test]
