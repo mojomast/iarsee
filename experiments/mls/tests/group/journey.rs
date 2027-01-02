@@ -26,7 +26,10 @@ mod transcript;
 
 // An invitation for each leg, including forwarding. A forwarding peer's
 // authenticated transport identity is never used as the original app author.
-async fn ship(from: &Endpoint, to: &Endpoint, wire: &[u8]) -> Vec<u8> {
+async fn ship(from: &Participant, to: &Participant, wire: &[u8]) -> Result<Vec<u8>, &'static str> {
+    from.require_ready()?;
+    to.require_ready()?;
+    let (from, to) = (&from.endpoint, &to.endpoint);
     assert!((1..=LIMIT).contains(&wire.len()));
     tokio::time::timeout(Duration::from_secs(10), async {
         let listener = Host::bind(from, Ipv4Addr::LOCALHOST, &to.card())
@@ -52,10 +55,17 @@ async fn ship(from: &Endpoint, to: &Endpoint, wire: &[u8]) -> Vec<u8> {
         tokio::join!(send, receive).1
     })
     .await
-    .expect("local TLS transfer timed out")
+    .map_err(|_| "local TLS transfer timed out")
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Session {
+    Ready,
+    NeedsNewSession,
 }
 
 struct Participant {
+    session: Session,
     device: Device,
     endpoint: Endpoint,
     group: MlsGroup,
@@ -194,6 +204,7 @@ impl Participant {
         endpoint: Endpoint,
     ) -> Self {
         Self {
+            session: Session::Ready,
             device,
             endpoint,
             group,
@@ -214,7 +225,15 @@ impl Participant {
         }
     }
 
-    fn suspend(self) -> Offline {
+    fn require_ready(&self) -> Result<(), &'static str> {
+        match self.session {
+            Session::Ready => Ok(()),
+            Session::NeedsNewSession => Err("new trusted session required"),
+        }
+    }
+
+    fn suspend(self) -> Result<Offline, &'static str> {
+        self.require_ready()?;
         let mut checkpoint = Checkpoint::new();
         let id = self.group.group_id().clone();
         let workspace_key = zeroize::Zeroizing::new(random_id());
@@ -230,7 +249,7 @@ impl Participant {
         checkpoint
             .save_with(self.device, self.group, local)
             .unwrap();
-        Offline {
+        Ok(Offline {
             checkpoint,
             workspace_key,
             id,
@@ -238,10 +257,11 @@ impl Participant {
             me: self.me,
             scope: self.board.scope(),
             roster: self.roster,
-        }
+        })
     }
 
     fn send(&mut self, body: Vec<u8>) -> Result<Vec<u8>, &'static str> {
+        self.require_ready()?;
         self.accept(self.me, &body, Source::Live)?;
         let wire = self.device.send(&mut self.group, &body);
         self.history.push((self.me, body));
@@ -277,17 +297,31 @@ impl Participant {
     }
 
     fn apply(&mut self, pins: &[CredentialWithKey; 3], wire: &[u8]) -> Result<usize, &'static str> {
-        let (sender, bytes) = self.authenticate(pins, wire)?;
-        self.accept(sender, &bytes, Source::Live)?;
-        self.history.push((sender, bytes));
-        Ok(sender)
+        self.receive(pins, wire, |client, sender, bytes| {
+            // A new MLS frame can carry the exact line already accounted for.
+            // A different body at that sequence must still fail validation.
+            if bytes.starts_with(transcript::PREFIX)
+                && client
+                    .history
+                    .iter()
+                    .any(|(author, body)| *author == sender && *body == bytes)
+            {
+                return Ok(None);
+            }
+            client.accept(sender, &bytes, Source::Live)?;
+            client.history.push((sender, bytes));
+            Ok(Some(sender))
+        })?
+        .ok_or("repeated chat sequence")
     }
 
-    fn authenticate(
+    fn receive<T>(
         &mut self,
         pins: &[CredentialWithKey; 3],
         wire: &[u8],
-    ) -> Result<(usize, Vec<u8>), &'static str> {
+        validate: impl FnOnce(&mut Self, usize, Vec<u8>) -> Result<T, &'static str>,
+    ) -> Result<T, &'static str> {
+        self.require_ready()?;
         if pins != &self.roster.pins {
             return Err("roster changed");
         }
@@ -308,6 +342,9 @@ impl Participant {
         let processed = group
             .process_message(&self.device.provider, message)
             .map_err(|_| "MLS")?;
+        // OpenMLS consumed this message. Only successful handling of this
+        // same plaintext can leave the participant usable. Never rewind MLS.
+        self.session = Session::NeedsNewSession;
         let sender = pins
             .iter()
             .position(|pin| pinned_sender(group, &processed, &[pin]))
@@ -315,7 +352,9 @@ impl Participant {
         let ProcessedMessageContent::ApplicationMessage(msg) = processed.into_content() else {
             return Err("wrong content");
         };
-        Ok((sender, msg.into_bytes()))
+        let result = validate(self, sender, msg.into_bytes())?;
+        self.session = Session::Ready;
+        Ok(result)
     }
 
     fn accept(&mut self, sender: usize, bytes: &[u8], source: Source) -> Result<(), &'static str> {
@@ -368,7 +407,7 @@ impl Participant {
     }
 
     async fn deliver(&mut self, via: &Self, pins: &[CredentialWithKey; 3], wire: &[u8]) -> usize {
-        let incoming = ship(&via.endpoint, &self.endpoint, wire).await;
+        let incoming = ship(via, self, wire).await.unwrap();
         self.apply(pins, &incoming).unwrap()
     }
 }
@@ -461,14 +500,14 @@ async fn workspace_survives_alternating_disconnects_and_exports_only_the_layout(
     let c = charlie.paint(2, 3);
     assert_eq!(alice.deliver(&charlie, &pins, &c).await, 2);
     assert_eq!(bob.deliver(&charlie, &pins, &c).await, 2);
-    let saved_bob = bob.suspend();
+    let saved_bob = bob.suspend().unwrap();
     let while_away = alice.say("Try a warmer color.");
     charlie.deliver(&alice, &pins, &while_away).await;
     let delayed_a = alice.paint(3, 4);
     let delayed_c = charlie.paint(3, 5);
     charlie.deliver(&alice, &pins, &delayed_a).await;
     alice.deliver(&charlie, &pins, &delayed_c).await;
-    let saved_alice = alice.suspend();
+    let saved_alice = alice.suspend().unwrap();
     let solo = charlie.paint(4, 6);
     let mut bob = saved_bob
         .resume(&pins, [Some(1); 3], AppReview::Enabled)
@@ -544,38 +583,118 @@ async fn workspace_survives_alternating_disconnects_and_exports_only_the_layout(
 }
 
 #[test]
-fn combined_history_reserves_missing_chat_across_restart() {
-    let ([mut alice, mut bob, mut carol], pins) = group();
+fn duplicates_are_harmless_but_conflicting_plaintext_ends_the_session() {
+    let ([mut alice, mut bob, _], pins) = group();
+    let first = alice.say("original");
+    assert_eq!(bob.apply(&pins, b""), Err("invalid MLS frame"));
+    assert_eq!(bob.apply(&pins, &first), Ok(0));
+    assert_eq!(bob.apply(&pins, &first), Err("MLS"));
+    let mut body = alice.history[0].1.clone();
+    let duplicate = alice.device.send(&mut alice.group, &body);
+    assert_eq!(bob.apply(&pins, &duplicate), Err("repeated chat sequence"));
+    assert_eq!(bob.history.len(), 1);
+    let mut bob = bob
+        .suspend()
+        .unwrap()
+        .resume(&pins, [None; 3], AppReview::Enabled)
+        .unwrap();
+    let reply = bob.say("received");
+    assert_eq!(alice.apply(&pins, &reply), Ok(1));
+
+    body.push(b'!');
+    let conflict = alice.device.send(&mut alice.group, &body);
+    assert_eq!(bob.apply(&pins, &conflict), Err("repeated chat sequence"));
+    assert_eq!(bob.session, Session::NeedsNewSession);
+    let stopped = "new trusted session required";
+    let local = bob.chat.compose(bob.me, "blocked").unwrap();
+    assert_eq!(bob.send(local), Err(stopped));
+    assert_eq!(bob.apply(&pins, &conflict), Err(stopped));
+    assert_eq!(bob.apply(&pins, &alice.say("next")), Err(stopped));
+    assert_eq!(bob.chat.visible(), [(0, "original"), (1, "received")]);
+    assert_eq!(bob.history.len(), 2);
+    assert_eq!(bob.suspend().err(), Some(stopped));
+
+    // Start with independent provider state and freshly verified pins.
+    let ([mut fresh_alice, mut fresh_bob, _], fresh_pins) = group();
+    assert_ne!(pins, fresh_pins);
+    assert_eq!(fresh_alice.apply(&fresh_pins, &fresh_bob.say("new")), Ok(1));
+}
+
+fn nearly_full_group() -> ([Participant; 3], [CredentialWithKey; 3]) {
+    let ([alice, mut bob, mut carol], pins) = group();
     bob.grants[1].active = true;
     carol.grants[1].active = true;
     carol.grants[2].active = true;
     for _ in 0..HISTORY_LIMIT - 3 {
         carol.paint(0, 1);
     }
+    ([alice, bob, carol], pins)
+}
+
+#[test]
+fn consuming_a_line_that_overcommits_history_stops_the_receiver() {
+    let ([mut alice, _, mut carol], pins) = nearly_full_group();
     let first = alice.say("first");
-    let second = alice.say("second");
+    alice.say("second");
     alice.say("third");
     let fourth = alice.say("fourth");
     // Only three slots remain, so accepting line four would overcommit.
     assert_eq!(carol.apply(&pins, &fourth), Err("capacity"));
+    assert_eq!(carol.history.len(), HISTORY_LIMIT - 3);
+    assert_eq!(carol.chat.progress(), ([0; 3], [0; 3], 0));
+    assert_eq!(
+        carol.apply(&pins, &first),
+        Err("new trusted session required")
+    );
+    assert_eq!(carol.suspend().err(), Some("new trusted session required"));
+}
+
+fn with_reserved_slot() -> ([Participant; 3], [CredentialWithKey; 3], Vec<u8>) {
+    let ([mut alice, mut bob, mut carol], pins) = nearly_full_group();
+    let first = alice.say("first");
+    let second = alice.say("second");
     carol.apply(&pins, &second).unwrap();
     carol.apply(&pins, &bob.paint(1, 2)).unwrap();
-    let mut carol = carol
+    let carol = carol
         .suspend()
+        .unwrap()
         .resume(&pins, [None, Some(1), Some(1)], AppReview::Enabled)
         .unwrap();
+    ([alice, bob, carol], pins, first)
+}
 
+#[test]
+fn reserved_slot_rejects_unrelated_incoming_edits_and_chat() {
+    for edit in [true, false] {
+        let ([_, mut bob, mut carol], pins, _) = with_reserved_slot();
+        let wire = if edit {
+            bob.paint(1, 3)
+        } else {
+            bob.say("unrelated")
+        };
+        assert_eq!(carol.apply(&pins, &wire), Err("capacity"));
+        assert_eq!(carol.board.pixel(1, 2), Some(2));
+        assert_eq!(carol.history.len(), HISTORY_LIMIT - 1);
+        assert!(carol.chat.visible().is_empty());
+        assert_eq!(carol.session, Session::NeedsNewSession);
+    }
+}
+
+#[test]
+fn combined_history_reserves_missing_chat_across_restart() {
+    let ([_, _, mut carol], pins, first) = with_reserved_slot();
     // The last slot belongs to Alice's first line, even after replay.
     let local_edit = carol.history[0].1.clone();
     assert_eq!(carol.send(local_edit), Err("capacity"));
-    assert_eq!(carol.apply(&pins, &bob.paint(1, 3)), Err("capacity"));
-    assert_eq!(carol.apply(&pins, &bob.say("unrelated")), Err("capacity"));
     assert_eq!(carol.board.pixel(1, 2), Some(2));
     assert_eq!(carol.history.len(), HISTORY_LIMIT - 1);
     assert!(carol.chat.visible().is_empty());
     assert_eq!(carol.apply(&pins, &first), Ok(0));
     assert_eq!(carol.chat.visible(), [(0, "first"), (0, "second")]);
     assert_eq!(carol.history.len(), HISTORY_LIMIT);
+    // No MLS processing when the combined history is already full.
+    assert_eq!(carol.apply(&pins, &first), Err("capacity"));
+    assert!(carol.suspend().is_ok());
 }
 
 #[test]
@@ -589,6 +708,7 @@ fn combined_history_rejects_overcommitted_checkpoint() {
     bob.history.resize(HISTORY_LIMIT, bob.history[0].clone());
     assert_eq!(
         bob.suspend()
+            .unwrap()
             .resume(&pins, [None, Some(1), None], AppReview::Enabled)
             .err(),
         Some("capacity")
@@ -603,6 +723,7 @@ fn missing_local_history_cannot_reset_sender_sequence() {
     assert_eq!(
         alice
             .suspend()
+            .unwrap()
             .resume(&pins, [None; 3], AppReview::Enabled)
             .err(),
         Some("inconsistent transcript")
@@ -615,31 +736,39 @@ fn restart_never_restores_app_grants() {
     alice.grants[0].active = true;
     alice.paint(1, 3);
     assert!(matches!(
-        alice.suspend().resume(&pins, [None; 3], AppReview::Enabled),
+        alice
+            .suspend()
+            .unwrap()
+            .resume(&pins, [None; 3], AppReview::Enabled),
         Err("permission or edit")
     ));
 }
 
 #[test]
 fn deferred_edits_require_current_consent_even_after_reapproval() {
-    let ([mut alice, mut bob, _], pins) = group();
+    let ([mut alice, mut bob, mut carol], pins) = group();
     alice.grants[0].active = true;
-    bob.grants[0].active = true;
-    bob.apply(&pins, &alice.paint(0, 1)).unwrap();
-    bob.grants[0].active = false;
+    let initial = alice.paint(0, 1);
+    for reader in [&mut bob, &mut carol] {
+        reader.grants[0].active = true;
+        reader.apply(&pins, &initial).unwrap();
+        reader.grants[0].active = false;
+    }
     let first = alice.paint(1, 2);
     let second = alice.paint(1, 3);
     assert_eq!(bob.apply(&pins, &first), Err("permission or edit"));
-    let mut bob = bob
+    assert_eq!(bob.suspend().err(), Some("new trusted session required"));
+    let mut carol = carol
         .suspend()
+        .unwrap()
         .resume(&pins, [Some(2), None, None], AppReview::Enabled)
         .unwrap();
-    assert_eq!(bob.board.pixel(0, 2), Some(1));
-    assert_eq!(bob.apply(&pins, &second), Err("permission or edit"));
-    assert_eq!(bob.board.pixel(1, 2), Some(0));
+    assert_eq!(carol.board.pixel(0, 2), Some(1));
     alice.grants[0].generation = 2;
-    assert_eq!(bob.apply(&pins, &alice.paint(1, 4)), Ok(0));
-    assert_eq!(bob.board.pixel(1, 2), Some(4));
+    assert_eq!(carol.apply(&pins, &alice.paint(1, 4)), Ok(0));
+    assert_eq!(carol.apply(&pins, &second), Err("permission or edit"));
+    assert_eq!(carol.board.pixel(1, 2), Some(4));
+    assert_eq!(carol.session, Session::NeedsNewSession);
 }
 
 #[test]
@@ -649,6 +778,7 @@ fn reject_reordered_roster_and_regressed_authority() {
     assert!(matches!(
         alice
             .suspend()
+            .unwrap()
             .resume(&pins, [Some(1); 3], AppReview::Enabled),
         Err("roster changed")
     ));
@@ -656,6 +786,7 @@ fn reject_reordered_roster_and_regressed_authority() {
     bob.grants[0].generation = 2;
     assert!(matches!(
         bob.suspend()
+            .unwrap()
             .resume(&pins, [Some(1); 3], AppReview::Enabled),
         Err("stale approval")
     ));
@@ -676,12 +807,14 @@ fn restore_rejects_divergent_pixels_or_missing_local_review() {
     assert_eq!(
         alice
             .suspend()
+            .unwrap()
             .resume(&pins, approvals, AppReview::Enabled)
             .err(),
         Some("inconsistent board")
     );
     assert_eq!(
         bob.suspend()
+            .unwrap()
             .resume(&pins, approvals, AppReview::Declined)
             .err(),
         Some("local review required")
@@ -690,15 +823,16 @@ fn restore_rejects_divergent_pixels_or_missing_local_review() {
 
 #[test]
 fn valid_sender_cannot_cross_room_or_instance_boundaries() {
-    let ([mut alice, mut bob, _], pins) = group();
+    let ([mut alice, bob, carol], pins) = group();
     alice.grants[0].active = true;
-    bob.grants[0].active = true;
-    for (index, expected) in [(8, "wrong room"), (40, "wrong instance")] {
+    for (mut reader, index, expected) in [(bob, 8, "wrong room"), (carol, 40, "wrong instance")] {
+        reader.grants[0].active = true;
         alice.paint(1, 2);
         let mut altered = alice.history.last().unwrap().1.clone();
         altered[index] ^= 1;
         let wire = alice.device.send(&mut alice.group, &altered);
-        assert_eq!(bob.apply(&pins, &wire), Err(expected));
+        assert_eq!(reader.apply(&pins, &wire), Err(expected));
+        assert_eq!(reader.board.pixel(1, 2), Some(0));
+        assert_eq!(reader.session, Session::NeedsNewSession);
     }
-    assert_eq!(bob.board.pixel(1, 2), Some(0));
 }

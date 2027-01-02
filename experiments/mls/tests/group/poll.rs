@@ -31,9 +31,11 @@ fn members(clients: &[Participant; 3]) -> [Grant; 3] {
     })
 }
 
-fn cast(client: &mut Participant, vote: &Vote, current: Grant) -> Vec<u8> {
+fn cast(client: &mut Participant, vote: &Vote, current: Grant) -> Result<Vec<u8>, &'static str> {
+    client.require_ready()?;
     let scope = current.participant.scope;
-    vote.authorize(scope, current.participant, current).unwrap();
+    vote.authorize(scope, current.participant, current)
+        .map_err(|_| "invalid vote")?;
     let mut body = Poll::PACKAGE.as_bytes().to_vec();
     body.extend_from_slice(&scope.room);
     body.extend_from_slice(&scope.instance);
@@ -43,7 +45,7 @@ fn cast(client: &mut Participant, vote: &Vote, current: Grant) -> Vec<u8> {
         Some(Choice::Morning) => 1,
         Some(Choice::Afternoon) => 2,
     });
-    client.device.send(&mut client.group, &body)
+    Ok(client.device.send(&mut client.group, &body))
 }
 
 async fn collect(
@@ -52,11 +54,14 @@ async fn collect(
     pins: &[CredentialWithKey; 3],
     grants: &[Grant; 3],
     wire: &[u8],
-) -> Result<(usize, Vote), Error> {
-    let raw = ship(&voter.endpoint, &reader.endpoint, wire).await;
-    let (sender, bytes) = reader
-        .authenticate(pins, &raw)
-        .map_err(|_| Error::Unauthorized)?;
+) -> Result<(usize, Vote), &'static str> {
+    let raw = ship(voter, reader, wire).await?;
+    reader.receive(pins, &raw, |_, sender, bytes| {
+        validate_vote(sender, &bytes, grants).map_err(|_| "invalid vote")
+    })
+}
+
+fn validate_vote(sender: usize, bytes: &[u8], grants: &[Grant; 3]) -> Result<(usize, Vote), Error> {
     let grant = grants[sender];
     let author = grant.participant;
     let body = bytes
@@ -83,6 +88,28 @@ async fn collect(
 }
 
 #[tokio::test]
+async fn invalid_vote_blocks_sending_and_forwarding_across_the_journey() {
+    let (devices, pins) = group();
+    let grants = members(&devices);
+    let [mut alice, mut bob, carol] = devices;
+    let vote = Replica::<Poll>::open(VERSION, grants[1], 0)
+        .unwrap()
+        .propose(Some(Choice::Morning))
+        .unwrap();
+    // Authentic application content, delivered to the wrong application.
+    let wire = alice.say("not a vote");
+    assert_eq!(
+        collect(&alice, &mut bob, &pins, &grants, &wire).await.err(),
+        Some("invalid vote")
+    );
+    let stopped = "new trusted session required";
+    assert_eq!(cast(&mut bob, &vote, grants[1]), Err(stopped));
+    assert_eq!(ship(&bob, &carol, &wire).await, Err(stopped));
+    assert_eq!(ship(&alice, &bob, &wire).await, Err(stopped));
+    assert_eq!(bob.suspend().err(), Some(stopped));
+}
+
+#[tokio::test]
 async fn authenticated_poll_recovers_a_gap_and_rechecks_deferred_votes() {
     let (mut devices, pins) = group();
     let mut grants = members(&devices);
@@ -93,7 +120,7 @@ async fn authenticated_poll_recovers_a_gap_and_rechecks_deferred_votes() {
         .enumerate()
     {
         let vote = replicas[voter].propose(Some(choice)).unwrap();
-        let wire = cast(&mut devices[voter], &vote, grants[voter]);
+        let wire = cast(&mut devices[voter], &vote, grants[voter]).unwrap();
         let revision = voter as u64 + 1;
         for (i, replica) in replicas.iter_mut().enumerate() {
             let (sender, effect) = if i == voter {
@@ -138,7 +165,7 @@ async fn authenticated_poll_recovers_a_gap_and_rechecks_deferred_votes() {
         assert_eq!(replica.state().unwrap().tally(), (1, 2));
     }
     let pending = replicas[2].propose(None).unwrap();
-    let wire = cast(&mut devices[2], &pending, grants[2]);
+    let wire = cast(&mut devices[2], &pending, grants[2]).unwrap();
     let [from, to] = devices.get_disjoint_mut([2, 0]).unwrap();
     let (index, verified) = collect(from, to, &pins, &grants, &wire).await.unwrap();
     replicas[index].revoke();

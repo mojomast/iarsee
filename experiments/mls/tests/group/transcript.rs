@@ -138,6 +138,7 @@ async fn concurrent_chat_and_missing_predecessor_converge_after_restart() {
     assert_eq!(c.chat.visible(), [(1, "blue")]);
     let mut c = c
         .suspend()
+        .unwrap()
         .resume(&pins, [None; 3], AppReview::Enabled)
         .unwrap();
     assert_eq!(c.chat.compose(2, "wait"), Err("missing chat history"));

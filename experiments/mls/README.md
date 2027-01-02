@@ -73,15 +73,32 @@ that cannot accommodate the missing lines. A missing or inconsistent
 dependency can block further chat. Conflicting versions of a sender's line
 are rejected locally; there is no reconciliation of differing first arrivals.
 The test assumes consistent sender histories and does not cover roster changes
-while lines are held. Application rejection after MLS processing can consume
-a message without adding it to history. Resending identical ciphertext may
-fail. The fixture has no repair path for content discarded at this boundary.
+while lines are held.
+
+**Failed receives:** Once OpenMLS successfully processes a message, the
+participant stays in `NeedsNewSession` unless sender and application checks
+succeed. A capacity rejection at this point, malformed content, a denied edit
+or conflicting chat history leaves MLS ahead of accepted history. The first
+failure reports its cause. Further receives, sends, forwarding and suspension
+are blocked. Discard that participant and start a fresh, independently trusted
+session. Never restore a prior snapshot or retry consumed ciphertext to repair
+the gap. The fixture has no in-place recovery or durable failure marker.
+An authorized sender can therefore force a receiver to stop.
+
+Local validation failures before sending, preflight rejections and ciphertext
+duplicates rejected by OpenMLS leave the participant usable. A newly encrypted
+byte-for-byte copy of an accepted chat line from the same authenticated author
+is reported as a duplicate without appending history or stopping the session.
+The guard covers successful MLS processing; it makes no guarantee about
+provider state after an internal MLS error or a crash.
 
 `journey::poll` connects the public `iarsee_sdk::shared` poll to the same
 authenticated transport in a separate test. A trusted fixture orders three
 votes. One receiver sees a gap, pauses proposals, replays the missing effect
 and converges. Revocation also stops a verified withdrawal awaiting application.
-Poll state is volatile. The participant pseudonyms are specific to the poll;
+The same receive guard covers vote decoding and authorization at collection.
+Later sequencing and revocation checks run separately on the volatile replica.
+The participant pseudonyms are specific to the poll;
 its data and grants never enter the desktop or an IRC plugin.
 
 ## Threat model and integration constraints
