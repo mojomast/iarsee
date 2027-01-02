@@ -3,6 +3,7 @@
 //! Disconnect on room closure or loss of the peer binding.
 
 pub mod levels;
+pub mod timing;
 
 use crate::{Error, InstanceId, MemberId, Room};
 
