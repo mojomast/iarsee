@@ -1,4 +1,4 @@
-//! One publication, one deposit and one delivery in sequential test processes.
+//! One publication, one deposit and one delivery attempt in sequential processes.
 use super::*;
 use crate::queue::Status;
 use iarsee_private_store::Error;
@@ -9,6 +9,10 @@ const FOLDER: &str = "IARSEE_TEST_MAILBOX_LIFETIMES";
 const PUBLISH: u8 = 41;
 const DEPOSIT: u8 = 42;
 const RECEIVE: u8 = 43;
+const MISSING: u8 = 44;
+const WRONG_KEY: u8 = 45;
+const WRONG_PIN: u8 = 46;
+const PUBLISH_WITH_OTHER_PIN: u8 = 47;
 type Key = [u8; 32];
 
 // Trusted fixture provisioning uses separate stores. Neither identity comes
@@ -26,20 +30,31 @@ fn trusted<T: serde::de::DeserializeOwned>(path: &Path, key: &Key) -> T {
     serde_json::from_slice(&bytes).unwrap()
 }
 
+fn restore(path: &Path, key: &Key, expected: &Pin) -> Result<Device, Error> {
+    let mut store = Store::open_existing(path, *key)?;
+    Device::take_publication(&mut store, expected)
+}
+
 fn phase(dir: &Path, role: u8, keys: &[Key]) {
     let checkpoint = dir.join("publication.sqlite");
     let offer = dir.join("offer.sqlite");
     let sender = dir.join("sender.sqlite");
     let queue = dir.join("queue.sqlite");
     let inbox = dir.join("inbox.sqlite");
+    let alternate = dir.join("other-pin.sqlite");
     match (role, keys) {
-        (PUBLISH, [private, public]) => {
+        (PUBLISH | PUBLISH_WITH_OTHER_PIN, [private, public, extra @ ..]) => {
             assert!(std::fs::read_dir(dir).unwrap().next().is_none());
             assert!(Store::open_existing(&checkpoint, *private).is_err());
             assert!(!checkpoint.exists());
             let mut store = Store::open(&checkpoint, *private).unwrap();
             let publication = Device::publish_once(&mut store);
             provision(&offer, public, &publication);
+            if role == PUBLISH_WITH_OTHER_PIN {
+                // Independently provision a different device with the same label.
+                // The depositor still receives the original, valid offer.
+                provision(&alternate, &extra[0], &Device::new("bob").pin());
+            }
         }
         (DEPOSIT, [public, identity, transport]) => {
             assert!(matches!(
@@ -60,10 +75,7 @@ fn phase(dir: &Path, role: u8, keys: &[Key]) {
             let (bob, _): (Pin, Vec<u8>) = trusted(&offer, public);
             let mut writer = Writer::reopen(&queue, transport, &alice, &bob, 30).unwrap();
             assert_eq!(writer.revision, 1);
-            let recipient = {
-                let mut store = Store::open_existing(&checkpoint, *private).unwrap();
-                Device::take_publication(&mut store, &bob).unwrap()
-            };
+            let recipient = restore(&checkpoint, private, &bob).unwrap();
             let mut spent = Store::open_existing(&checkpoint, *private).unwrap();
             assert!(matches!(
                 Device::take_publication(&mut spent, &bob),
@@ -87,6 +99,50 @@ fn phase(dir: &Path, role: u8, keys: &[Key]) {
             assert_eq!((revision, saved.records.len()), (4, 1));
             assert!(matches!(saved.receive, Receive::Ready));
             assert!(saved.records[0].wire == ack.0 && saved.records[0].body == TEXT);
+        }
+        (MISSING | WRONG_KEY | WRONG_PIN, [supplied, public, identity, transport, extra @ ..]) => {
+            let alice: Pin = trusted(&sender, identity);
+            let (bob, _): (Pin, Vec<u8>) = trusted(&offer, public);
+            let pending = || {
+                let writer = Writer::reopen(&queue, transport, &alice, &bob, 30).unwrap();
+                assert_eq!(writer.revision, 1);
+                assert_eq!(writer.mailbox.metrics().pending, 1);
+                // Inspect the fixture's durable queue without issuing a session.
+                writer.mailbox.pending[0].envelope.clone()
+            };
+            let original = pending();
+            assert_eq!(original.id, 1);
+            match role {
+                MISSING => {
+                    assert!(matches!(
+                        restore(&checkpoint, supplied, &bob),
+                        Err(Error::Database(_))
+                    ));
+                    assert!(!checkpoint.try_exists().unwrap());
+                }
+                WRONG_KEY => {
+                    assert!(matches!(
+                        restore(&checkpoint, supplied, &bob),
+                        Err(Error::AuthenticationFailed)
+                    ));
+                }
+                WRONG_PIN => {
+                    let other: Pin = trusted(&alternate, &extra[0]);
+                    assert!(other.signing_key() != bob.signing_key());
+                    assert!(matches!(
+                        restore(&checkpoint, supplied, &other),
+                        Err(Error::InvalidSnapshot)
+                    ));
+                    // Inspect only the tombstone. Never retry with the original pin.
+                    let spent = Store::open_existing(&checkpoint, *supplied).unwrap();
+                    let (revision, bytes) = spent.read().unwrap().unwrap();
+                    assert_eq!(revision, 2);
+                    assert!(bytes == b"spent");
+                }
+                _ => unreachable!(),
+            }
+            assert!(!inbox.try_exists().unwrap());
+            assert!(pending() == original);
         }
         _ => panic!("invalid fixture phase"),
     }
@@ -130,8 +186,9 @@ fn nonoverlapping_clients_deliver_one_prekey_message() {
             input.read_exact(&mut role)?;
             let count = match role[0] {
                 PUBLISH => 2,
-                DEPOSIT => 3,
-                RECEIVE => 5,
+                DEPOSIT | PUBLISH_WITH_OTHER_PIN => 3,
+                MISSING | WRONG_KEY => 4,
+                RECEIVE | WRONG_PIN => 5,
                 _ => return Err(std::io::Error::other("unknown client role")),
             };
             let mut keys = Zeroizing::new(vec![[0; 32]; count]);
@@ -147,15 +204,59 @@ fn nonoverlapping_clients_deliver_one_prekey_message() {
         std::process::exit(i32::from(role));
     }
 
+    scenario(RECEIVE);
+}
+
+#[test]
+fn nonoverlapping_clients_refuse_missing_checkpoint() {
+    scenario(MISSING);
+}
+
+#[test]
+fn nonoverlapping_clients_refuse_wrong_wrapping_key() {
+    scenario(WRONG_KEY);
+}
+
+#[test]
+fn nonoverlapping_clients_burn_checkpoint_on_trusted_pin_mismatch() {
+    scenario(WRONG_PIN);
+}
+
+fn scenario(outcome: u8) {
     // Only paths and storage wrapping keys survive between reaped children.
     let (dir, _) = database();
-    let (private, public, identity, transport, history) =
+    let (private, public, identity, transport, auxiliary) =
         (secret(), secret(), secret(), secret(), secret());
-    run(dir.path(), PUBLISH, &[&private, &public]);
+    // The fifth key wraps either the alternate pin or the successful inbox.
+    if outcome == WRONG_PIN {
+        run(
+            dir.path(),
+            PUBLISH_WITH_OTHER_PIN,
+            &[&private, &public, &auxiliary],
+        );
+    } else {
+        run(dir.path(), PUBLISH, &[&private, &public]);
+    }
     run(dir.path(), DEPOSIT, &[&public, &identity, &transport]);
+    if matches!(outcome, RECEIVE | WRONG_PIN) {
+        run(
+            dir.path(),
+            outcome,
+            &[&private, &public, &identity, &transport, &auxiliary],
+        );
+        return;
+    }
+    if outcome == MISSING {
+        std::fs::remove_file(dir.path().join("publication.sqlite")).unwrap();
+    }
+    let supplied = if outcome == WRONG_KEY {
+        secret()
+    } else {
+        private
+    };
     run(
         dir.path(),
-        RECEIVE,
-        &[&private, &public, &identity, &transport, &history],
+        outcome,
+        &[&supplied, &public, &identity, &transport],
     );
 }
