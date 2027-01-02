@@ -1,22 +1,35 @@
-//! One explicitly reviewed recipient check. Keep `ReceiveSync` in the panel
-//! only for this approval. Never recreate it from preferences on startup.
-//! The coordinator owns the leased endpoint, policy and private event sink.
+//! One explicitly reviewed recipient check. The leased worker keeps the
+//! supervisor alive through reconciliation. No approval survives the job.
 
 use super::{
-    adapter::{Call, Contents, ITEMS, Intent, Pin, Receive, Role, Scope, Snapshot},
+    adapter::{Call, Contents, Event, ITEMS, Intent, Pin, Receive, Role, Scope, Snapshot},
     handoff::Invitation,
     worker,
 };
 use iarsee_native::sync::{
-    Action, Approval, Attempt, Binding, Changes, Health, MailboxRole, Outcome, Refusal, Route,
-    Supervisor,
+    Action, Approval, Attempt, Binding, Changes, Health, MailboxRole, Outcome, Phase, Refusal,
+    Route, Supervisor,
 };
 use std::{
     net::SocketAddr,
     sync::{Arc, Mutex, mpsc},
     time::Duration,
 };
-use tokio::{runtime::Handle, sync::oneshot};
+use tokio::{
+    runtime::Handle,
+    sync::{oneshot, watch},
+    time::Instant,
+};
+
+pub(super) fn eligible(snapshot: &Snapshot) -> bool {
+    snapshot.scope.route.local == Role::Recipient
+        && snapshot.scope.route.valid(snapshot.scope.route.desktop)
+        && snapshot.published
+        && snapshot.transition.is_none()
+        && matches!(&snapshot.contents,
+            Contents::Inbox(rows, Receive::Ready | Receive::NoHead | Receive::Acknowledged)
+                if rows.len() < ITEMS)
+}
 
 /// Host observation after checking owner, receive permission, pause state,
 /// lease and the worker's current Manage grant. `revision` is the independently
@@ -37,7 +50,7 @@ impl Current {
             .then_some(Self { scope, revision })
     }
 
-    fn binding(self) -> Binding {
+    pub(super) fn binding(self) -> Binding {
         let r = self.scope.route;
         Binding {
             owner: r.desktop,
@@ -158,17 +171,11 @@ impl ReceiveSync {
         runtime: &Handle,
         worker: impl Worker,
         expected: Current,
-        snapshot: &Snapshot,
+        approved: Scope,
         reviewed: &Invitation,
         lifetime: Duration,
     ) -> Result<Self, Refusal> {
-        if snapshot.scope != expected.scope
-            || !snapshot.published
-            || snapshot.transition.is_some()
-            || !matches!(&snapshot.contents,
-                Contents::Inbox(rows, Receive::Ready | Receive::NoHead | Receive::Acknowledged)
-                    if rows.len() < ITEMS)
-        {
+        if approved != expected.scope {
             return Err(Refusal::Invalid);
         }
         let slot = Arc::new(Mutex::new(None));
@@ -256,6 +263,97 @@ impl ReceiveSync {
     }
 }
 
+// The worker owns this grant exclusively while waiting for dispatch. Reset
+// and Pending drop can revoke it without waiting for the worker thread.
+struct Rendezvous {
+    grant: Current,
+    stop: watch::Receiver<bool>,
+    ready: Option<oneshot::Sender<Request>>,
+}
+
+impl Worker for Rendezvous {
+    fn current(&mut self) -> Option<Current> {
+        (!*self.stop.borrow() && self.stop.has_changed().is_ok()).then_some(self.grant)
+    }
+    fn start(&mut self, request: Request) {
+        if let Some(ready) = self.ready.take() {
+            let _ = ready.send(request);
+        }
+    }
+}
+
+/// Single handoff to the already leased thread. Never block the desktop
+/// executor on database operations or a synchronous worker reply.
+pub(super) async fn begin(
+    runtime: &Handle,
+    approved: Scope,
+    grant: Current,
+    invitation: Invitation,
+    stop: &mut watch::Receiver<bool>,
+    deadline: Instant,
+) -> Result<(ReceiveSync, Request), Event> {
+    let lifetime = deadline.saturating_duration_since(Instant::now());
+    if lifetime.is_zero() || *stop.borrow() {
+        return Err(Event::Changed);
+    }
+    let (ready, request) = oneshot::channel();
+    let worker = Rendezvous {
+        grant,
+        stop: stop.clone(),
+        ready: Some(ready),
+    };
+    let mut supervisor =
+        ReceiveSync::opt_in(runtime, worker, grant, approved, &invitation, lifetime)
+            .map_err(|_| Event::Changed)?;
+    supervisor
+        .wake(grant, invitation)
+        .map_err(|_| Event::MissingInput)?;
+    let mut changes = supervisor.subscribe();
+    let request = tokio::select! {
+        biased;
+        _ = stop.changed() => Err(Event::Changed),
+        _ = tokio::time::sleep_until(deadline) => Err(Event::Changed),
+        _ = terminal(&supervisor, &mut changes) => Err(Event::Changed),
+        result = request => result.map_err(|_| Event::Unavailable),
+    }?;
+    Ok((supervisor, request))
+}
+
+async fn terminal(supervisor: &ReceiveSync, changes: &mut Changes) -> Phase {
+    let mut phase = supervisor.health().phase;
+    while matches!(
+        phase,
+        Phase::Armed | Phase::Queued | Phase::Running | Phase::Backoff
+    ) {
+        let Some(next) = changes.changed().await else {
+            return Phase::Shutdown;
+        };
+        phase = next.phase;
+    }
+    phase
+}
+
+impl ReceiveSync {
+    pub(super) async fn finish(
+        self,
+        reply: oneshot::Sender<Completion>,
+        completion: Completion,
+        stop: &mut watch::Receiver<bool>,
+        deadline: Instant,
+    ) -> bool {
+        let mut changes = self.subscribe();
+        if *stop.borrow() || reply.send(completion).is_err() {
+            return false;
+        }
+        tokio::select! {
+            biased;
+            _ = stop.changed() => false,
+            _ = tokio::time::sleep_until(deadline) => false,
+            phase = terminal(&self, &mut changes) => phase == Phase::Finished,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::adapter::{Route as DesktopRoute, Text};
@@ -334,7 +432,7 @@ mod tests {
             &Handle::current(),
             Fixture { current, requests },
             expected,
-            snapshot,
+            snapshot.scope,
             reviewed,
             Duration::from_secs(30),
         )
@@ -352,7 +450,7 @@ mod tests {
 
     #[tokio::test]
     async fn only_an_eligible_published_recipient_can_opt_in() {
-        let (current, mut snapshot, invitation) = review();
+        let (_, mut snapshot, _) = review();
         let scope = snapshot.scope;
         let owner = scope.route.desktop;
         for call in [
@@ -375,19 +473,7 @@ mod tests {
             Receive::AckUncertain(2),
         ] {
             snapshot.contents = Contents::Inbox(vec![], state);
-            let (requests, _) = channel::unbounded_channel();
-            let denied = ReceiveSync::opt_in(
-                &Handle::current(),
-                Fixture {
-                    current: Some(current),
-                    requests,
-                },
-                current,
-                &snapshot,
-                &invitation,
-                LIMIT,
-            );
-            assert_eq!(denied.err(), Some(Refusal::Invalid));
+            assert!(!eligible(&snapshot));
         }
     }
 
