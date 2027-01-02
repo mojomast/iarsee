@@ -1,4 +1,8 @@
-//! Local editors for the selected workspace. App data stays in its launcher.
+//! Local editors for the selected workspace. Widget consent and totals live
+//! only in the editor, outside the launcher and its exportable state.
+mod host;
+mod widget;
+
 use super::*;
 use iarsee_workspaces::{
     AppReview, Application, Checklist, Launcher, Panel, PixelBoard, Revision, Surface, WorkspaceId,
@@ -118,6 +122,7 @@ enum Control {
     Add,
     Toggle(Item),
     Remove(Item),
+    Widget(widget::Action),
     Brush(u8),
     Paint(usize, usize),
 }
@@ -125,6 +130,7 @@ enum Control {
 #[derive(Default)]
 pub(super) struct Apps {
     session: Arc<()>,
+    widget: widget::Widget,
     expanded: Option<(Target, Editor)>,
     drafts: HashMap<WorkspaceId, (Revision, Entity<InputState>)>,
 }
@@ -135,11 +141,19 @@ impl Apps {
     }
 
     fn set_editor(&mut self, editor: Option<(Target, Editor)>) {
+        self.widget.clear();
         self.session = Arc::new(());
         self.expanded = editor;
     }
 
     pub(super) fn reconcile(&mut self, launcher: &Launcher) {
+        if self
+            .expanded
+            .as_ref()
+            .is_some_and(|(target, _)| target.id != launcher.manifest().id())
+        {
+            self.widget.clear();
+        }
         if let Some((target, _)) = &self.expanded
             && target.id == launcher.manifest().id()
             && Target::enabled(launcher, target.app) != Some(*target)
@@ -239,6 +253,8 @@ impl Apps {
                     _ => return,
                 }
                 *warning = None;
+                // A slot may be reused, even with the very same label.
+                self.widget.clear();
                 *items = Item::read_all(list, items);
             }
             (Surface::PixelBoard(board), Editor::Board { pixels, brush }) => match *control {
@@ -263,6 +279,7 @@ impl Iarsee {
     ) -> Stateful<Div> {
         let generation = self.workspace_manager.generation();
         let session = self.workspace_apps.session.clone();
+        let widget_epoch = self.workspace_apps.widget.epoch.clone();
         row()
             .id(id)
             .cursor_pointer()
@@ -276,6 +293,29 @@ impl Iarsee {
                 let Some(launcher) = this.workspace_manager.selected_launcher_mut() else {
                     return;
                 };
+                if let Control::Widget(action) = &control {
+                    let apps = &mut this.workspace_apps;
+                    let Some((active, Editor::List { items, .. })) = &apps.expanded else {
+                        return;
+                    };
+                    if *active != target {
+                        return;
+                    }
+                    apps.widget.update(
+                        action,
+                        &widget_epoch,
+                        &generation,
+                        launcher,
+                        host::Selection {
+                            target,
+                            session: &apps.session,
+                            rows: items,
+                            slots: 0,
+                        },
+                    );
+                    cx.notify();
+                    return;
+                }
                 if matches!(control, Control::Show | Control::Hide) {
                     window.focus(&this.panel_focus, cx);
                 }
@@ -371,6 +411,10 @@ impl Iarsee {
         cx: &Context<Self>,
     ) -> Div {
         let t = &self.ws.theme;
+        let selected = self
+            .workspace_apps
+            .widget
+            .slots(&self.workspace_manager.generation());
         let mut rows = col()
             .id("workspace-items")
             .max_h(px(156.))
@@ -379,16 +423,42 @@ impl Iarsee {
             .p_1()
             .bg(rgb(t.bg));
         for item in items {
+            let included = selected & (1u32 << item.slot) != 0;
             rows = rows.child(
                 row()
                     .flex_none()
+                    .flex_wrap()
                     .gap_1()
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
-                            .child(tag(if item.done { "Done" } else { "Open" }, t.secondary))
+                            .child(tag(
+                                format!(
+                                    "#{} · {}",
+                                    item.slot + 1,
+                                    if item.done { "Done" } else { "Open" }
+                                ),
+                                t.secondary,
+                            ))
                             .child(div().text_size(px(12.)).child(item.label.clone())),
+                    )
+                    .child(
+                        self.workspace_app_button(
+                            target,
+                            ("workspace-widget-slot", item.slot),
+                            if included {
+                                "Exclude"
+                            } else {
+                                "Select for totals"
+                            },
+                            Control::Widget(widget::Action::Select(
+                                item.slot,
+                                item.identity.clone(),
+                            )),
+                            cx,
+                        )
+                        .when(included, |button| button.border_color(rgb(t.accent))),
                     )
                     .child(self.workspace_app_button(
                         target,
@@ -429,6 +499,7 @@ impl Iarsee {
             )))
             .children(warning.map(|text| tag(text, t.warning)))
             .when(!items.is_empty(), |panel| panel.child(rows))
+            .child(self.task_widget_panel(target, cx))
     }
 
     fn local_pixel_board(

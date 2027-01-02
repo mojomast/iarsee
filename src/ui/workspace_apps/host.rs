@@ -1,7 +1,5 @@
-//! Local checklist → task widget. Register as `mod host;` in workspace_apps.
-//! Invoke inside the existing workspace generation guard. Rebuild Selection
-//! from the active Editor::List and Apps.session on each click. The coordinator
-//! owns both consent records, fresh per-projection grants and a shared budget.
+//! Local checklist → task widget. The editor rebuilds Selection on every click
+//! under the workspace generation guard. Only aggregate counts reach the widget.
 use super::{Application, Arc, Item, Launcher, Surface, Target};
 use iarsee_sdk::{
     host::{Access, Budget, Host, TaskWidget, Ticket},
@@ -39,7 +37,7 @@ impl Selection<'_> {
         })
     }
 
-    fn selected(
+    pub(super) fn selected(
         &self,
         launcher: &mut Launcher,
         access: &Access,
