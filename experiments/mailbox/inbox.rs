@@ -1,6 +1,6 @@
 //! A private application inbox for one pinned route. The queue never receives
 //! the inbox key or plaintext. Only accepted records can authorize an ACK.
-use super::{Writer, database, secret};
+use super::{TIMEOUT, Writer, database, finish_restart, secret, timed_io};
 use crate::{
     mls::{Device, Envelope, Pin, Session},
     queue::{MAX_BYTES, MAX_ITEMS, Mailbox, valid_size},
@@ -11,6 +11,7 @@ use std::{
     io::{Read, Write},
     path::Path,
     process::{Command, Stdio},
+    time::Instant,
 };
 use zeroize::{Zeroize, Zeroizing};
 
@@ -19,6 +20,8 @@ const VERSION: u8 = 3;
 
 #[path = "interruption.rs"]
 mod interruption;
+#[path = "round_trip.rs"]
+mod round_trip;
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -355,7 +358,9 @@ fn restarted_recipient(path: &Path) -> Result<Decision, Failure> {
         }
         Receive::Ready => {
             assert_eq!((revision, inbox.records.len()), (4, 1));
-            assert!(inbox.records[0].body == TEXT);
+            if decision == Ok(Decision::RetryAck) {
+                assert!(head.as_ref() == Some(&inbox.records[0].wire));
+            }
         }
         Receive::Pending(_) => panic!("recovery did not finish acceptance"),
     }
@@ -369,6 +374,10 @@ fn restart(
     session: &Session,
 ) -> Result<Option<AckRequest>, Failure> {
     let head = queue.peek(session.caller()).unwrap().cloned();
+    let args = serde_json::to_vec(&(&queue.sender, &queue.recipient, &head)).unwrap();
+    assert!(args.len() <= MAX_ENCODED);
+    let key = Zeroizing::new(*key);
+    let deadline = Instant::now() + TIMEOUT;
     let mut child = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "queue::checkpoint::inbox::recipient_restart"])
         .env(CHILD, path)
@@ -376,9 +385,13 @@ fn restart(
         .spawn()
         .unwrap();
     let mut pipe = child.stdin.take().unwrap();
-    pipe.write_all(key).unwrap();
-    serde_json::to_writer(pipe, &(&queue.sender, &queue.recipient, &head)).unwrap();
-    match child.wait().unwrap().code() {
+    let sent = timed_io(deadline, move || {
+        pipe.write_all(&*key)?;
+        pipe.write_all(&args)
+    });
+    let status = finish_restart(&mut child, deadline).expect("recipient restart timed out");
+    assert!(sent.is_some(), "recipient input failed or timed out");
+    match status.code() {
         Some(20) => Ok(Some(AckRequest(head.expect("retry requires a head")))),
         Some(21) => Ok(None),
         Some(22) => Err(Failure::NeedsNewSession),
@@ -417,34 +430,33 @@ fn recipient_restart() {
         .commit()
         .unwrap();
     let reopen = || Writer::reopen(&queue_path, &queue_key, &sender, &recipient, 60).unwrap();
+    let recover = |queue: &Mailbox| {
+        let decision = restart(&inbox_path, &inbox_key, queue, &session).unwrap();
+        let store = Store::open_existing(&inbox_path, *inbox_key).unwrap();
+        let (_, saved) = Inbox::read(&store, &sender, &recipient).unwrap();
+        assert!(saved.records[0].body == TEXT);
+        decision
+    };
     {
         let mut writer = reopen();
         initialize(&inbox_path, &inbox_key, &writer.mailbox);
         let store = Store::open_existing(&inbox_path, *inbox_key).unwrap();
         drop(Inbox::attempt(store, &writer.mailbox, &b, Inbox::commit).unwrap());
         // The child must durably promote Pending before the first broker ACK.
-        let seen = restart(&inbox_path, &inbox_key, &writer.mailbox, &session)
-            .unwrap()
-            .unwrap();
+        let seen = recover(&writer.mailbox).unwrap();
         assert!(Inbox::accept(&inbox_path, &inbox_key, &writer.mailbox, &b).unwrap() == seen);
         stage_ack(&mut writer, &session, &sender, &seen).unwrap();
         // First ambiguity: the queue writer exits before its commit.
     }
     drop(b);
     let mut retry = reopen();
-    let seen = restart(&inbox_path, &inbox_key, &retry.mailbox, &session)
-        .unwrap()
-        .unwrap();
+    let seen = recover(&retry.mailbox).unwrap();
     assert_eq!(seen.0.id, 7);
     stage_ack(&mut retry, &session, &sender, &seen).unwrap();
     retry.commit().unwrap(); // Second ambiguity: committed, reply lost.
 
     let mut next = reopen();
-    assert!(
-        restart(&inbox_path, &inbox_key, &next.mailbox, &session)
-            .unwrap()
-            .is_none()
-    );
+    assert!(recover(&next.mailbox).is_none());
     assert_eq!(
         stage_ack(&mut next, &session, &sender, &seen),
         Err(Failure::Conflict)
