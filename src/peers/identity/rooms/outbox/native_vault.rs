@@ -279,6 +279,7 @@ fn check_child(phase: &str) {
         assert!(matches!(marker.try_lock(), Err(TryLockError::WouldBlock)));
     } else {
         marker.try_lock().unwrap();
+        marker.unlock().unwrap();
     }
     drop(marker);
 

@@ -209,7 +209,7 @@ impl Retry {
         &mut self,
         service: &Service,
         delivery: Delivery,
-        lease: File,
+        lease: impl Into<Lease>,
         verified: Binding,
     ) -> Result<Option<Exchange>, String> {
         let origin = self.origin;
@@ -288,11 +288,28 @@ impl Permit {
     }
 }
 
+/// Owns a marker file already locked by the host. Release explicitly so that
+/// a descriptor inherited during concurrent process creation cannot extend
+/// a completed operation's exclusive lock until the child execs.
+pub struct Lease(File);
+
+impl From<File> for Lease {
+    fn from(file: File) -> Self {
+        Self(file)
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 // Always move the delivery handle and its caller-held exclusive lease together.
 // A detached blocking operation can finish locally but never owns the channel.
 struct Leased {
     delivery: Delivery,
-    _lease: File,
+    _lease: Lease,
     permit: Option<Permit>,
 }
 
@@ -372,7 +389,7 @@ impl Exchange {
     pub fn new(
         service: &Service,
         delivery: Delivery,
-        lease: File,
+        lease: impl Into<Lease>,
         reviewed: &Checkpoint,
         send_front: bool,
     ) -> Result<Self, String> {
@@ -390,7 +407,7 @@ impl Exchange {
             progress: watch::channel(Progress::default()).0,
             store: Leased {
                 delivery,
-                _lease: lease,
+                _lease: lease.into(),
                 permit: None,
             },
         })
@@ -616,7 +633,7 @@ mod tests {
         lease.try_lock().unwrap();
         Leased {
             delivery: Delivery::open(db, BINDING, true).unwrap(),
-            _lease: lease,
+            _lease: lease.into(),
             permit: None,
         }
     }
@@ -918,7 +935,7 @@ mod tests {
                 .unwrap();
                 Leased {
                     delivery: Delivery::open(db, binding, create).unwrap(),
-                    _lease: lease,
+                    _lease: lease.into(),
                     permit: None,
                 }
             })

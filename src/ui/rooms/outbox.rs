@@ -6,9 +6,9 @@ use crate::{
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use iarsee_delivery::{Checkpoint, Delivery as Queue, OutboundStatus};
+use iarsee_native::exchange::Lease;
 use keys::{Field, Target};
 use ring::rand::{SecureRandom, SystemRandom};
-use std::fs::File;
 use tokio::{
     sync::oneshot::{self, error::TryRecvError},
     task::JoinHandle,
@@ -185,7 +185,7 @@ fn import(session: Binding, code: &str) -> Result<Binding, String> {
 
 struct Loaded {
     queue: Queue,
-    lease: File,
+    lease: Lease,
     state: Checkpoint,
     digest: [u8; 32],
     send: bool,
@@ -193,7 +193,7 @@ struct Loaded {
 }
 
 impl Loaded {
-    fn read(queue: Queue, lease: File) -> Result<Box<Self>, String> {
+    fn read(queue: Queue, lease: Lease) -> Result<Box<Self>, String> {
         let state = Self::snapshot(&queue)?;
         Ok(Box::new(Self {
             queue,
@@ -1060,7 +1060,7 @@ mod tests {
                 .unwrap();
             lease.try_lock().unwrap();
             let store = Store::open_existing(&path, key).unwrap();
-            Loaded::read(Queue::open(store, OUTBOX, false).unwrap(), lease).unwrap()
+            Loaded::read(Queue::open(store, OUTBOX, false).unwrap(), lease.into()).unwrap()
         };
         // Cancellation before commit: retained text is available, no automatic save.
         let first = reopen();
