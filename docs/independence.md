@@ -72,6 +72,106 @@ See [roadmap](../PLAN.md) and [existing platform procedure](../PORTING.md).
 
 ### C5 and C6 integration
 
+#### Personal layouts and companion recovery · distribution HOLD
+
+- **Desktop:** `99d6629`, `17a6745`, `4752511`, `b6e5180`, `60e44ab`,
+  `05ee2f7` and `fc0aa22` integrate the workspace, window, identity and
+  vault workers' changes. A saved device can review a preset and two
+  optional logical window rectangles. Saving, applying, resetting this
+  launch and clearing storage are separate actions. Clearing writes an
+  empty revision and retains the key. Startup, identity restore and
+  reconnect do not apply the layout. App consent and opening remain manual.
+  `cfbbfcb` tests separation from portable templates, independent app
+  reviews and blank contents in a second in-memory profile.
+- **Storage:** the 40-byte layout uses a separate encrypted database and
+  OS credential. Initial publication stages the database under the profile
+  lock. An explicit first save can replace an empty reservation only with
+  an absent key, no published database and no sidecars. A populated staging
+  file or an orphaned credential blocks reuse. `d320e12` distinguishes
+  interrupted setup and extends the disposable probe to verify all four
+  credentials, including the layout after outbox deletion and after clear.
+  Local tests exclude the real vault. The earlier three-credential result
+  cannot establish the new probe's outcome. `c703476` uses fake credentials
+  and the real platform lock. A child can enter before the first save and
+  is excluded while the reservation is held. A lost provisioning reply
+  after the key was saved preserves both the key and the reservation.
+- **Polling:** fixture `233ddf0` showed a 1.16 ms identity result going
+  unread for 20 seconds. Escape had closed the last window associated
+  with the host entity. `c7593c3` ties polling, directory, link and catalog
+  results to the window that started the task. The fixture also bypassed
+  GPUI's deferred placement by hiding companions during creation. Using
+  normal creation with focus disabled fixed the measurement.
+- **Windows loopback:** private-desktop fixture `416ed41` on `c7593c3`
+  passed host and guest Escape/reopen, interruption/reconnect, outbox
+  restart and lost save result/ACK. The next host/guest poll took 5.414 /
+  24.205 ms; host identity restore took 38.882 / 49.364 ms respectively.
+  Both windows reopened at native edges `(40, 40, 580, 685)`. Independent
+  review confirmed 131 nonblank captures and exact image matches against
+  the remote edit on each reopened board. Evidence in `target/team-pair/target/`:
+  `pair-000-ghdbwg7v`, `pair-000-j4fogylz`, `pair-001-a1ld7dzt`,
+  `pair-100-_i7w8m68`, `pair-110-s4ok_u31`. Simulated vault and private
+  test pipes; fixture changes remain outside integration.
+- **Layout restart:** `0531fbe` on `fc0aa22` used the same isolation.
+  The keyboard run saved Friends at revision 1, cancelled Clear, restarted,
+  restored the identity and confirmed Classic. Applying Friends changed
+  fresh Create and Join. Clearing kept Friends active, Home Reset selected
+  Classic and a second restart read an empty revision 2. After a separate
+  paired restart, both operators granted fresh consent and manually opened
+  a blank board. Its window returned to `(41, 42, 579, 689)` at 125% DPI.
+  The lost-reply regression also passed. Reviewed event logs, placement
+  and 60 nonblank captures in `pair-layout-keyboard-v0qeazxq`,
+  `pair-layout-placement-4ef52db9` and `pair-110-u99i_x0m`. `d3d12c1`
+  subsequently accounts for a partially visible second window when a
+  monitor disappears. Both opening orders have unit coverage.
+- **Windows preview `31a1c41`:** unsigned `target/iarsee-31a1c41.zip`,
+  151 files, 29,899,945 bytes, SHA-256
+  `882575b5c1fd3c70e119c9f6dd27d9d8a30620bb7beebb13bdb21ecd1fe4ec50`.
+  `target/Independence-882575B5/iarsee-windows-dev/iarsee.exe` SHA-256
+  `30ed4c4333236aeef5233d4803f3828da50769a082c0f8ede0781746e0428f76`.
+  Eight Wasm protocols, signed demo installation and update, wrong key and
+  tamper rejection passed. All 29 SDK files staged, 20 offline tests and
+  both examples passed. Private desktop caption and scroll checks captured
+  13 images in `target/iarsee-qa-f79049896b9a448d904b319ac18906c4`.
+  One local Lab trial: responsive in 0.948 s, working set 127,004,672 bytes,
+  private 100,421,632 bytes, idle CPU 1.406% of one logical core over ten
+  seconds. No physical network isolation. The two prior previews remained
+  responsive; the new window was confirmed in the background.
+- **Delivery:** `2932094` preserves a completed exchange report or conflict
+  warning on late cancellation and explains which draft snapshot was saved.
+  `f4abd64` distinguishes confirmed duplicates from newly committed inbound
+  messages when receipt processing fails. `28c1fbf` samples the current
+  local text write separately from the bounded event queue. Fast writes
+  can complete between polls. A disconnected or saved snapshot never
+  infers submission from an in-progress write.
+- **Isolated experiments:** `9f3733f` stops the group after a consumed
+  application message fails validation. `9471594` transfers Bob's one-use
+  restore authority through a private pipe. A child process reopens his
+  encrypted checkpoint, checks the roster and transcript and sends a new
+  MLS line accepted by Alice and Charlie. All 28 group tests passed. The
+  parent stays alive and shares an OS account with the child. Independent
+  profiles, durable freshness and recovery from a crash remain open.
+  `215679d` checks the exact reopened inbox record before an ACK following
+  an ambiguous write. `d9a2a8c` commits an encrypted receive marker before
+  MLS processing. An unresolved marker blocks reopening and ACKs and
+  requires a new session. The test inbox v2 rejects earlier records.
+  The guard cannot restore a lost message or detect a rolled-back database.
+  Production rooms still require two reachable devices.
+- **Local Windows verification:** 245 desktop tests passed with the native
+  vault probe excluded. Formatting and strict Clippy passed. The native
+  suite passed 47 tests including both wall-clock cases. Shared Cargo
+  artifacts across worktrees produced a stale native library during an
+  inventory check. The counts here supersede intermediate worker counts:
+  the coordinator removed only `iarsee-native` dev artifacts and verified
+  recompilation of both the native library and client and execution of
+  the new tests. Keep separate Cargo targets across worktrees.
+- **CI:** [desktop checks](https://github.com/mojomast/iarsee/actions/runs/53226560514)
+  passed on `9500650`. Its [Windows candidate](https://github.com/mojomast/iarsee/actions/runs/53226560626/job/164829490553)
+  passed packaging and the three-credential probe, including contention,
+  restart and cleanup. Linux packaging passed. `00192bc`, `31a1c41` and
+  `3d89189` add offline extracted SDK checks on all three platforms and
+  eight synthetic staging tests. Eight LAN evidence validator tests also
+  passed locally.
+
 #### Review checkpoint `d50f2a1` · distribution HOLD
 
 - **Desktop:** `51bbcfd`, `8de3478`, `2fa03b3` and `f9646b5` add retained
@@ -150,7 +250,7 @@ See [roadmap](../PLAN.md) and [existing platform procedure](../PORTING.md).
   packaged resource directory differs from the earlier C4 measurement.
   The new preview and prior C4 client were both responsive after launch.
 
-**Next assignments:** paired fixture owner and desktop reviewer to diagnose
+**Assignments at that checkpoint:** paired fixture owner and desktop reviewer to diagnose
 host-side restore after companion closure; coordinator to integrate verified
 fixes and monitor hosted candidates. Follow with protected personal layout
 storage (no app contents or grants), explicit group recovery after processing
