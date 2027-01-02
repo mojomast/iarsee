@@ -114,19 +114,37 @@ in memory. This module has no desktop integration, network,
 storage or code loader. The `serve` protocol and the IRC channel poll below
 are unchanged.
 
-From the project root, with dependencies cached:
+### Run the portable examples
+
+The iarsee 0.2.0 desktop package includes the `iarsee-sdk` 0.1.0 Rust crate.
+`shared::VERSION` (1) versions the shared app API. Manifest v3 describes
+desktop plugins. The shared examples need no plugin manifest or desktop grant.
+
+1. Install Rust and Cargo with a native linker (tested with Rust 1.100.1).
+   The crate uses edition 2024. The full example suite also uses let chains,
+   which require Rust 1.88 or newer.
+2. Copy the entire `sdk` directory to a writable development folder. Find it
+   beside `iarsee.exe` on Windows, under `share/iarsee` on Linux or inside
+   the macOS app's `Contents/Resources`. In a source checkout use `sdk`
+   directly. Open a terminal **inside `sdk`**, beside `Cargo.toml`.
+3. Offline builds require a populated Cargo cache. The package includes a
+   lockfile but no registry cache. Prepare the cache with `cargo fetch --locked`
+   on a connected development machine before working offline, or use an
+   existing cache containing those locked dependencies.
 
 ```text
-cargo run --manifest-path sdk/Cargo.toml --offline --locked -j1 --example shared_poll
-cargo run --manifest-path sdk/Cargo.toml --offline --locked -j1 --example shared_sequencer
-cargo test --manifest-path sdk/Cargo.toml --offline --locked -j1 --all-targets
+cargo run --offline --locked -j1 --example shared_poll
+cargo run --offline --locked -j1 --example shared_sequencer
+cargo test --offline --locked -j1 --all-targets
 ```
 
 In the [three-replica example](examples/shared_poll.rs), Charlie disconnects
 after voting. Alice and Bob vote. Charlie sees revision 3 before 2, catches up
 through replay with a duplicate, then changes his vote. All three replicas
-agree at revision 4: morning 1, afternoon 2. Revocation blocks a pending
-withdrawal. Names and byte patterns are synthetic fixtures.
+agree at revision 4: morning 1, afternoon 2. The simulated host rejects a
+pending withdrawal both during revocation and after regrant. Charlie opens
+a fresh replica, catches up and submits a new withdrawal. Revision 5 ends
+at morning 1, afternoon 1. Names, identities and grants are synthetic.
 
 In the [silent sequencer](examples/shared_sequencer.rs), two writers edit
 an 8 × 16 boolean grid. A read-only participant reconnects and recovers
@@ -158,8 +176,27 @@ The standalone SDK and its tests need no sibling crates.
 
 ### Start an app
 
-Copy the [meeting poll's](src/shared/poll.rs) `SharedApp` implementation. Choose a unique versioned
-`PACKAGE`, a bounded `Operation` type and a `Default` initial state. Implement
+From the writable folder **containing** your copy of `sdk`, run
+`cargo new --offline --vcs none meeting-demo`. In `meeting-demo/Cargo.toml`
+add this line under `[dependencies]`:
+
+```toml
+iarsee-sdk = { path = "../sdk" }
+```
+
+1. Copy [shared_poll.rs](examples/shared_poll.rs) over `meeting-demo/src/main.rs`.
+   Run `cargo run --offline --manifest-path meeting-demo/Cargo.toml` from the
+   parent folder. The first run creates the new project's own lockfile.
+2. To customize the model, copy [poll.rs](src/shared/poll.rs) to
+   `meeting-demo/src/poll.rs`. Replace its `use super::{...};` line with
+   `use iarsee_sdk::shared::{Error, Participant, SharedApp};`. Give `PACKAGE`
+   a unique versioned value such as `"my-meeting-demo/1"`.
+3. In `main.rs`, replace `use iarsee_sdk::shared::poll::{Choice, Poll};`
+   with `mod poll;` followed by `use poll::{Choice, Poll};`. Run
+   `cargo test --offline --locked --manifest-path meeting-demo/Cargo.toml`
+   to exercise replay, regrant and convergence against your own model.
+
+Choose a bounded `Operation` type and a `Default` initial state. Implement
 `transition` as a deterministic function of the current state, scoped author
 and operation. It may run multiple times, including before commit. Keep I/O
 and other effects outside it. The poll accepts `Some(Choice::Morning)` or
@@ -210,6 +247,8 @@ authenticate its contents and position in the same log. For deferred delivery:
    An old transfer cannot update a replica reopened after regrant. If the
    live handle's own grant has changed, the handle closes.
 
+When updating earlier examples, replace the borrowed `&snapshot` argument
+to `recover_checked` with the owned `DeferredSnapshot` created at scheduling.
 Use `recover` only for immediate consumption under host authorization. Never
 queue a raw snapshot. The checkpoint must advance the local revision without
 passing the known head. Both paths reject snapshots from a different scope or a
@@ -222,7 +261,8 @@ already delivered. Dropping a handle alone does not revoke its snapshots.
 From the project root on Windows:
 
 ```powershell
-cargo build --release --manifest-path sdk/Cargo.toml --example poll --target-dir target/sdk
+cargo build --offline --locked --release --manifest-path sdk/Cargo.toml --example poll --target-dir target/sdk
+New-Item -ItemType Directory -Force plugins/poll
 ```
 
 1. Copy `target/sdk/release/examples/poll.exe` to `plugins/poll/poll.exe` and
@@ -230,7 +270,8 @@ cargo build --release --manifest-path sdk/Cargo.toml --example poll --target-dir
 2. Launch `iarsee.exe --isolated-app "<absolute path of poll.exe>"`, using the
    absolute path to the installed executable.
 3. Select a channel and run `/demos poll`. Review which channel it can read
-   and click **Run isolated**. Press Escape to return to chat.
+   and click **Run isolated**. Escape hides the panel; the channel grant
+   remains active. Disable the poll in `/plugin` to revoke its access.
 4. Run `/app poll` to open the panel. Run `/app poll <question>` to set a new
    question and clear votes. Channel messages `vote A` and `vote B` count
    once per nick; a new vote replaces the previous one.
