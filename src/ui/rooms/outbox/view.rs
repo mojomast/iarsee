@@ -195,8 +195,9 @@ impl Iarsee {
                 } else {
                     "Receive only · Connecting over direct TLS. Cancelling cannot undo a saved message."
                 }))
-                .when(job.code.is_some(), |p| p
-                    .child(self.panel_note(rooms.service.fingerprint()))
+                .when_some(job.code.as_deref(), |p, code| p
+                    .child(tag("YOUR HOST ENDPOINT AND FINGERPRINT", t.accent))
+                    .child(self.panel_note(inspect_invite(code).unwrap_or_else(|error| error)))
                     .child(note("Share this one-use invitation privately. It reveals your LAN address and expires in 120 seconds. Clipboard history may keep a copy."))
                     .child(button("Copy exchange invitation", CopyInvitation, true))),
             State::Delete(binding, _) => panel

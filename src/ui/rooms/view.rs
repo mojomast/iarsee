@@ -208,12 +208,12 @@ impl Iarsee {
                         .child(button("Fingerprint matches · Join room", Action::ConfirmHost, true)),
                 ),
             Stage::StartingHost => panel.child(note("Opening the LAN listener…")),
-            Stage::Waiting(_) => panel
+            Stage::Waiting(invite) => panel
                 .child(
                     callout()
-                        .child(tag("YOUR HOST FINGERPRINT", t.accent))
-                        .child(div().child(rooms.service.fingerprint()))
-                        .child(note("Read this full fingerprint to your guest over a separate trusted channel.")),
+                        .child(tag("YOUR HOST ENDPOINT AND FINGERPRINT", t.accent))
+                        .child(div().child(inspect_invite(invite).unwrap_or_else(|error| error)))
+                        .child(note("Compare the address, port and full fingerprint with your guest over a separate trusted channel.")),
                 )
                 .child(note("Waiting for the verified guest. The invitation expires after 120 seconds. Share it privately; clipboard history can retain a copy."))
                 .child(button("Copy invitation", Action::CopyInvite, true)),
@@ -231,7 +231,7 @@ impl Iarsee {
                 panel.child(tag("UNCONFIRMED MESSAGES", t.warning))
                     .children(rooms.binding.as_ref().map(|binding| self.original_devices(binding)))
                     .child(note("These messages may already have arrived. Sending them again could create duplicates. No messages will be retried automatically."))
-                    .child(note("Newest first · Only the last 128 chat lines are available. Copying text may leave it in clipboard history."))
+                    .child(note("Newest first · Unconfirmed messages stay in the retained chat. Copying text may leave it in clipboard history."))
                     .children(rooms.lines.iter().enumerate().rev().filter_map(|(index, line)| {
                         let delivery = line.unconfirmed()?;
                         Some(callout().id(("unconfirmed-message", index)).child(note(delivery.label(true)))
@@ -244,11 +244,11 @@ impl Iarsee {
                     .child(tag(format!("Disconnected from {peer}"), t.warning))
                     .when(rooms.can_review_chat(), |panel| panel.child(self.review_chat_button(cx)))
                     .child(self.panel_note(reason.to_string()))
-                    .child(note("The last 128 chat lines and draft stay in memory until discarded. Unconfirmed messages may already have arrived."))
+                    .child(note("Your draft and up to 128 chat lines stay in memory until discarded. Unconfirmed messages take priority and may already have arrived."))
                     .when(rooms.can_review_unconfirmed(), |panel| panel.child(button("Review unconfirmed messages", Action::ReviewUnconfirmed, false)))
                     .when_some(rooms.previous.as_ref(), |panel, previous| panel.child(self.previous_chat_button(previous, cx)))
                     .when(rooms.can_retry(), |panel| panel
-                        .child(self.panel_note(format!("Reconnect within 10 minutes using the same devices and a fresh invitation. Attempts left on this device: {}. Cancelled connections count.", rooms.service.retry_attempts_left())))
+                        .child(self.panel_note(format!("Both devices need reconnect controls. Otherwise, save what you need and pair afresh. Reconnect within 10 minutes with a new invitation. Attempts left on this device: {}. Cancelled connections count.", rooms.service.retry_attempts_left())))
                         .child(row().gap_2()
                             .child(button("Host again", Action::HostAgain, true))
                             .child(button("Join again", Action::JoinAgain, false))))
@@ -314,11 +314,11 @@ impl Iarsee {
                 cx,
             ))
             .child(self.panel_note(if expired {
-                "Unread text is outside the last 128 messages. Review clears the marker."
+                "Unread text is no longer in the retained chat. Review clears the marker."
             } else if unread {
                 "Open a read-only review and clear this chat’s unread marker."
             } else {
-                "Read the last 128 messages by page."
+                "Read up to 128 retained messages by page."
             }))
     }
 

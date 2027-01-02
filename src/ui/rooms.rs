@@ -21,6 +21,7 @@ mod view;
 
 const CHAT_PAGE: usize = 8;
 const CHAT_LIMIT: usize = 128;
+const RECEIPTS_FULL: &str = "Send paused at 64 unconfirmed messages. Your draft is still here. Try again after a receipt arrives.";
 
 const PRESETS: [BundledTemplate; 4] = [
     BundledTemplate::Classic,
@@ -751,6 +752,7 @@ impl Rooms {
                 };
             }
             (Action::CopyInvite, Stage::Waiting(invite)) => {
+                inspect_invite(invite)?;
                 cx.write_to_clipboard(ClipboardItem::new_string(invite.clone()));
                 self.status = Some("Invitation copied. Share it privately with your guest.".into());
             }
@@ -758,7 +760,7 @@ impl Rooms {
                 let text = self.message.read(cx).value().trim().to_owned();
                 if !text.is_empty() {
                     if !can_queue_line(&self.lines) {
-                        return Err("Waiting for device receipts. Your draft is still here. Try again after a receipt arrives.".into());
+                        return Err(RECEIPTS_FULL.into());
                     }
                     let id = self.service.send(&text).map_err(|error| {
                         format!("Send failed. Your draft is still here. {error}")
@@ -967,7 +969,12 @@ impl Iarsee {
                     record_delivery(&mut rooms.lines, id, Delivery::Sent)
                 }
                 (Event::Acknowledged(id), Stage::Chat(_)) => {
-                    record_delivery(&mut rooms.lines, id, Delivery::Delivered)
+                    record_delivery(&mut rooms.lines, id, Delivery::Delivered);
+                    if rooms.status.as_deref() == Some(RECEIPTS_FULL)
+                        && can_queue_line(&rooms.lines)
+                    {
+                        rooms.status = None;
+                    }
                 }
                 (Event::Apps(snapshot), Stage::Chat(_)) => {
                     rooms.apps.apply(*snapshot, window, cx);

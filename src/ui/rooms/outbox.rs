@@ -760,7 +760,9 @@ impl Rooms {
                 self.exchange(link.exchange, endpoint, link.send);
             }
             (CopyInvitation, Some(State::Job(job))) => {
-                self.status = copy(job.code.clone().ok_or(INVALID)?, cx)
+                let code = job.code.as_ref().ok_or(INVALID)?;
+                inspect_invite(code)?;
+                self.status = copy(code.clone(), cx)
             }
             _ => {}
         }
@@ -880,7 +882,7 @@ impl Rooms {
                 };
                 format!("{sent} {received} Open the protected outbox to review.")
             }
-            Err(error) if work == Work::SendFirst => format!("Needs attention · {error} Delivery may be unconfirmed. {UNCERTAIN}"),
+            Err(error) if work == Work::SendFirst => format!("Needs attention · {error} Check pending and received messages before another exchange."),
             Err(error) if work == Work::ReceiveOnly => format!("Receive-only exchange failed. {error} {UNCERTAIN}"),
             Err(error) if remembered => format!("{error} Comparison forgotten. Open again to check the fingerprints and outbox ID."),
             Err(error) => error,

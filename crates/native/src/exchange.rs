@@ -5,7 +5,7 @@
 //! Cancellation closes the network path; a local commit may still finish.
 
 use super::{IO_LIMIT, Service, display_invite, display_pin, write};
-use iarsee_delivery::{Attempt, Binding, Checkpoint, Delivery, InboundStatus, Outgoing};
+use iarsee_delivery::{Attempt, Binding, Checkpoint, Delivery, Error, InboundStatus, Outgoing};
 use iarsee_direct::{Device, Host, fingerprint, inspect};
 use iarsee_room_core::printable;
 use std::{fs::File, net::Ipv4Addr, time::Duration};
@@ -22,6 +22,9 @@ const MAX_TEXT: usize = 4096;
 const PINS: &str = "The devices do not match this conversation.";
 const STALE: &str = "Review the protected conversation again.";
 const STORE: &str = "Could not read or update protected delivery.";
+const HISTORY: &str =
+    "The outbox histories disagree. Stop retrying and compare the saved messages with your peer.";
+const RECEIPT: &str = "The peer acknowledged the message, but saving the receipt was not confirmed. Check the original queue entry before retrying.";
 const INVALID: &str = "Invalid or incompatible text exchange.";
 const STOPPED: &str = "Text exchange interrupted. Check delivery before trying again.";
 
@@ -40,6 +43,29 @@ pub struct Report {
     pub received: bool,
     /// A retained incoming text was acknowledged again without a second copy.
     pub duplicate: bool,
+}
+
+// Keep observed effects outside the timed future. A cancelled blocking write
+// may still finish, so only report a save after the worker confirms it.
+#[derive(Default)]
+struct Progress {
+    offered: bool,
+    incoming_saved: bool,
+    matching_receipt: bool,
+}
+
+impl Progress {
+    fn failure(&self, mut reason: String) -> String {
+        if self.matching_receipt {
+            reason = RECEIPT.into();
+        } else if self.offered {
+            reason.push_str(" Outgoing delivery is unconfirmed. The message may have arrived.");
+        }
+        if self.incoming_saved {
+            reason.push_str(" Incoming message saved.");
+        }
+        reason
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -149,7 +175,8 @@ impl Exchange {
         card: String,
         invitation: oneshot::Sender<String>,
     ) -> Result<Report, String> {
-        timeout(TOTAL, async move {
+        let mut progress = Progress::default();
+        timeout(TOTAL, async {
             self.review_card(&card)?;
             let review = self.review;
             let (store, ()) = self.store.apply(move |db| review.check(db)).await?;
@@ -159,14 +186,16 @@ impl Exchange {
             invitation.send(host.invitation()).map_err(|_| STOPPED)?;
             // Direct bounds both accept and TLS by the invitation's 120 s deadline.
             let channel = host.accept().await.map_err(|_| STOPPED)?;
-            transfer(channel, true, review, store).await
+            transfer(channel, true, review, store, &mut progress).await
         })
         .await
-        .map_err(|_| STOPPED)?
+        .unwrap_or_else(|_| Err(STOPPED.into()))
+        .map_err(|reason| progress.failure(reason))
     }
 
     pub async fn join(self, invite: String) -> Result<Report, String> {
-        timeout(TOTAL, async move {
+        let mut progress = Progress::default();
+        timeout(TOTAL, async {
             self.review_invite(&invite)?;
             let review = self.review;
             let (store, ()) = self.store.apply(move |db| review.check(db)).await?;
@@ -174,10 +203,11 @@ impl Exchange {
                 .await
                 .map_err(|_| STOPPED)?
                 .map_err(|_| STOPPED)?;
-            transfer(channel, false, review, store).await
+            transfer(channel, false, review, store, &mut progress).await
         })
         .await
-        .map_err(|_| STOPPED)?
+        .unwrap_or_else(|_| Err(STOPPED.into()))
+        .map_err(|reason| progress.failure(reason))
     }
 }
 
@@ -266,6 +296,7 @@ async fn transfer(
     host: bool,
     review: Review,
     store: Leased,
+    progress: &mut Progress,
 ) -> Result<Report, String> {
     confirm(&mut io, host, review.binding.room).await?;
     // Both sides prepare before either applies incoming data: a receive could
@@ -279,6 +310,7 @@ async fn transfer(
             None => review.check(db).map(|()| None),
         })
         .await?;
+    progress.offered = item.is_some();
     offer(&mut io, item).await?;
 
     let incoming = frame(&mut io, HEADER + MAX_TEXT).await?;
@@ -293,15 +325,25 @@ async fn transfer(
             .apply(move |db| {
                 db.receive(sequence, &incoming[HEADER..])
                     .map(Some)
-                    .map_err(|_| STORE.into())
+                    .map_err(|error| match error {
+                        Error::SequenceConflict
+                        | Error::SequenceGap { .. }
+                        | Error::ReplayExpired => HISTORY.into(),
+                        Error::InvalidSequence => INVALID.into(),
+                        _ => STORE.into(),
+                    })
             })
             .await?;
-        write(&mut io, &ack(sequence)).await.map_err(|_| STOPPED)?;
+        progress.incoming_saved = true;
+        write(&mut io, &ack(sequence))
+            .await
+            .map_err(|_| "Could not send a receipt.")?;
     }
     if let Some((sequence, _)) = review.front {
         if frame(&mut io, HEADER).await?.as_slice() != ack(sequence) {
             return Err(INVALID.into());
         }
+        progress.matching_receipt = true;
         store
             .apply(move |db| db.acknowledge(sequence).map_err(|_| STORE.into()))
             .await?;
@@ -341,7 +383,30 @@ mod tests {
     fn start(store: Leased, send: bool) -> (Transfer, DuplexStream) {
         let review = Review::new(&store.delivery.checkpoint().unwrap(), send).unwrap();
         let (local, peer) = duplex(8192);
-        (tokio::spawn(transfer(local, true, review, store)), peer)
+        let task = tokio::spawn(async move {
+            let mut progress = Progress::default();
+            transfer(local, true, review, store, &mut progress)
+                .await
+                .map_err(|reason| progress.failure(reason))
+        });
+        (task, peer)
+    }
+
+    #[test]
+    fn deadline_reports_only_observed_effects_in_each_direction() {
+        let mut progress = Progress::default();
+        assert_eq!(progress.failure(STOPPED.into()), STOPPED);
+        progress.offered = true;
+        assert!(
+            progress
+                .failure(STOPPED.into())
+                .contains("may have arrived")
+        );
+        progress.incoming_saved = true;
+        progress.matching_receipt = true;
+        let error = progress.failure(STOPPED.into());
+        assert!(error.contains(RECEIPT) && error.contains("Incoming message saved"));
+        assert!(!error.contains("may have arrived"));
     }
 
     fn text(seq: u64, body: &[u8]) -> Vec<u8> {
@@ -398,7 +463,10 @@ mod tests {
             confirm(&mut peer, false, BINDING.room).await.unwrap();
             assert_eq!(frame(&mut peer, 1).await.unwrap().as_slice(), b"-");
             write(&mut peer, &bad).await.unwrap();
-            assert!(task.await.unwrap().is_err());
+            let error = task.await.unwrap().unwrap_err();
+            if bad == text(1, b"conflict") || bad == text(3, b"gap") {
+                assert_eq!(error, HISTORY);
+            }
             assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
             assert_eq!(open(&dir).delivery.checkpoint().unwrap().revision, revision);
         }
@@ -431,7 +499,10 @@ mod tests {
                 assert!(report.sent && report.duplicate && !report.received);
                 assert_eq!(state.pending[0].sequence, 2);
             } else {
-                assert!(result.is_err());
+                let error = result.unwrap_err();
+                assert!(
+                    error.contains("Incoming message saved") && error.contains("may have arrived")
+                );
                 assert_eq!(state.acknowledged_through, 0);
                 assert_eq!(state.pending[0].attempt, [5; 16]);
             }

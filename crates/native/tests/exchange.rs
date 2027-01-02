@@ -278,9 +278,10 @@ async fn sender_receipt_write_failure_retries_without_a_second_delivery() {
     let (invite, sender, receiver) = exchange_with_blocked_journal(&a, &b, &a).await;
     let report = receiver.unwrap();
     assert!(report.received && !report.duplicate && !report.sent);
-    assert_eq!(
-        sender.unwrap_err(),
-        "Could not read or update protected delivery."
+    assert!(
+        sender
+            .unwrap_err()
+            .contains("saving the receipt was not confirmed")
     );
 
     let (a, b) = (a.restart(), b.restart());
@@ -330,7 +331,8 @@ async fn conflicting_replay_cannot_acknowledge_or_overwrite_the_original() {
     let before = b.state().revision;
 
     let (_, sender, receiver) = exchange(&a, true, &b, false).await;
-    assert!(sender.is_err() && receiver.is_err());
+    assert!(sender.is_err());
+    assert!(receiver.unwrap_err().contains("outbox histories disagree"));
     let state = a.state();
     assert_eq!(
         (state.submitted_through, state.acknowledged_through),
