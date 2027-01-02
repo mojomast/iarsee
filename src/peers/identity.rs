@@ -9,6 +9,7 @@ use std::{
 use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
+pub(crate) mod provider;
 mod rooms;
 mod vault;
 

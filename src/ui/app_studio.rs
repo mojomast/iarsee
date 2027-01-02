@@ -1,6 +1,9 @@
 //! Offline declarative projects. Only a reviewed fork gets an Editor; votes
 //! and counters belong to one disposable Session and never enter a snapshot.
+mod credentials;
 mod edit;
+mod provider;
+mod suggestions;
 use super::*;
 use edit::{Document, Field, Form, Intent, Review, Values};
 use iarsee_studio::{
@@ -86,6 +89,8 @@ fn snapshot_summary(
 
 enum Pane {
     Canvas,
+    Credentials,
+    Suggestions(Box<suggestions::Session>),
     Explore,
     Compare(usize),
     SourcePreview {
@@ -164,6 +169,8 @@ impl LayoutEdit {
 #[derive(Clone)]
 enum Op {
     New,
+    Credentials,
+    Suggest(suggestions::Action),
     Explore,
     Compare(usize),
     ConfirmSource,
@@ -197,7 +204,9 @@ impl Op {
         match pane {
             Pane::Canvas | Pane::Controls | Pane::Remove(_) | Pane::License => true,
             Pane::Library => matches!(self, Self::Back | Self::Reopen(_) | Self::Compare(_)),
-            Pane::Explore
+            Pane::Credentials => matches!(self, Self::Back),
+            Pane::Suggestions(_)
+            | Pane::Explore
             | Pane::Compare(_)
             | Pane::SourcePreview { .. }
             | Pane::Inspect
@@ -223,6 +232,7 @@ impl Op {
 }
 
 pub(super) struct Studio {
+    credentials: credentials::Settings,
     pub(super) click_token: Rc<()>,
     document: Option<Document>,
     session: Option<Session>,
@@ -264,6 +274,7 @@ impl Studio {
             input
         });
         Self {
+            credentials: Default::default(),
             click_token: Rc::new(()),
             document: None,
             session: None,
@@ -438,6 +449,7 @@ impl Studio {
         cx: &mut Context<Iarsee>,
     ) -> Result<&'static str, String> {
         match op {
+            Op::Credentials | Op::Suggest(_) => return Err("Reopen provider settings.".into()),
             Op::New => self.begin_review(bundled_project(), Intent::New)?,
             Op::Explore => {
                 self.project()?;
@@ -521,7 +533,10 @@ impl Studio {
                     "Independent draft created. Preview each edit before applying it."
                 });
             }
-            Op::Back => self.pane = Pane::Canvas,
+            Op::Back => {
+                self.credentials.clear();
+                self.pane = Pane::Canvas;
+            }
             Op::Controls => {
                 if !matches!(self.pane, Pane::Canvas | Pane::Remove(_)) {
                     return Err("Return to the draft first.".into());
@@ -688,6 +703,18 @@ impl Iarsee {
                     {
                         return;
                     }
+                    if matches!(op, Op::Credentials) {
+                        this.begin_credentials(window, cx);
+                        return;
+                    }
+                    if let Op::Suggest(action) = &op {
+                        let result = this.suggestion(*action, window, cx);
+                        this.app_studio.status = result;
+                        this.dialog_scroll.set_offset(point(px(0.), px(0.)));
+                        window.focus(&this.panel_focus, cx);
+                        cx.notify();
+                        return;
+                    }
                     let studio = &mut this.app_studio;
                     if matches!(op, Op::Back)
                         && let Pane::SourcePreview { buffer, .. } = &mut studio.pane
@@ -810,6 +837,8 @@ impl Panel<'_> {
         let back = || self.button("Back", 0, Op::Back);
         let body = match &studio.pane {
             Pane::Canvas => self.canvas(cx),
+            Pane::Credentials => self.credentials(cx),
+            Pane::Suggestions(session) => self.suggestions(session),
             Pane::Explore => self.explore(cx),
             Pane::Compare(i) => {
                 let mut pane = col().gap_2().child(tools().child(self.button("Snapshots", 0, Op::Library)).child(back()));
@@ -875,7 +904,11 @@ impl Panel<'_> {
             .gap_2()
             .text_size(px(13.))
             .child(tag(
-                "OFFLINE  /  SYNTHETIC DATA  /  NO CAPABILITIES",
+                if matches!(studio.pane, Pane::Suggestions(_)) {
+                    "OPTIONAL PROVIDER  /  REVIEW BEFORE SENDING"
+                } else {
+                    "OFFLINE  /  SYNTHETIC DATA  /  NO CAPABILITIES"
+                },
                 t.muted,
             ))
             .child(self.ui.panel_note(
@@ -1242,7 +1275,8 @@ impl Panel<'_> {
             tools()
                 .child(self.button("New from bundled poll", 0, Op::New))
                 .child(self.button("Import clipboard JSON", 0, Op::Import))
-                .child(self.button("Snapshots", 0, Op::Library)),
+                .child(self.button("Snapshots", 0, Op::Library))
+                .child(self.button("Provider keys", 0, Op::Credentials)),
         );
         let Ok(p) = studio.project() else {
             return pane
@@ -1260,6 +1294,11 @@ impl Panel<'_> {
         if editing {
             actions = actions
                 .child(self.button("Undo", 0, Op::Undo))
+                .child(self.button(
+                    "Model suggestions",
+                    0,
+                    Op::Suggest(suggestions::Action::Open),
+                ))
                 .child(self.button("Redo", 0, Op::Redo));
         }
         actions = actions
