@@ -3,6 +3,7 @@ use iarsee_direct::{Device, fingerprint, inspect};
 use irc_mailbox::{
     Operator,
     client::{Client, PutStatus, Recipient, Sender},
+    persistent::{Action, Binding, Delivery, Endpoint, Role},
     registration,
 };
 use ring::rand::{SecureRandom, SystemRandom};
@@ -73,13 +74,31 @@ impl Server {
     }
 
     fn invite(&mut self, role: &str, service: &str, device: &Device) -> String {
+        self.invite_for(role, service, device.fingerprint())
+    }
+
+    fn session(&mut self, service: &str, binding: &Binding) -> String {
+        let role = match binding.role {
+            Role::Sender => "sender",
+            Role::Recipient => "recipient",
+        };
+        self.invite_for(role, service, fingerprint(&binding.card).unwrap())
+    }
+
+    fn invite_for(&mut self, role: &str, service: &str, expected: [u8; 32]) -> String {
         self.write(format!("{role}\n").as_bytes());
         let invitation = self.line();
         let (addr, host, guest) = inspect(&invitation).unwrap();
         assert!(addr.ip() == Ipv4Addr::LOCALHOST);
         assert!(host == fingerprint(service).unwrap());
-        assert!(guest == device.fingerprint());
+        assert!(guest == expected);
         invitation
+    }
+
+    fn stop(mut self) {
+        self.write(b"stop\n");
+        self.expect("stopped");
+        self.finish(true);
     }
 
     fn finish(mut self, success: bool) {
@@ -127,6 +146,139 @@ fn address_policy_is_ipv4_loopback_or_rfc1918_only() {
         "::ffff:127.0.0.1",
     ] {
         assert!(!Operator::allows_address(ip.parse().unwrap()));
+    }
+}
+
+#[tokio::test]
+async fn durable_clients_resume_after_service_stop_and_verify_ack_deletion() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+    std::fs::create_dir_all(&root).unwrap();
+    let scratch = || tempfile::tempdir_in(&root).unwrap();
+    let (operator, origin, destination) = (scratch(), scratch(), scratch());
+    let (config, queue, ai, ad, bi, bd) = (key(), key(), key(), key(), key(), key());
+    let alice = Endpoint::create(origin.path(), &ai, &ad, Role::Sender, "origin")
+        .unwrap()
+        .binding()
+        .clone();
+    let bob = Endpoint::create(destination.path(), &bi, &bd, Role::Recipient, "destination")
+        .unwrap()
+        .binding()
+        .clone();
+    let route = registration(&alice.card, alice.pin.clone(), &bob.card, bob.pin.clone()).unwrap();
+    let service = Operator::provision(operator.path(), &config, &queue, &route).unwrap();
+    let start = || {
+        let server = Server::start(operator.path(), &config, &queue, &[]);
+        server.expect("ready");
+        server
+    };
+    // Only one endpoint is live at a time. Retain public review inputs and
+    // synthetic host keys, never an MLS provider or private publication.
+    let open = |role, revision| {
+        let (dir, identity, state, local, peer) = match role {
+            Role::Sender => (origin.path(), &ai, &ad, &alice, &bob),
+            Role::Recipient => (destination.path(), &bi, &bd, &bob, &alice),
+        };
+        let mut ep = Endpoint::open_existing(
+            dir,
+            identity,
+            state,
+            role,
+            (revision != 1).then_some(service.as_str()),
+            revision,
+        )
+        .unwrap();
+        if revision == 1 {
+            let review = ep.review(peer.clone(), &service).unwrap();
+            assert!(review.bindings() == (local, peer, service.as_str()));
+            review.confirm().unwrap();
+        }
+        ep.verify_route(local, peer, &service).unwrap();
+        ep
+    };
+    drop(open(Role::Sender, 1));
+    let mut package = open(Role::Recipient, 1).publish().unwrap();
+    for (id, sender_rev, published_rev, text) in [
+        (17, 3, 3, b"before restart".as_slice()),
+        (42, 5, 6, b"after rotation".as_slice()),
+    ] {
+        open(Role::Sender, sender_rev - 1)
+            .seal(&package, id, text)
+            .unwrap();
+        let mut server = start();
+        let invite = server.session(&service, &alice);
+        assert_eq!(
+            open(Role::Sender, sender_rev).put(&invite).await,
+            Ok(PutStatus::Stored)
+        );
+        server.expect("replied");
+        server.stop();
+
+        let mut resumed = start();
+        let retry = resumed.session(&service, &alice);
+        assert!(retry != invite);
+        assert_eq!(
+            open(Role::Sender, sender_rev).put(&retry).await,
+            Ok(PutStatus::AlreadyPending)
+        );
+        resumed.expect("replied");
+        let accepted_rev = published_rev + 2;
+        for (rev, expected) in [
+            (published_rev, Delivery::Accepted(id)),
+            (accepted_rev, Delivery::Recovered(id)),
+        ] {
+            let peek = resumed.session(&service, &bob);
+            assert_eq!(
+                open(Role::Recipient, rev).receive(&peek).await,
+                Ok(expected)
+            );
+            resumed.expect("replied");
+        }
+        {
+            let recipient = open(Role::Recipient, accepted_rev);
+            assert!(recipient.read_accepted(id).unwrap().as_slice() == text);
+            let peek = resumed.session(&service, &bob);
+            let ack = recipient.prepare_ack(&peek).await.unwrap().unwrap();
+            resumed.expect("replied");
+            ack.send(&resumed.session(&service, &bob)).await.unwrap();
+            resumed.expect("replied");
+        }
+        resumed.stop();
+
+        // Confirm both sides of deletion after a clean process boundary.
+        let mut checked = start();
+        checked.write(b"health\n");
+        checked.expect("pending=0 bytes=0");
+        let peek = checked.session(&service, &bob);
+        assert_eq!(
+            open(Role::Recipient, accepted_rev).receive(&peek).await,
+            Ok(Delivery::Empty)
+        );
+        checked.expect("replied");
+        checked.stop();
+        let sent = open(Role::Sender, sender_rev)
+            .review_transition(Action::Retire)
+            .unwrap()
+            .delivery();
+        let accepted = {
+            let mut recipient = open(Role::Recipient, accepted_rev);
+            assert!(recipient.read_accepted(id).unwrap().as_slice() == text);
+            assert!(recipient.read_accepted(17).unwrap().as_slice() == b"before restart");
+            let review = recipient.review_transition(Action::Rotate).unwrap();
+            let accepted = review.delivery();
+            assert_eq!(sent, accepted);
+            if id == 17 {
+                review.confirm(&alice, &service, sent).unwrap();
+                let fresh = recipient.publish().unwrap();
+                assert!(package != fresh);
+                package = fresh;
+            }
+            accepted
+        };
+        open(Role::Sender, sender_rev)
+            .review_transition(Action::Retire)
+            .unwrap()
+            .confirm(&bob, &service, accepted)
+            .unwrap();
     }
 }
 
