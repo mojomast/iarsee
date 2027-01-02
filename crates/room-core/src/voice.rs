@@ -2,6 +2,8 @@
 //! authenticated peer separately from signaling, and ordered local input.
 //! Disconnect on room closure or loss of the peer binding.
 
+pub mod levels;
+
 use crate::{Error, InstanceId, MemberId, Room};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
