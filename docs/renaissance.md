@@ -9,8 +9,8 @@ are demonstrated. The implementation column records narrower work separately.
 | A · Platform | [C17](renaissance-platform.md) · 20 | SDK lifecycle, event sequence and grant rotation models. Host integration and a timed first project remain open. |
 | B · Creation | [C18](renaissance-platform.md) · 25 | Validated control explorer and draft hints. Full source and graphical editing parity remains open. |
 | C · Community | [C20](renaissance-communities.md) · 20 | Channel editing and bounded name search use supplied current membership. Profile and document search and autonomous group authority remain open. |
-| D · Communication | [C21](renaissance-media.md) · 20 | Synthetic consent, hold, push-to-talk and PCM level tests. [Media options](renaissance-media-assessment.md) reviewed. No devices opened or media transport selected. |
-| E · Intelligence | [C19](renaissance-communities.md) · 20 | Offline template provider, preview and two simulated participants. No paid inference or background provider traffic. |
+| D · Communication | [C21](renaissance-media.md) · 20 | Synthetic [Opus RTP over TLS](renaissance-media-assessment.md) on loopback. Independent devices and signaling remain open. |
+| E · Intelligence | [C19](renaissance-communities.md) · 20 | Offline templates and optional [reviewed Studio suggestions](renaissance-providers.md). Live provider compatibility remains unverified. |
 | F · Creative ecosystem | [C22](renaissance-media.md) · 20 | Local catalog filters and unsigned `.iarspace` import/export through workspace review. Publisher verification, native picker qualification and remote publication remain open. |
 | F | [C23](renaissance-desktop.md) · 25 | Ten palettes with static contrast checks. Native rendering and accessibility review remain open. |
 | F | [C24](renaissance-desktop.md) · 18 | SDK tests review poll totals, sprites, inert grids, scores and task counts. [External formats and licenses](renaissance-ecosystem.md) reviewed. Host mediation and live interchange remain open. |
@@ -30,9 +30,10 @@ and a timed onboarding session are outstanding.
 
 The Studio preview and catalog review changes (`9ca563f`) await graphical
 verification. The community directory (`5b85a1a`) requires a current host
-policy and dedicated protected store. The synthetic voice panel (`63ec422`)
-has manual frame controls only. No capture, playback hardware or live
-transport was used.
+policy and dedicated protected store. The voice lab retains manual frame
+controls alongside a same-process loopback pair. Three native `voice_call`
+tests passed on Windows with synthetic PCM, a measuring sink and disposable
+identities. No capture or playback hardware was used.
 
 Run from the repository root with a populated Cargo cache:
 

@@ -5,6 +5,27 @@ editable Studio draft. The adapter returns an inert `iarsee_studio::Project`
 for comparison. It cannot install an app, run generated code, approve claims,
 write a file, grant permissions or change the active editor.
 
+## Desktop workflow
+
+1. Open App Studio and create an editable draft or explicitly remix a
+   reviewed project. **Model suggestions** is available on editable drafts.
+2. For remote use, first select **Provider keys** on the canvas. Review the
+   complete HTTPS chat URL before saving or removing a key. The protected
+   store accepts lowercase DNS names without explicit ports. A saved key
+   also authenticates model discovery on that same origin under `/v1`.
+   Loopback requests are anonymous.
+3. Enter the server base ending in `/v1`. Review discovery or enter a model
+   ID directly. Review the fixed sample test separately if needed. A server
+   may charge for the test.
+4. Enter an instruction and select the context to include. Check the exact
+   request, including the output schema, before choosing **Send once**.
+   Suggestions require streaming support. Only complete validated layouts
+   reach the preview. Closing discards the review and aborts outstanding
+   provider work; a confirmed vault write may still finish.
+5. Compare the preview with the original draft. Iterate with another reviewed
+   request or choose **Apply to local draft**. Saving, sharing and running are
+   separate actions. Existing control slots and project identity are preserved.
+
 ## Compatible servers
 
 Use a canonical base ending in `/v1`. Examples below identify endpoints;
@@ -33,7 +54,7 @@ Model discovery does not guarantee support for structured generation.
 
 ## Desktop integration
 
-Register `mod provider;` under `app_studio`. Existing dependencies suffice:
+`app_studio::provider` uses the desktop dependencies:
 `reqwest` 0.12.28 with `default-features = false` and `rustls-tls`, `tokio`
 1 with the existing `full` features, `serde` with `derive`, `serde_json`,
 `zeroize` and `iarsee-studio`. Bodies use manual JSON encoding and

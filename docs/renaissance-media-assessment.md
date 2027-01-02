@@ -59,7 +59,13 @@ needed for this trial.
 
 ### Native test controls
 
-Register `pub mod voice;` and these native dependencies:
+In the synthetic voice lab, choose **Start loopback** and accept the guest
+separately. Unmute one endpoint and hold **Hold to send tone**. Check that
+the other endpoint counts decoded frames. Release, deafen, hold and end
+the pair. The sink measures the signal silently. The separate manual demo
+does not establish a connection.
+
+`iarsee_native::voice` uses these dependencies:
 
 ```toml
 opus-rs = "=0.1.42"
