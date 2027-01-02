@@ -178,7 +178,7 @@ impl Render for Companion {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{EndReason, Stage, matches_view};
 
     #[test]
     fn a_companion_cannot_follow_a_replaced_or_revoked_instance() {

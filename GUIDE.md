@@ -31,7 +31,12 @@ this. To try two separate profiles on one machine, enter `127.0.0.1`.
    receive. Slash commands in this composer are literal messages. Queued
    means local, sent means submitted to the stream, and delivered means
    acknowledged by the peer's client. There are no human read receipts.
-5. Open Pixel Board or Checklist. Both people must allow the same app.
+5. **Creative Studio** starts on Pixel Board. **Friends** starts in
+   Chat with a suggestion to try Checklist. These choices are local.
+   Open Pixel Board or Checklist. Both people must allow the same app.
+   Choose **Open read-only window** to keep either or both apps visible
+   while you switch tabs. Edit in Rooms. Esc closes the extra window
+   and leaves sharing active. Hiding Rooms closes both extra windows.
    Each can revoke it. A new grant starts with blank state. Rooms retain
    up to 128 chat lines in memory. The device save excludes chats, drafts
    and shared app data. Live sessions and their queues end on exit.
@@ -130,7 +135,7 @@ both devices if their histories disagree.
 
 ### Room apps and keyboard controls
 
-Classic starts in chat, Creative Studio opens the Pixel Board consent
+Classic and Friends start in chat, Creative Studio opens the Pixel Board consent
 screen, and Developer opens Checklist. This is a local starting view.
 Your choice grants no permissions and leaves the other device's layout
 alone. Use Tab or Shift+Tab to move between controls, the arrow keys
@@ -140,9 +145,11 @@ complete or remove a row. Concurrent changes to one cell or row resolve
 to a single value. Use matching development builds on both ends.
 
 The [workspace file example](crates/workspaces/README.md),
-[offline poll editor](crates/studio/README.md) and
+[offline app builder](crates/studio/README.md) and
 [sprite transfer example](crates/room-apps/README.md) run separately
-from the desktop. Receiving their data never installs or runs code.
+from the desktop and require a source checkout. The [SDK](sdk/README.md)
+in the portable package includes runnable Rust examples for a shared poll
+and a silent step grid. Receiving their data never installs or runs code.
 
 ## Ritz and existing IRC workflows
 

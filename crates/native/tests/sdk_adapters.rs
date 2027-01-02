@@ -1,4 +1,5 @@
-//! Compare SDK adapters with the actual room-apps codec and ordered projections.
+//! Check the portable SDK against the native codec without coupling the
+//! independently packaged SDK to a sibling source tree.
 #![cfg(not(target_family = "wasm"))]
 
 use iarsee_room_apps as room;

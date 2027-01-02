@@ -53,11 +53,24 @@ struct Participant {
     group: MlsGroup,
     board: RoomApp,
     grants: [Grant; 3],
+    roster: Roster,
     me: usize,
     clock: u64,
     chat: Vec<(usize, String)>,
     next: [u64; 3],
     history: Vec<(usize, Vec<u8>)>,
+}
+
+#[derive(Clone)]
+struct Roster {
+    pins: [CredentialWithKey; 3],
+    actors: [Id; 3],
+}
+
+#[derive(PartialEq)]
+enum Source {
+    Live,
+    Checkpoint,
 }
 
 // Trusted fixture metadata kept by the test operator while the member is
@@ -68,13 +81,14 @@ struct Offline {
     fingerprint: Id,
     me: usize,
     scope: Scope,
-    actors: [Id; 3],
+    roster: Roster,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Local {
     identity: Vec<u8>,
+    minimum_generation: [u64; 3],
     history: Vec<(usize, Vec<u8>)>,
 }
 
@@ -92,8 +106,11 @@ impl Offline {
     fn resume(
         mut self,
         pins: &[CredentialWithKey; 3],
-        approved: [bool; 3],
+        approved: [Option<u64>; 3],
     ) -> Result<Participant, &'static str> {
+        if pins != &self.roster.pins {
+            return Err("roster changed");
+        }
         let (device, group, mut saved): (_, _, Local) = self
             .checkpoint
             .restore_with(&self.id, &pins[self.me], &pins.each_ref())
@@ -103,12 +120,21 @@ impl Offline {
             return Err("unexpected device or history");
         }
         let mut client =
-            Participant::new(device, group, self.me, self.scope, self.actors, endpoint);
-        for (grant, active) in client.grants.iter_mut().zip(approved) {
-            grant.active = active;
+            Participant::new(device, group, self.me, self.scope, self.roster, endpoint);
+        for ((grant, decision), minimum) in client
+            .grants
+            .iter_mut()
+            .zip(approved)
+            .zip(saved.minimum_generation)
+        {
+            if decision.is_some_and(|n| n < minimum) {
+                return Err("stale approval");
+            }
+            grant.generation = decision.unwrap_or(minimum);
+            grant.active = decision.is_some();
         }
         for (sender, bytes) in &saved.history {
-            client.accept(*sender, bytes)?;
+            client.accept(*sender, bytes, Source::Checkpoint)?;
         }
         client.history = std::mem::take(&mut saved.history);
         Ok(client)
@@ -121,7 +147,7 @@ impl Participant {
         group: MlsGroup,
         me: usize,
         scope: Scope,
-        actors: [Id; 3],
+        roster: Roster,
         endpoint: Endpoint,
     ) -> Self {
         Self {
@@ -129,13 +155,14 @@ impl Participant {
             endpoint,
             group,
             board: RoomApp::new(scope),
-            grants: actors.map(|actor| Grant {
+            grants: roster.actors.map(|actor| Grant {
                 scope,
                 actor,
                 capability: Capability::Write,
                 generation: 1,
                 active: false,
             }),
+            roster,
             me,
             clock: 0,
             chat: Vec::new(),
@@ -149,6 +176,9 @@ impl Participant {
         let id = self.group.group_id().clone();
         let local = Local {
             identity: std::mem::take(&mut *self.endpoint.export()),
+            minimum_generation: self
+                .grants
+                .map(|g| g.generation.checked_add(u64::from(!g.active)).unwrap()),
             history: self.history,
         };
         checkpoint
@@ -160,13 +190,13 @@ impl Participant {
             fingerprint: self.endpoint.fingerprint(),
             me: self.me,
             scope: self.board.scope(),
-            actors: self.grants.map(|g| g.actor),
+            roster: self.roster,
         }
     }
 
     fn send(&mut self, body: Vec<u8>) -> Vec<u8> {
         assert!(self.history.len() < 256);
-        self.accept(self.me, &body).unwrap();
+        self.accept(self.me, &body, Source::Live).unwrap();
         let wire = self.device.send(&mut self.group, &body);
         self.history.push((self.me, body));
         wire
@@ -196,6 +226,7 @@ impl Participant {
         // The MLS application plaintext binds the operation to an instance,
         // generation and logical time. No sender or grant comes from the wire.
         let mut payload = b"board-v1".to_vec();
+        payload.extend_from_slice(&event.scope.room);
         payload.extend_from_slice(&event.scope.instance);
         payload.extend_from_slice(&event.generation.to_be_bytes());
         payload.extend_from_slice(&event.stamp.counter.to_be_bytes());
@@ -204,6 +235,9 @@ impl Participant {
     }
 
     fn apply(&mut self, pins: &[CredentialWithKey; 3], wire: &[u8]) -> Result<usize, &'static str> {
+        if pins != &self.roster.pins {
+            return Err("roster changed");
+        }
         if self.history.len() >= 256 || wire.len() > LIMIT {
             return Err("capacity");
         }
@@ -229,13 +263,14 @@ impl Participant {
             return Err("wrong content");
         };
         let bytes = msg.into_bytes();
-        self.accept(sender, &bytes)?;
+        self.accept(sender, &bytes, Source::Live)?;
         self.history.push((sender, bytes));
         Ok(sender)
     }
 
-    fn accept(&mut self, sender: usize, bytes: &[u8]) -> Result<(), &'static str> {
-        let grant = *self.grants.get(sender).ok_or("unknown sender")?;
+    fn accept(&mut self, sender: usize, bytes: &[u8], source: Source) -> Result<(), &'static str> {
+        let actor = *self.roster.actors.get(sender).ok_or("unknown sender")?;
+        let mut grant = self.grants[sender];
         if let Some(body) = bytes.strip_prefix(b"chat-v1") {
             let (seq, text) = body.split_at_checked(8).ok_or("short chat header")?;
             if seq != self.next[sender].to_be_bytes() {
@@ -250,6 +285,9 @@ impl Participant {
             return Ok(());
         }
         let body = bytes.strip_prefix(b"board-v1").ok_or("wrong app")?;
+        let body = body
+            .strip_prefix(&self.board.scope().room)
+            .ok_or("wrong room")?;
         let (header, operation) = body.split_at_checked(48).ok_or("short header")?;
         let scope = self.board.scope();
         if header[..32] != scope.instance {
@@ -260,14 +298,16 @@ impl Participant {
             version: VERSION,
             scope,
             generation: u64::from_be_bytes(header[32..40].try_into().unwrap()),
-            stamp: Stamp {
-                counter,
-                actor: grant.actor,
-            },
+            stamp: Stamp { counter, actor },
             action: decode_action(operation).map_err(|_| "bad edit")?,
         };
+        // Reconstruct previously accepted history only from a verified local
+        // checkpoint. Never substitute generations for a live or deferred edit.
+        if source == Source::Checkpoint && (1..=grant.generation).contains(&event.generation) {
+            grant.generation = event.generation;
+        }
         self.board
-            .apply(&event, grant.actor, &grant)
+            .apply(&event, actor, &grant)
             .map_err(|_| "permission or edit")?;
         self.clock = self.clock.max(counter);
         Ok(())
@@ -307,7 +347,10 @@ fn group() -> ([Participant; 3], [CredentialWithKey; 3]) {
             group,
             i,
             scope,
-            actors,
+            Roster {
+                pins: pins.clone(),
+                actors,
+            },
             Endpoint::generate().unwrap(),
         )
     });
@@ -355,7 +398,7 @@ async fn workspace_survives_alternating_disconnects_and_exports_only_the_layout(
     alice.deliver(&charlie, &pins, &delayed_c).await;
     let saved_alice = alice.suspend();
     let solo = charlie.paint(4, 6);
-    let mut bob = saved_bob.resume(&pins, [true; 3]).unwrap();
+    let mut bob = saved_bob.resume(&pins, [Some(1); 3]).unwrap();
     // Bob can obtain Alice's original ciphertext from Charlie while she is
     // absent, and still authenticate Alice as the sender.
     assert_eq!(bob.deliver(&charlie, &pins, &while_away).await, 0);
@@ -368,7 +411,7 @@ async fn workspace_survives_alternating_disconnects_and_exports_only_the_layout(
     charlie.deliver(&bob, &pins, &late_chat).await;
     let late_c = charlie.paint(6, 8);
     bob.deliver(&charlie, &pins, &late_c).await;
-    let mut alice = saved_alice.resume(&pins, [true; 3]).unwrap();
+    let mut alice = saved_alice.resume(&pins, [Some(1); 3]).unwrap();
     alice.deliver(&charlie, &pins, &solo).await;
     assert_eq!(alice.deliver(&charlie, &pins, &late_b).await, 1);
     assert_eq!(alice.deliver(&charlie, &pins, &late_chat).await, 1);
@@ -379,7 +422,12 @@ async fn workspace_survives_alternating_disconnects_and_exports_only_the_layout(
     assert_eq!(bob.chat, charlie.chat);
     assert_eq!(alice.board, bob.board);
     assert_eq!(bob.board, charlie.board);
-    assert!(matches!(alice.board.pixel(3, 2), Some(4 | 5)));
+    let winner = if alice.roster.actors[0] > alice.roster.actors[2] {
+        4
+    } else {
+        5
+    };
+    assert_eq!(alice.board.pixel(3, 2), Some(winner));
     assert_eq!(alice.board.pixel(6, 2), Some(8));
 
     let Surface::PixelBoard(board) = workspace.launch(tool).unwrap() else {
@@ -427,7 +475,7 @@ fn restart_never_restores_app_grants() {
     alice.grants[0].active = true;
     alice.paint(1, 3);
     assert!(matches!(
-        alice.suspend().resume(&pins, [false; 3]),
+        alice.suspend().resume(&pins, [None; 3]),
         Err("permission or edit")
     ));
 }
@@ -436,11 +484,48 @@ fn restart_never_restores_app_grants() {
 fn deferred_edits_require_current_consent_even_after_reapproval() {
     let ([mut alice, mut bob, _], pins) = group();
     alice.grants[0].active = true;
+    bob.grants[0].active = true;
+    bob.apply(&pins, &alice.paint(0, 1)).unwrap();
+    bob.grants[0].active = false;
     let first = alice.paint(1, 2);
     let second = alice.paint(1, 3);
     assert_eq!(bob.apply(&pins, &first), Err("permission or edit"));
-    bob.grants[0].active = true;
-    bob.grants[0].generation = 2;
+    let mut bob = bob.suspend().resume(&pins, [Some(2), None, None]).unwrap();
+    assert_eq!(bob.board.pixel(0, 2), Some(1));
     assert_eq!(bob.apply(&pins, &second), Err("permission or edit"));
+    assert_eq!(bob.board.pixel(1, 2), Some(0));
+    alice.grants[0].generation = 2;
+    assert_eq!(bob.apply(&pins, &alice.paint(1, 4)), Ok(0));
+    assert_eq!(bob.board.pixel(1, 2), Some(4));
+}
+
+#[test]
+fn reject_reordered_roster_and_regressed_authority() {
+    let ([alice, mut bob, _], mut pins) = group();
+    pins.swap(1, 2);
+    assert!(matches!(
+        alice.suspend().resume(&pins, [Some(1); 3]),
+        Err("roster changed")
+    ));
+    pins.swap(1, 2);
+    bob.grants[0].generation = 2;
+    assert!(matches!(
+        bob.suspend().resume(&pins, [Some(1); 3]),
+        Err("stale approval")
+    ));
+}
+
+#[test]
+fn valid_sender_cannot_cross_room_or_instance_boundaries() {
+    let ([mut alice, mut bob, _], pins) = group();
+    alice.grants[0].active = true;
+    bob.grants[0].active = true;
+    for (index, expected) in [(8, "wrong room"), (40, "wrong instance")] {
+        alice.paint(1, 2);
+        let mut altered = alice.history.last().unwrap().1.clone();
+        altered[index] ^= 1;
+        let wire = alice.device.send(&mut alice.group, &altered);
+        assert_eq!(bob.apply(&pins, &wire), Err(expected));
+    }
     assert_eq!(bob.board.pixel(1, 2), Some(0));
 }

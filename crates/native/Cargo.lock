@@ -356,6 +356,7 @@ dependencies = [
  "iarsee-private-store",
  "iarsee-room-apps",
  "iarsee-room-core",
+ "iarsee-sdk",
  "sha2",
  "tempfile",
  "tokio",
@@ -381,6 +382,14 @@ dependencies = [
 [[package]]
 name = "iarsee-room-core"
 version = "0.2.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "iarsee-sdk"
+version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",

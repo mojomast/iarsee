@@ -52,14 +52,15 @@ advance an integration gate. Each worker owns its listed paths only.
 | C4 restart | `f2133b9`, `team-restart-qa`, `crates/native/tests/exchange.rs` | exchange API → two restored devices and encrypted stores | VERIFIED `601736d` (worker `da323ce`), six integration tests | test receipt loss, receive-only and mismatched bindings |
 | C4 desktop | `f2133b9`, coordinator, `src/ui/rooms*`, IRC guards, root lock, docs and isolated `target/team-pair` | saved devices and live verified session → explicit creation, offline queue and reviewed exchange | VERIFIED on loopback `0fc30f8`, `77db4b1`, fixture `392bfdf` | no automatic traffic, display pending and received text separately |
 | C4 review | `0fc30f8` code, two read-only reviewers, Rooms UI and docs | verify cancellation, retention, keyboard review and current product claims | COMPLETE | retain uncertain writes, serialize cancelled vault work, clarify restart scope |
-| C5 messaging | `e011e1f`, `team-c5-messages`, `src/ui/rooms.rs` and `src/ui/rooms/` | C4 → room navigation, unread indicator and message states | ACTIVE | no silent delivery, background vault reads or new grants |
-| C5 groups | `e011e1f`, `team-c5-mls`, `experiments/mls/` | OpenMLS → protected headless recovery and removal | ACTIVE | verify authenticated participants, document external freshness assumptions |
-| C5 SDK | `e011e1f`, `team-c5-sdk`, `sdk/` library, examples and tests | shared app contract → poll starter and simulation | ACTIVE | scope, gap recovery, revocation and convergence |
-| C5 layouts | `e011e1f`, `team-c5-layout`, `crates/workspaces/` | local layout and reviewed templates → Creative Studio and Friends | ACTIVE | personal state stays local, fresh identities, no transferred permissions |
-| C5 asynchronous delivery | `e011e1f`, `team-c5-mail`, `experiments/mailbox/` | local encrypted mailbox → non-overlapping uptime | ACTIVE | bounded retention, metadata disclosure, no service deployment |
-| C5 platform | `e011e1f`, `team-c5-vault`, outbox storage tests and `docs/outbox-verification.md` | isolated vault probe and failure recovery | ACTIVE | explicit opt-in, disposable profile, cleanup |
-| C5 Studio | `e011e1f`, `team-c5-studio`, `crates/studio/` | local declarative app project → inspection, edit, preview and remix | ACTIVE | never execute received code or inherit grants |
-| C5 integration | `e011e1f`, coordinator, shared UI outside Rooms, CI, verification, acceptance harness, docs and PR #5 | assemble reviewed commits and verify on the integration branch | ACTIVE | distinguish desktop, loopback and headless tests; HOLD distribution |
+| C5 messaging | `e011e1f`, `team-c5-messages`, `src/ui/rooms*` | hidden unread state, message states, offline review | INTEGRATED `4895799` | C6 read-only windows `4b474a5`, Friends `f4a678e`; explore session-only trust |
+| C5 groups | `e011e1f`, `team-c5-mls`, `experiments/mls/` | headless removal and protected clean restart | INTEGRATED `55fb9f3`, `7857503` | C6 competing membership decisions `5aed42b`; trusted sequencer |
+| C5 SDK | `e011e1f`, `team-c5-sdk`, `sdk/` | shared app interface, poll starter and simulation | INTEGRATED `e8082f4` | C6 board and list adapters |
+| C5 layouts | `e011e1f`, `team-c5-layout`, `crates/workspaces/` | local launcher, sealed layouts, Creative Studio and Friends | INTEGRATED `99fdec6` | C6 review sprite transfers; vault and window placement still host responsibilities |
+| C5 asynchronous delivery | `e011e1f`, `team-c5-mail`, `experiments/mailbox/` | bounded ciphertext queue, non-overlapping uptime | INTEGRATED `37856fd` | C6 test queue restart `c476f89`; recover lost ACKs next |
+| C5 platform | `e011e1f`, `team-c5-vault`, outbox tests and operator guide | simulated failure tests, opt-in [vault probe](outbox-verification.md) | INTEGRATED `83ad639` | C6 physical LAN evidence collection; require actual devices |
+| C5 Studio | `e011e1f`, `team-c5-studio`, `crates/studio/` | offline inspection, editing and remix | INTEGRATED `82f33c2` | C6 terminal builder with undo `b555a9b`; no code execution |
+| C5 integration | `e011e1f`, coordinator, shared UI outside Rooms, CI, acceptance harness, docs and PR #5 | manual onboarding and three-member journey | INTEGRATED `58c95a4`, `ff2e4de`, `4bf1ae4` | review grant continuity and verify combined builds; HOLD distribution |
+| C5 desktop evidence | `83ad639`, isolated `team-pair` | paired debug clients and simulated vault | ACTIVE | keep instrumentation out of published sources and archives |
 
 Checkpoint order: **A** two encrypted headless clients, **B** two LAN
 desktops, **C** protected restart and catch-up, **D** group without
@@ -68,6 +69,27 @@ delivery, **G** cross-platform candidate. Hold distribution until verified.
 See [roadmap](../PLAN.md) and [existing platform procedure](../PORTING.md).
 
 ## Evidence and handoff · 2027-01-01
+
+### C5 and C6 integration
+
+- Windows at `83ad639`: 198 desktop tests passed, including the plugin
+  worker, with the native vault probe explicitly excluded. The earlier C4
+  ZIP is preserved as `target/iarsee-e011e1f.zip`.
+- `4bf1ae4`: 12 OpenMLS tests passed, including the [workspace journey](../experiments/mls/README.md#three-person-workspace-journey).
+  Alice, Bob and Charlie exchanged five chat messages and converged on
+  Pixel Board after alternating clean suspensions. The test consumes each
+  suspended client and restores its encrypted checkpoint. It projects the
+  resulting board into a local launcher and verifies a fresh, blank import.
+  Identity checks, authorizations and missed-message order are supplied by
+  the harness. The process retains the key and a single-use freshness check.
+  This cannot establish process-loss recovery or concurrent chat ordering.
+- Production desktop rooms remain two-device. Neither experiment is linked
+  to the desktop. The [mailbox](../experiments/mailbox/README.md) is local
+  and uses synthetic identities; no relay has been deployed. Preserve the
+  separate release gates for blocked-internet LAN, real vaults, mobile and
+  platform testing, rollback protection, security review and signing.
+
+### Earlier checkpoints
 
 **HOLD.** A passed on Windows loopback. B requires two physical desktops
 with external connectivity independently blocked. C supports manual device

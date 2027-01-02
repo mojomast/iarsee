@@ -59,6 +59,11 @@ def main():
                 raise ValueError(f"Local build paths in {name}; run build_preview.py")
         names.add(name.lower())
     required = {
+        *(f"sdk/{leaf}" for leaf in (
+            "Cargo.toml", "Cargo.lock", "src/lib.rs", "src/shared.rs",
+            "src/shared/poll.rs", "src/shared/pixel_board.rs", "src/shared/checklist.rs",
+            "src/shared/sequencer.rs", "examples/shared_poll.rs", "examples/shared_sequencer.rs",
+            "tests/shared.rs", "tests/checkpoints.rs")),
         *(f"themes/{theme}.json" for theme in
           ("aurora", "ember", "graphite", "orbit", "paper", "vermont", "ritz")),
         *(f"plugins/{app}/plugin.toml" for app in

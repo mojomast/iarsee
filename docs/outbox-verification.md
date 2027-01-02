@@ -26,6 +26,12 @@ requires no network connection.
 | [macOS](../MACOS.md) | Unlocked, writable default Keychain. Check any prompt against the test executable and disposable target. |
 | [Linux](../LINUX.md) | Local Unix D-Bus session with Secret Service and an unlocked, persistent default collection distinct from the session collection. |
 
+The integration candidate workflow opts in only on a disposable GitHub-hosted
+Windows runner. It requires one successful test and does not print target
+identifiers. This verifies the backend in that runner environment only. The
+regular suite on developer machines leaves this probe ignored. To include
+other ignored tests without opting in, use `-- --include-ignored --skip native_vault::disposable_outbox`.
+
 The probe is ignored by default and checks for explicit consent before
 accessing the vault. Leave `IARSEE_OUTBOX_CHILD` and `IARSEE_OUTBOX_DIR_NAME`
 unset; the parent supplies them to its children. No application data directory

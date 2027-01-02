@@ -1,4 +1,4 @@
-# Native plugin SDK for iarsee 0.1.4
+# Native plugin SDK for iarsee 0.2.0
 
 `iarsee-sdk` is a standalone Rust crate for native iarsee plugins. From a
 neighboring crate, add `iarsee-sdk = { path = "../sdk" }` to `[dependencies]`.
@@ -149,12 +149,12 @@ and reject Unicode controls and the bidi formatting characters excluded by
 incoming payloads before allocating strings. `validate_operation` also
 checks these limits before a future revision can cause a replay request.
 
-The [native comparison tests](tests/room_apps.rs) use the room-apps codec
+The native comparison tests in `crates/native/tests/sdk_adapters.rs` use the room-apps codec
 and `RoomApp::apply` with increasing counters to check validation and visible
 state. The SDK implements these projections locally; it has no stamp merge
-or room wire codec. `iarsee-room-apps` is a native dev dependency only.
-Run the native tests from a checkout containing the sibling crate. The Wasm
-dependency graph excludes room-apps and its sprite hashing dependency.
+or room wire codec. Run the comparison from a source checkout with
+`cargo test --locked --manifest-path crates/native/Cargo.toml --test sdk_adapters`.
+The standalone SDK and its tests need no sibling crates.
 
 ### Start an app
 
