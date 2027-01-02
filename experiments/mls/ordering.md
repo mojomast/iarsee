@@ -73,6 +73,13 @@ The synchronous store work belongs on a dedicated service thread.
   policy revision. Membership changes advance both counters. An admission
   starts as Member. Last-admin demotion, self-removal and delegated Leave
   are unsupported. One SQLite CAS durably selects the winner before reply.
+* Any current member may submit `Proposal::self_update(own_pin, commit)`
+  against the exact prior view. The authenticated actor must equal the subject.
+  Use a proposal-free encrypted Commit with an update path preserving the
+  credential and signing key. Both counters advance once; every pin, role
+  and admission position stays unchanged. The sender must verify selection
+  of its exact pending Commit before merge and `Membership::advance_epoch`.
+  A member can still mislabel an opaque Commit and stall the group.
 * Retain the **exact** last installed `View` in protected host state as a
   cursor, including its admission positions. `since` returns the contiguous
   `suffix` ending at `current`. Iterate in order using `View::successor`;
@@ -82,6 +89,13 @@ The synchronous store work belongs on a dedicated service thread.
   the resulting active roster and local head at each step. Release Welcome
   only after successful selection and installation. A bad selection can
   stall the group. Never skip it or merge a losing proposal.
+  For a peer's `SelfUpdated` step use `View::apply_self_update` with the
+  installed cursor, local policy, settled group and provider, local pin and
+  monotonic time. It processes the exact selected bytes, checks the authenticated
+  sender and update path, rejects proposals, compares the staged and merged
+  authenticators locally and advances policy. Stop on error: processing can
+  change MLS state even before the policy advances. Only a live ordered
+  suffix supplies selection; a stored transition alone cannot do so.
 * `register` publishes only a positive committed record revision against
   the exact current view for the authenticated device. Use a single protected
   record lineage and an independent exact local review. Advance even for
