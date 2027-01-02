@@ -12,14 +12,64 @@ pub trait Provider {
     fn reply(&self, prompt: &str, output: &mut [u8]) -> Option<usize>;
 }
 
-/// Request one inert source. No automatic retries, edits, or source approval.
-pub fn suggest(provider: &dyn Provider, prompt: &str) -> Result<Project, String> {
+fn validate_prompt(prompt: &str) -> Result<(), String> {
     if prompt.len() > MAX_PROMPT_BYTES
         || prompt.trim().is_empty()
         || prompt.chars().any(char::is_control)
     {
         return Err("invalid suggestion prompt".into());
     }
+    Ok(())
+}
+
+/// Pending local simulation. Show both fields from [`Self::preview`] verbatim
+/// before asking for confirmation. Only the supplied text goes to `Offline`;
+/// no room, account, clipboard or project data is collected. Dropping cancels.
+pub struct OfflinePreview {
+    pending: Option<String>,
+    previewed: bool,
+}
+
+impl OfflinePreview {
+    const TARGET: &'static str = "Studio offline simulator (local only, no network)";
+
+    pub fn new(prompt: &str) -> Result<Self, String> {
+        validate_prompt(prompt)?;
+        Ok(Self {
+            pending: Some(prompt.to_owned()),
+            previewed: false,
+        })
+    }
+
+    /// The declared provider target and exact prompt, including whitespace.
+    pub fn preview(&mut self) -> Option<(&'static str, &str)> {
+        let prompt = self.pending.as_deref()?;
+        self.previewed = true;
+        Some((Self::TARGET, prompt))
+    }
+
+    pub fn cancel(&mut self) {
+        self.pending = None;
+    }
+
+    /// Call only on explicit approval of the displayed target and text.
+    /// Any attempt consumes the preview, including a mismatch or provider error.
+    pub fn authorize_once(&mut self, target: &str, prompt: &str) -> Result<Project, String> {
+        let pending = self.pending.take().ok_or("no pending simulation")?;
+        if !self.previewed {
+            return Err("preview the simulation before approval".into());
+        }
+        if target != Self::TARGET || prompt != pending {
+            return Err("simulation target or prompt changed; preview again".into());
+        }
+        suggest(&Offline, &pending)
+    }
+}
+
+/// Low-level direct request without a consent prompt. For user-confirmed
+/// offline simulation, use [`OfflinePreview`]. No automatic retries or edits.
+pub fn suggest(provider: &dyn Provider, prompt: &str) -> Result<Project, String> {
+    validate_prompt(prompt)?;
     let mut output = vec![0; MAX_PACKAGE_BYTES];
     let len = provider
         .reply(prompt, &mut output)
@@ -196,6 +246,59 @@ mod tests {
     }
 
     #[test]
+    fn preview_preserves_exact_text_and_authorizes_only_once() {
+        let text = "  Café POLL  ";
+        let mut request = OfflinePreview::new(text).unwrap();
+        let (target, shown) = request.preview().unwrap();
+        assert_eq!(target, "Studio offline simulator (local only, no network)");
+        assert_eq!(shown, text);
+        let project = request.authorize_once(target, text).unwrap();
+        assert_eq!(project, suggest(&Offline, text).unwrap());
+        assert!(request.preview().is_none());
+        assert!(request.authorize_once(target, text).is_err());
+    }
+
+    #[test]
+    fn substitutions_require_a_new_preview() {
+        let text = " poll ";
+        let target = OfflinePreview::TARGET;
+        for (other_target, other_text) in [
+            ("remote provider", text),
+            (target, text.trim()),
+            (target, " poll and counter "),
+        ] {
+            let mut request = OfflinePreview::new(text).unwrap();
+            assert_eq!(request.preview(), Some((target, text)));
+            assert!(request.authorize_once(other_target, other_text).is_err());
+            assert!(request.authorize_once(target, text).is_err());
+        }
+    }
+
+    #[test]
+    fn cancellation_and_failed_simulation_leave_nothing_pending() {
+        let mut unseen = OfflinePreview::new("poll").unwrap();
+        assert!(unseen
+            .authorize_once(OfflinePreview::TARGET, "poll")
+            .is_err());
+        assert!(unseen.preview().is_none());
+
+        let mut cancelled = OfflinePreview::new("poll").unwrap();
+        cancelled.preview().unwrap();
+        cancelled.cancel();
+        assert!(cancelled.preview().is_none());
+        assert!(cancelled
+            .authorize_once(OfflinePreview::TARGET, "poll")
+            .is_err());
+
+        let mut unsupported = OfflinePreview::new("calendar").unwrap();
+        unsupported.preview().unwrap();
+        assert!(unsupported
+            .authorize_once(OfflinePreview::TARGET, "calendar")
+            .is_err());
+        assert!(unsupported.preview().is_none());
+    }
+
+    #[test]
     fn invalid_prompts_never_reach_provider() {
         struct Unreachable;
         impl Provider for Unreachable {
@@ -204,6 +307,7 @@ mod tests {
             }
         }
         for prompt in ["  ", "poll\n", &"é".repeat(MAX_PROMPT_BYTES / 2 + 1)] {
+            assert!(OfflinePreview::new(prompt).is_err());
             assert!(suggest(&Unreachable, prompt).is_err());
         }
     }
