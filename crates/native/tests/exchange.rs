@@ -201,33 +201,42 @@ async fn restored_devices_retry_only_the_reviewed_front_after_a_lost_receipt() {
     b.assert_state(2, &[], &["first", "later"]);
 }
 
-#[tokio::test]
 #[cfg(windows)]
-async fn receiver_write_failure_withholds_ack_until_restart_and_retry() {
+async fn exchange_with_blocked_journal(
+    sender: &Peer,
+    receiver: &Peer,
+    blocked: &Peer,
+) -> (String, Result<Report, String>, Result<Report, String>) {
     use std::os::windows::fs::OpenOptionsExt;
 
-    let (a, b) = peers([test_id(); 2]);
-    a.queue("first");
-    a.queue("later");
-    let before = b.state().revision;
-
     // SQLite DELETE mode can read the checkpoint with an empty journal.
-    // Allow reads but deny the journal write required to commit receive().
-    let journal = b.dir.path().join("delivery.sqlite-journal");
+    // Allow reads but deny the journal write required for a commit.
+    let journal = blocked.dir.path().join("delivery.sqlite-journal");
     let blocker = std::fs::File::options()
         .write(true)
         .create_new(true)
         .share_mode(1) // FILE_SHARE_READ
         .open(&journal)
         .unwrap();
-    let (invite, sender, receiver) = exchange(&a, true, &b, false).await;
+    let result = exchange(sender, true, receiver, false).await;
+    drop(blocker);
+    std::fs::remove_file(journal).unwrap();
+    result
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn receiver_write_failure_withholds_ack_until_restart_and_retry() {
+    let (a, b) = peers([test_id(); 2]);
+    a.queue("first");
+    a.queue("later");
+    let before = b.state().revision;
+    let (invite, sender, receiver) = exchange_with_blocked_journal(&a, &b, &b).await;
     assert_eq!(
         receiver.unwrap_err(),
         "Could not read or update protected delivery."
     );
     assert!(sender.is_err());
-    drop(blocker);
-    std::fs::remove_file(journal).unwrap();
 
     let (a, b) = (a.restart(), b.restart());
     assert_eq!(b.state().revision, before);
@@ -248,6 +257,55 @@ async fn receiver_write_failure_withholds_ack_until_restart_and_retry() {
     let report = receiver.unwrap();
     assert!(report.received && !report.duplicate);
     assert_eq!(b.state().revision, before + 1);
+    a.assert_state(1, &["later"], &[]);
+    b.assert_state(0, &[], &["first"]);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn sender_receipt_write_failure_retries_without_a_second_delivery() {
+    let (a, b) = peers([test_id(); 2]);
+    a.queue("first");
+    a.queue("later");
+    // A reviewed retry needs no preparation write. With B receiving only,
+    // A's sole write follows receipt of the matching ACK over loopback.
+    assert_eq!(
+        a.open().mark_submitted(1).unwrap(),
+        OutboundStatus::Submitted
+    );
+    let submitted = a.state();
+    let before = b.state().revision;
+    let (invite, sender, receiver) = exchange_with_blocked_journal(&a, &b, &a).await;
+    let report = receiver.unwrap();
+    assert!(report.received && !report.duplicate && !report.sent);
+    assert_eq!(
+        sender.unwrap_err(),
+        "Could not read or update protected delivery."
+    );
+
+    let (a, b) = (a.restart(), b.restart());
+    let pending = a.state();
+    assert_eq!(pending.revision, submitted.revision);
+    assert_eq!(
+        (pending.submitted_through, pending.acknowledged_through),
+        (1, 0)
+    );
+    assert_eq!(pending.pending.len(), submitted.pending.len());
+    for (item, original) in pending.pending.iter().zip(&submitted.pending) {
+        assert_eq!(item.sequence, original.sequence);
+        assert_eq!(item.attempt, original.attempt);
+        assert_eq!(item.body.as_bytes(), original.body.as_bytes());
+    }
+    b.assert_state(0, &[], &["first"]);
+    assert_eq!(b.state().revision, before + 1);
+
+    let (fresh, sender, receiver) = exchange(&a, true, &b, false).await;
+    assert!(fresh != invite);
+    assert!(sender.unwrap().sent);
+    let report = receiver.unwrap();
+    assert!(report.duplicate && !report.received && !report.sent);
+    assert_eq!(b.state().revision, before + 1);
+    assert_eq!(a.state().revision, submitted.revision + 1);
     a.assert_state(1, &["later"], &[]);
     b.assert_state(0, &[], &["first"]);
 }
