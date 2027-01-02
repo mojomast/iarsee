@@ -1,4 +1,4 @@
-# C21.01 — One-to-one voice integration assessment
+# C21 — One-to-one voice integration assessment
 
 **Reviewed 2027-01-01 against `da36c80`.** All links below are public upstream
 documentation consulted on that date. Release dates indicate recent maintenance;
