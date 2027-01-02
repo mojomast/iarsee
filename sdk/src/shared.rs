@@ -2,7 +2,15 @@
 //! Only the operation is app input. The host owns every identity, permission,
 //! log position and checkpoint. This module has no transport or plugin wire.
 
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
+pub mod checklist;
+pub mod pixel_board;
 pub mod poll;
+pub mod sequencer;
 
 pub const VERSION: u8 = 1;
 pub type Id = [u8; 32];
@@ -56,6 +64,12 @@ pub enum Error {
 pub trait SharedApp: Default + Clone {
     const PACKAGE: &'static str;
     type Operation;
+
+    /// State-independent bounds, also checked before recording a gap.
+    /// Leave state-dependent checks (such as available space) in `transition`.
+    fn validate_operation(_op: &Self::Operation) -> Result<(), Error> {
+        Ok(())
+    }
 
     fn transition(&self, author: Participant, op: &Self::Operation) -> Result<Self, Error>;
 }
@@ -119,17 +133,35 @@ pub enum Delivery {
     Gap(Gap),
 }
 
-/// A trusted prefix of one log. Contains no local permission or connection state.
+/// An in-memory prefix with the producer's identity and grant generation.
+/// The host must authenticate the prefix itself and the claimed log position.
 pub struct Snapshot<A> {
-    scope: Scope,
+    producer: Participant,
+    generation: u64,
+    revoked: Arc<AtomicBool>,
     revision: u64,
     state: A,
+}
+
+impl<A> Snapshot<A> {
+    pub fn producer(&self) -> Participant {
+        self.producer
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
 }
 
 /// One local participant's view. Drop to close; call [`Self::revoke`] on any
 /// local grant change before further access. A new grant requires a fresh open.
 pub struct Replica<A> {
     local: Grant,
+    revoked: Arc<AtomicBool>,
     connected: bool,
     revision: u64,
     head: u64,
@@ -150,6 +182,7 @@ impl<A: SharedApp> Replica<A> {
         }
         Ok(Self {
             local,
+            revoked: Arc::new(AtomicBool::new(false)),
             connected: true,
             revision: 0,
             head,
@@ -192,13 +225,18 @@ impl<A: SharedApp> Replica<A> {
         self.connected = false;
     }
 
-    /// Rejoining requires confirmation of the same grant and a fresh log head.
-    pub fn reconnect(&mut self, current: Grant, head: u64) -> Result<(), Error> {
+    fn check_local(&mut self, current: Grant) -> Result<(), Error> {
         self.state()?;
         if current != self.local {
             self.revoke();
             return Err(Error::StaleGrant);
         }
+        Ok(())
+    }
+
+    /// Rejoining requires confirmation of the same grant and a fresh log head.
+    pub fn reconnect(&mut self, current: Grant, head: u64) -> Result<(), Error> {
+        self.check_local(current)?;
         if head < self.head {
             return Err(Error::InvalidRevision);
         }
@@ -207,9 +245,10 @@ impl<A: SharedApp> Replica<A> {
         Ok(())
     }
 
-    /// Terminal for this handle. The host must also cancel pending work and
-    /// recheck grants on effects that have already left this replica.
+    /// Terminal for this handle and its outstanding in-memory snapshots. The
+    /// host must also cancel pending work and recheck grants on deferred effects.
     pub fn revoke(&mut self) {
+        self.revoked.store(true, Ordering::Release);
         self.local.permission = Permission::Revoked;
         self.state = A::default();
         self.disconnect();
@@ -225,6 +264,7 @@ impl<A: SharedApp> Replica<A> {
         if self.local.permission != Permission::Write {
             return Err(Error::Unauthorized);
         }
+        A::validate_operation(&operation)?;
         self.state.transition(self.participant(), &operation)?;
         Ok(Effect {
             version: VERSION,
@@ -252,10 +292,16 @@ impl<A: SharedApp> Replica<A> {
         current: Grant,
     ) -> Result<Delivery, Error> {
         self.check_connected()?;
+        // An authenticated echo can also reveal a changed local grant. A
+        // claimed author alone must never be able to revoke another handle.
+        if authenticated == self.participant() && current.participant == authenticated {
+            self.check_local(current)?;
+        }
         effect.authorize(self.participant().scope, authenticated, current)?;
         if revision == 0 {
             return Err(Error::InvalidRevision);
         }
+        A::validate_operation(&effect.operation)?;
         if revision <= self.revision {
             return Ok(Delivery::Duplicate);
         }
@@ -273,21 +319,60 @@ impl<A: SharedApp> Replica<A> {
         Ok(Delivery::Applied)
     }
 
+    /// Only writers can publish a checkpoint for other replicas.
     pub fn snapshot(&self) -> Result<Snapshot<A>, Error> {
         self.check_connected()?;
+        if self.local.permission != Permission::Write {
+            return Err(Error::Unauthorized);
+        }
         Ok(Snapshot {
-            scope: self.participant().scope,
+            producer: self.participant(),
+            generation: self.local.generation,
+            revoked: Arc::clone(&self.revoked),
             revision: self.revision,
             state: self.state.clone(),
         })
     }
 
-    /// Use a host-authenticated checkpoint when history is unavailable or
-    /// replay would require an expired grant. Never roll back or skip past head.
+    /// For deferred transfers, recheck both host grants and the independently
+    /// authenticated producer. Serialize this with revocation in the host.
+    pub fn recover_checked(
+        &mut self,
+        snapshot: &Snapshot<A>,
+        authenticated: Participant,
+        current_producer: Grant,
+        current_local: Grant,
+    ) -> Result<(), Error> {
+        self.check_local(current_local)?;
+        if authenticated.scope != self.participant().scope
+            || current_producer.participant.scope != self.participant().scope
+        {
+            return Err(Error::WrongScope);
+        }
+        if snapshot.producer != authenticated
+            || current_producer.participant != authenticated
+            || current_producer.permission != Permission::Write
+        {
+            return Err(Error::Unauthorized);
+        }
+        if current_producer.generation != snapshot.generation {
+            return Err(Error::StaleGrant);
+        }
+        self.recover(snapshot)
+    }
+
+    /// For a host checkpoint already authenticated and authorized at this
+    /// instant. Use [`Self::recover_checked`] to verify current grants.
     pub fn recover(&mut self, snapshot: &Snapshot<A>) -> Result<(), Error> {
         self.check_connected()?;
-        if snapshot.scope != self.participant().scope {
+        if snapshot.producer.scope != self.participant().scope {
             return Err(Error::WrongScope);
+        }
+        if snapshot.revoked.load(Ordering::Acquire) {
+            return Err(Error::Revoked);
+        }
+        if snapshot.producer == self.participant() && snapshot.generation != self.local.generation {
+            return Err(Error::StaleGrant);
         }
         if snapshot.revision <= self.revision || snapshot.revision > self.head {
             return Err(Error::InvalidRevision);

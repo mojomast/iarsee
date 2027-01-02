@@ -109,9 +109,8 @@ require loopback, such as Beacon, need the explicit full-trust mode.
 
 ## Shared apps v1 (standalone Rust)
 
-`iarsee_sdk::shared` provides data-only replicas. The [meeting poll](src/shared/poll.rs)
-is a third collaborative app alongside [Pixel Board and Checklist](../crates/room-apps/README.md).
-The SDK demo runs entirely in memory. It has no desktop integration, network,
+`iarsee_sdk::shared` provides data-only replicas. The examples run entirely
+in memory. This module has no desktop integration, network,
 storage or code loader. The `serve` protocol and the IRC channel poll below
 are unchanged.
 
@@ -119,7 +118,8 @@ From the project root, with dependencies cached:
 
 ```text
 cargo run --manifest-path sdk/Cargo.toml --offline --locked -j1 --example shared_poll
-cargo test --manifest-path sdk/Cargo.toml --offline --locked -j1
+cargo run --manifest-path sdk/Cargo.toml --offline --locked -j1 --example shared_sequencer
+cargo test --manifest-path sdk/Cargo.toml --offline --locked -j1 --all-targets
 ```
 
 In the [three-replica example](examples/shared_poll.rs), Charlie disconnects
@@ -128,9 +128,37 @@ through replay with a duplicate, then changes his vote. All three replicas
 agree at revision 4: morning 1, afternoon 2. Revocation blocks a pending
 withdrawal. Names and byte patterns are synthetic fixtures.
 
+In the [silent sequencer](examples/shared_sequencer.rs), two writers edit
+an 8 × 16 boolean grid. A read-only participant reconnects and recovers
+from a checkpoint. `sequencer::SetCell { row, step, active }` assigns one
+cell. The grid has no timing, audio or playback.
+
+### Pixel Board and Checklist adapters
+
+Use `Replica::<PixelBoard>` or `Replica::<Checklist>` with the corresponding
+`SharedApp::PACKAGE` in the scope. Both use the host's committed order:
+
+| Module and model | Operation supplied to `propose` | Read from `state()` |
+| --- | --- | --- |
+| `pixel_board::PixelBoard` | `Pixel { x, y, color }` with each field in 0–15 | `pixel(x, y)`; blank is 0 |
+| `checklist::Checklist` | `Item { slot, label, done }` in slots 0–31 | `item(slot)`; empty is `None` |
+
+An empty unchecked label clears a slot. Labels allow up to 64 UTF-8 bytes
+and reject Unicode controls and the bidi formatting characters excluded by
+[room-apps v1](../crates/room-apps/README.md#action-encoding-v1). Bound
+incoming payloads before allocating strings. `validate_operation` also
+checks these limits before a future revision can cause a replay request.
+
+The [native comparison tests](tests/room_apps.rs) use the room-apps codec
+and `RoomApp::apply` with increasing counters to check validation and visible
+state. The SDK implements these projections locally; it has no stamp merge
+or room wire codec. `iarsee-room-apps` is a native dev dependency only.
+Run the native tests from a checkout containing the sibling crate. The Wasm
+dependency graph excludes room-apps and its sprite hashing dependency.
+
 ### Start an app
 
-Copy the poll's `SharedApp` implementation. Choose a unique versioned
+Copy the [meeting poll's](src/shared/poll.rs) `SharedApp` implementation. Choose a unique versioned
 `PACKAGE`, a bounded `Operation` type and a `Default` initial state. Implement
 `transition` as a deterministic function of the current state, scoped author
 and operation. It may run multiple times, including before commit. Keep I/O
@@ -159,14 +187,29 @@ this is an open vote.
    range; the triggering entry was discarded. `disconnect` preserves the
    readable prefix. `reconnect` checks the grant and host head. Replay in
    order until `status()` is `Live`; proposals pause during catch-up.
-   For unavailable history or expired writer grants, call `recover` with a
-   host-authenticated `snapshot` from the same log, newer than the local
-   revision and at most the known head. Convergence requires one consistent
-   ordered history. The SDK cannot detect conflicting host logs.
+   For unavailable history or expired writer grants, use a checkpoint from
+   a current writer. Convergence requires one consistent ordered history.
+   The SDK cannot detect conflicting host logs.
 4. On a local permission change immediately `revoke` the handle, cancel
    pending work, and advance the grant generation. Recheck authorization on
    every deferred effect. Previously accepted votes and copies already read
    may remain. Regrant with a fresh generation and new replica. Drop to close.
+
+### Checkpoint provenance
+
+Only a connected writer can publish a `snapshot`. `producer()`, `generation()`
+and `revision()` describe the source of this in-memory copy. The host must
+authenticate its contents and position in the same log. For deferred delivery
+call `recover_checked(&snapshot, authenticated_producer, producer_grant, local_grant)`
+with fresh, independent host lookups under the same lock as revocation.
+Changing the recipient's grant closes the handle. The checkpoint must advance
+the local revision without passing the known head. It never grants permissions.
+
+The original `recover` entry point assumes the host has already checked both
+current grants. Both paths reject snapshots from a different scope or a
+source handle explicitly revoked since capture. This revocation marker is
+local to that handle; it cannot cover other handles, processes or copies
+already delivered. Dropping a handle alone does not revoke its snapshots.
 
 ## Build and try the channel poll
 
