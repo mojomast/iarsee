@@ -19,7 +19,7 @@ pub(crate) fn opaque(id: u64, bytes: usize) -> Envelope {
 
 #[test]
 fn offline_delivery_and_lost_ack() {
-    super::main();
+    super::demo();
 }
 
 #[test]
