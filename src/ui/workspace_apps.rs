@@ -3,6 +3,7 @@ use super::*;
 use iarsee_workspaces::{
     AppReview, Application, Checklist, Launcher, Panel, PixelBoard, Revision, Surface, WorkspaceId,
 };
+use std::sync::Arc;
 
 const COLORS: [u32; PixelBoard::PALETTE_SIZE as usize] = [
     0xf4f1e8, 0x242530, 0x686a78, 0xb8bdc8, 0x883c5c, 0xdf5252, 0xee8a42, 0xf2cc59, 0x2e694e,
@@ -39,17 +40,26 @@ impl Target {
 
 #[derive(Clone)]
 struct Item {
+    identity: Arc<()>,
     slot: usize,
     label: String,
     done: bool,
 }
 
 impl Item {
-    fn read_all(list: &Checklist) -> Vec<Self> {
+    fn read_all(list: &Checklist, previous: &[Self]) -> Vec<Self> {
         (0..Checklist::SLOTS)
             .filter_map(|slot| {
                 let (label, done) = list.item(slot)?;
+                // Retain unaffected rows only from the immediately preceding snapshot.
+                if let Some(row) = previous
+                    .iter()
+                    .find(|row| row.slot == slot && row.label == label && row.done == done)
+                {
+                    return Some(row.clone());
+                }
                 Some(Self {
+                    identity: Arc::new(()),
                     slot,
                     label: label.to_owned(),
                     done,
@@ -58,16 +68,21 @@ impl Item {
             .collect()
     }
 
-    fn change(&self, list: &mut Checklist, remove: bool) {
-        // A queued click must not affect a replacement in the same slot.
-        if list.item(self.slot) == Some((self.label.as_str(), self.done)) {
-            let (label, checked) = if remove {
-                ("", false)
-            } else {
-                (self.label.as_str(), !self.done)
-            };
-            let _ = list.set_item(self.slot, label, checked);
+    fn change(&self, list: &mut Checklist, current: &[Self], remove: bool) -> bool {
+        // A replacement can have exactly the same slot, label and checked state.
+        if !current
+            .iter()
+            .any(|row| Arc::ptr_eq(&row.identity, &self.identity))
+            || list.item(self.slot) != Some((self.label.as_str(), self.done))
+        {
+            return false;
         }
+        let (label, checked) = if remove {
+            ("", false)
+        } else {
+            (self.label.as_str(), !self.done)
+        };
+        list.set_item(self.slot, label, checked).is_some()
     }
 }
 
@@ -107,16 +122,30 @@ enum Control {
     Paint(usize, usize),
 }
 
+#[derive(Default)]
 pub(super) struct Apps {
+    session: Arc<()>,
     expanded: Option<(Target, Editor)>,
     drafts: HashMap<WorkspaceId, (Revision, Entity<InputState>)>,
 }
 
 impl Apps {
     pub(super) fn new(_window: &mut Window, _cx: &mut Context<Iarsee>) -> Self {
-        Self {
-            expanded: None,
-            drafts: HashMap::new(),
+        Self::default()
+    }
+
+    fn set_editor(&mut self, editor: Option<(Target, Editor)>) {
+        self.session = Arc::new(());
+        self.expanded = editor;
+    }
+
+    pub(super) fn reconcile(&mut self, launcher: &Launcher) {
+        if let Some((target, _)) = &self.expanded
+            && target.id == launcher.manifest().id()
+            && Target::enabled(launcher, target.app) != Some(*target)
+        {
+            // Revocation closes this editor, but keeps same-revision drafts.
+            self.set_editor(None);
         }
     }
 
@@ -142,7 +171,7 @@ impl Apps {
                 };
                 Editor::List {
                     draft,
-                    items: Item::read_all(list),
+                    items: Item::read_all(list, &[]),
                     warning: None,
                 }
             }
@@ -154,7 +183,7 @@ impl Apps {
             },
             _ => return,
         };
-        self.expanded = Some((target, editor));
+        self.set_editor(Some((target, editor)));
     }
 
     fn update(
@@ -179,7 +208,7 @@ impl Apps {
             return;
         }
         if matches!(control, Control::Hide) {
-            self.expanded = None;
+            self.set_editor(None);
             return;
         }
         match (surface, editor) {
@@ -191,7 +220,6 @@ impl Apps {
                     warning,
                 },
             ) => {
-                *warning = None;
                 match control {
                     Control::Add => {
                         if let Err(message) = add_item(list, &draft.read(cx).value()) {
@@ -203,11 +231,15 @@ impl Apps {
                             state.focus(window, cx);
                         });
                     }
-                    Control::Toggle(item) => item.change(list, false),
-                    Control::Remove(item) => item.change(list, true),
+                    Control::Toggle(item) | Control::Remove(item) => {
+                        if !item.change(list, items, matches!(control, Control::Remove(_))) {
+                            return;
+                        }
+                    }
                     _ => return,
                 }
-                *items = Item::read_all(list);
+                *warning = None;
+                *items = Item::read_all(list, items);
             }
             (Surface::PixelBoard(board), Editor::Board { pixels, brush }) => match *control {
                 Control::Brush(color) if color < PixelBoard::PALETTE_SIZE => *brush = color,
@@ -229,11 +261,18 @@ impl Iarsee {
         control: Control,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
+        let generation = self.workspace_manager.generation();
+        let session = self.workspace_apps.session.clone();
         row()
             .id(id)
             .cursor_pointer()
             .flex_none()
             .on_click(cx.listener(move |this, _, window, cx| {
+                if !this.workspace_action_current(&generation)
+                    || !Arc::ptr_eq(&session, &this.workspace_apps.session)
+                {
+                    return;
+                }
                 let Some(launcher) = this.workspace_manager.selected_launcher_mut() else {
                     return;
                 };
@@ -468,7 +507,10 @@ impl Iarsee {
 
 #[cfg(test)]
 mod tests {
-    use super::{AppReview, Application, Checklist, Item, Launcher, Surface, Target, add_item};
+    use super::{
+        AppReview, Application, Apps, Arc, Checklist, Editor, Item, Launcher, PixelBoard, Surface,
+        Target, add_item,
+    };
     use iarsee_workspaces::{BundledTemplate, Template, Theme as SuggestedTheme};
 
     #[test]
@@ -506,23 +548,78 @@ mod tests {
     }
 
     #[test]
+    fn same_revision_reapproval_requires_a_fresh_open() {
+        let mut launcher = Launcher::new(&BundledTemplate::CreativeStudio.template()).unwrap();
+        let mut apps = Apps::default();
+        let app = Application::PixelBoard;
+        launcher.review(app, AppReview::Enabled).unwrap();
+        let target = Target::enabled(&launcher, app).unwrap();
+        for decision in [AppReview::Declined, AppReview::Pending] {
+            apps.set_editor(Some((
+                target,
+                Editor::Board {
+                    pixels: [[0; PixelBoard::SIDE]; PixelBoard::SIDE],
+                    brush: 1,
+                },
+            )));
+            let session = apps.session.clone();
+            launcher.review(Application::Checklist, decision).unwrap();
+            apps.reconcile(&launcher);
+            assert!(apps.expanded.is_some());
+            assert!(Arc::ptr_eq(&session, &apps.session));
+
+            launcher.review(app, decision).unwrap();
+            apps.reconcile(&launcher);
+            assert!(apps.expanded.is_none());
+            assert!(!Arc::ptr_eq(&session, &apps.session));
+            launcher.review(app, AppReview::Enabled).unwrap();
+            apps.reconcile(&launcher);
+            assert!(Target::enabled(&launcher, app) == Some(target));
+            assert!(apps.expanded.is_none());
+        }
+    }
+
+    #[test]
+    fn stale_actions_cannot_change_an_identical_replacement() {
+        let mut list = Checklist::default();
+        add_item(&mut list, "Repeat").unwrap();
+        add_item(&mut list, "Keep").unwrap();
+        let original = Item::read_all(&list, &[]);
+        let queued = original[0].clone();
+        assert!(queued.change(&mut list, &original, true));
+        let removed = Item::read_all(&list, &original);
+        add_item(&mut list, "Repeat").unwrap();
+        let replacement = Item::read_all(&list, &removed);
+        for remove in [false, true] {
+            assert!(!queued.change(&mut list, &replacement, remove));
+            assert_eq!(list.item(0), Some(("Repeat", false)));
+        }
+        assert!(replacement[0].change(&mut list, &replacement, false));
+        assert_eq!(list.item(0), Some(("Repeat", true)));
+        let toggled = Item::read_all(&list, &replacement);
+        assert!(original[1].change(&mut list, &toggled, false));
+        assert_eq!(list.item(1), Some(("Keep", true)));
+    }
+
+    #[test]
     fn checklist_bounds_and_stale_slot_actions() {
         let mut list = Checklist::default();
         for invalid in ["  ", "a\nb", &"é".repeat(33)] {
             assert!(add_item(&mut list, invalid).is_err());
         }
         add_item(&mut list, "  First  ").unwrap();
-        let old = Item::read_all(&list).remove(0);
-        old.change(&mut list, false);
+        let old = Item::read_all(&list, &[]);
+        assert!(old[0].change(&mut list, &old, false));
         assert_eq!(list.item(0), Some(("First", true)));
-        let checked = Item::read_all(&list).remove(0);
-        checked.change(&mut list, true);
+        let checked = Item::read_all(&list, &old);
+        assert!(checked[0].change(&mut list, &checked, true));
         assert!(list.item(0).is_none());
         for _ in 0..Checklist::SLOTS {
             add_item(&mut list, &"é".repeat(32)).unwrap();
         }
-        old.change(&mut list, true);
+        let full = Item::read_all(&list, &[]);
+        assert!(!old[0].change(&mut list, &full, true));
         assert!(add_item(&mut list, "Overflow").is_err());
-        assert_eq!(Item::read_all(&list).len(), Checklist::SLOTS);
+        assert_eq!(Item::read_all(&list, &full).len(), Checklist::SLOTS);
     }
 }

@@ -4,6 +4,7 @@ use iarsee_workspaces::{
     AppReview, Application, BundledTemplate, Launcher, Panel, Permission, Resource,
     SharedSuggestions, Template, Theme as SuggestedTheme, Widget,
 };
+use std::sync::Arc;
 
 const PRESETS: [BundledTemplate; 4] = [
     BundledTemplate::Classic,
@@ -32,6 +33,7 @@ struct Local {
 type Feedback = Result<&'static str, &'static str>;
 
 pub(super) struct Manager {
+    generation: Arc<()>,
     copies: Vec<Local>,
     selected: Selection,
     pending: Option<Template>,
@@ -41,11 +43,32 @@ pub(super) struct Manager {
 impl Manager {
     pub(super) fn new() -> Self {
         Self {
+            generation: Arc::new(()),
             copies: Vec::new(),
             selected: Selection::Preset(BundledTemplate::Classic),
             pending: None,
             feedback: Ok(""),
         }
+    }
+
+    // Compare by pointer: equal templates can belong to different copies or reviews.
+    pub(super) fn generation(&self) -> Arc<()> {
+        self.generation.clone()
+    }
+
+    pub(super) fn invalidate(&mut self) {
+        self.generation = Arc::new(());
+    }
+
+    fn accepts(&self, generation: &Arc<()>, overlay: Option<Overlay>, blocked: bool) -> bool {
+        overlay == Some(Overlay::Workspaces)
+            && !blocked
+            && Arc::ptr_eq(&self.generation, generation)
+    }
+
+    fn select(&mut self, selection: Selection) {
+        self.selected = selection;
+        self.invalidate();
     }
 
     // Copy names are always a fixed label and a slot number, even after repeated duplication.
@@ -89,7 +112,7 @@ impl Manager {
             original: launcher.manifest().template(),
             launcher,
         });
-        self.selected = Selection::Local(index);
+        self.select(Selection::Local(index));
         self.pending = None;
         Ok("New local copy. Each app starts pending.")
     }
@@ -113,11 +136,13 @@ impl Manager {
     }
 
     pub(super) fn review_file(&mut self, template: Template) {
+        self.invalidate();
         self.pending = Some(template);
         self.feedback = Ok("");
     }
 
     fn review_json(&mut self, bytes: &[u8]) -> Feedback {
+        self.invalidate();
         self.pending = Template::import_json(bytes).ok();
         if self.pending.is_none() {
             return Err("Copy a valid workspace template (JSON, up to 8 KiB) and try again.");
@@ -133,6 +158,7 @@ impl Manager {
     }
 
     fn decline_import(&mut self) -> Feedback {
+        self.invalidate();
         self.pending = None;
         Ok("Import declined. Your selection is unchanged.")
     }
@@ -160,6 +186,7 @@ impl Manager {
         launcher
             .update_shared(&template)
             .map_err(|_| "Could not update the template.")?;
+        self.invalidate();
         Ok("")
     }
 
@@ -180,6 +207,7 @@ impl Manager {
             .launcher
             .update_shared(&local.original)
             .map_err(|_| "Could not revert this copy.")?;
+        self.invalidate();
         Ok("Restored the suggestions this copy started with.")
     }
 
@@ -188,6 +216,7 @@ impl Manager {
             .launcher
             .review(app, decision)
             .map_err(|_| "This app is unavailable.")?;
+        self.invalidate();
         Ok("")
     }
 }
@@ -211,6 +240,14 @@ fn theme_name(theme: SuggestedTheme) -> &'static str {
 }
 
 impl Iarsee {
+    pub(super) fn workspace_action_current(&self, generation: &Arc<()>) -> bool {
+        self.workspace_manager.accepts(
+            generation,
+            self.overlay,
+            self.creator_storage.blocking() || self.ws.results.is_some(),
+        )
+    }
+
     fn workspace_button(
         &self,
         cx: &Context<Self>,
@@ -221,10 +258,7 @@ impl Iarsee {
     ) -> Stateful<Div> {
         let t = &self.ws.theme;
         let hover = if primary { t.secondary } else { t.border };
-        let manager = &self.workspace_manager;
-        let selected = manager.selected;
-        let pending = manager.pending.clone();
-        let revision = manager.selected_launcher().map(|l| l.manifest().revision());
+        let generation = self.workspace_manager.generation();
         row()
             .id(id)
             .cursor_pointer()
@@ -242,15 +276,14 @@ impl Iarsee {
             .text_color(rgb(if primary { t.bg } else { t.text }))
             .child(label.into())
             .on_click(cx.listener(move |this, _, _, cx| {
-                let manager = &mut this.workspace_manager;
-                // A stale button must never act on a different review or workspace.
-                if manager.selected != selected
-                    || manager.pending != pending
-                    || manager.selected_launcher().map(|l| l.manifest().revision()) != revision
-                {
+                if !this.workspace_action_current(&generation) {
                     return;
                 }
+                let manager = &mut this.workspace_manager;
                 manager.feedback = click(manager, cx);
+                if let Some(launcher) = manager.selected_launcher() {
+                    this.workspace_apps.reconcile(launcher);
+                }
                 cx.notify();
             }))
     }
@@ -260,7 +293,7 @@ impl Iarsee {
         let t = &self.ws.theme;
         let select = |selection| {
             move |m: &mut Manager, _: &mut Context<Self>| {
-                m.selected = selection;
+                m.select(selection);
                 Ok("")
             }
         };
@@ -539,7 +572,7 @@ impl Iarsee {
 #[cfg(test)]
 mod tests {
     use super::{
-        AppReview, Application, BundledTemplate, Manager, Panel, Permission, Selection,
+        AppReview, Application, BundledTemplate, Manager, Overlay, Panel, Permission, Selection,
         SuggestedTheme, Template, Widget,
     };
     use iarsee_workspaces::{MAX_TEMPLATE_BYTES, PermissionRequest};
@@ -551,6 +584,71 @@ mod tests {
             .entries()
             .filter_map(|entry| entry.review)
             .collect()
+    }
+
+    #[test]
+    fn callbacks_require_a_visible_unblocked_panel_and_current_decision() {
+        let mut manager = Manager::new();
+        manager.select(Selection::Preset(BundledTemplate::Friends));
+        manager.copy_selected().unwrap();
+        let panel = Some(Overlay::Workspaces);
+        let app = Application::Checklist;
+        let pending = manager.generation();
+        assert!(manager.accepts(&pending, panel, false));
+        assert!(!manager.accepts(&pending, None, false));
+        assert!(!manager.accepts(&pending, Some(Overlay::Pixels), false));
+        assert!(!manager.accepts(&pending, panel, true));
+        manager.decide(app, AppReview::Enabled).unwrap();
+        assert!(!manager.accepts(&pending, panel, false));
+        for decision in [AppReview::Pending, AppReview::Declined] {
+            let enabled = manager.generation();
+            manager.decide(app, decision).unwrap();
+            assert!(!manager.accepts(&enabled, panel, false));
+            manager.decide(app, AppReview::Enabled).unwrap();
+            assert!(!manager.accepts(&enabled, panel, false));
+        }
+        let before_leave = manager.generation();
+        manager.invalidate();
+        assert!(!manager.accepts(&before_leave, panel, false));
+    }
+
+    #[test]
+    fn equal_templates_do_not_revive_selection_or_review_callbacks() {
+        let mut manager = Manager::new();
+        let panel = Some(Overlay::Workspaces);
+        manager.copy_selected().unwrap();
+        let original = manager.selected_template();
+        let first = manager.generation();
+        manager.copy_selected().unwrap();
+        assert!(!manager.accepts(&first, panel, false));
+        let duplicate = manager.generation();
+        manager.select(Selection::Local(0));
+        assert!(!manager.accepts(&duplicate, panel, false));
+        assert!(!manager.accepts(&first, panel, false));
+        let before_edit = manager.generation();
+        manager.swap(0).unwrap();
+        assert!(!manager.accepts(&before_edit, panel, false));
+        let edited = manager.generation();
+        manager.revert().unwrap();
+        assert_eq!(manager.selected_template(), original);
+        assert!(!manager.accepts(&edited, panel, false));
+
+        let before_review = manager.generation();
+        manager.review_file(original.clone());
+        assert!(!manager.accepts(&before_review, panel, false));
+        assert!(manager.selected_launcher_mut().is_none());
+        let file = manager.generation();
+        manager.decline_import().unwrap();
+        assert!(!manager.accepts(&file, panel, false));
+        let declined = manager.generation();
+        manager
+            .review_json(&original.export_json().unwrap())
+            .unwrap();
+        assert!(!manager.accepts(&declined, panel, false));
+        assert!(!manager.accepts(&file, panel, false));
+        let clipboard = manager.generation();
+        manager.apply_import().unwrap();
+        assert!(!manager.accepts(&clipboard, panel, false));
     }
 
     #[test]
