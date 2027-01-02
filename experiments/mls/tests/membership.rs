@@ -2,6 +2,7 @@
 #![cfg(not(target_family = "wasm"))]
 
 use iarsee_private_store::Store;
+use irc_mls_feasibility::active::verified_roster;
 use irc_mls_feasibility::membership::*;
 use openmls::prelude::{self as mls, OpenMlsProvider, tls_codec::Deserialize as _};
 use openmls_basic_credential::SignatureKeyPair;
@@ -581,6 +582,10 @@ fn approved_admission_then_creator_leaves_by_authenticated_proposal() {
     // Carol is a regular member. Alice signs her own Remove proposal;
     // Carol can commit it but cannot unilaterally remove Alice.
     let departure = policy.head();
+    assert!(matches!(
+        verified_roster(&b, &carol.pin),
+        Err(Error::WrongDevice)
+    ));
     let proposal = a.leave_group(&alice.provider, &alice.signer).unwrap();
     for (device, group) in [(&bob, &mut b), (&carol, &mut c), (&dana, &mut d)] {
         let msg = process(device, group, &proposal);
@@ -591,10 +596,18 @@ fn approved_admission_then_creator_leaves_by_authenticated_proposal() {
         group
             .store_pending_proposal(device.provider.storage(), *proposal)
             .unwrap();
+        assert!(matches!(
+            verified_roster(group, &device.pin),
+            Err(Error::InvalidChange)
+        ));
     }
     let (leave, _, _) = c
         .commit_to_pending_proposals(&carol.provider, &carol.signer)
         .unwrap();
+    assert!(matches!(
+        verified_roster(&c, &carol.pin),
+        Err(Error::InvalidChange)
+    ));
     select(&mut policy, &departure, &bob, &mut b, &leave, None).unwrap();
     c.merge_pending_commit(&carol.provider).unwrap();
     let mls::ProcessedMessageContent::StagedCommitMessage(leave) =
@@ -603,8 +616,10 @@ fn approved_admission_then_creator_leaves_by_authenticated_proposal() {
         panic!("missing departure")
     };
     d.merge_staged_commit(&dana.provider, *leave).unwrap();
-    for group in [&b, &c, &d] {
-        policy.check_roster(&roster(group)).unwrap();
+    for (device, group) in [(&bob, &b), (&carol, &c), (&dana, &d)] {
+        policy
+            .check_roster(&verified_roster(group, &device.pin).unwrap())
+            .unwrap();
     }
     assert_eq!(policy.role(&alice.pin), None);
     assert_eq!(policy.role(&bob.pin), Some(Role::Admin));
