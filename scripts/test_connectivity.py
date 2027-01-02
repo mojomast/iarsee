@@ -1,8 +1,10 @@
 """Invented worksheet inputs only. No profile, product, network or hardware access."""
+import hashlib
 import json
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -38,12 +40,100 @@ def ledger(*rows):
     return dict(qa.empty(SHA), runs=list(rows))
 
 
+def invented_package(cell=UX, attempt=1):
+    row = fixture(cell, attempt, False)
+    target, = row["packages"]
+    platform, architecture = qa.PLATFORMS[target]
+    row["provenance"] = dict(source="genuine_native", target=target, platform=platform,
+                             architecture=architecture, revision=SHA, clean_setup=True,
+                             archive_sha256=row["packages"][target], executable_sha256="c"*64)
+    return row
+
+
+def reviewed(*rows):
+    doc = ledger(*rows)
+    doc["reviewed_packages"] = {
+        target: dict(archive_sha256="b"*64, executable_sha256="c"*64) for target in qa.TARGETS
+    }
+    return doc
+
+
 def invoke(*args, data=b""):
     return subprocess.run([sys.executable, "-I", "-S", "-B", qa.__file__, *args],
                           input=data, capture_output=True, timeout=10)
 
 
 class Connectivity(unittest.TestCase):
+    def test_only_explicit_independent_package_credit(self):
+        old = ledger(*(fixture(cell, i, False) for i, cell in enumerate(qa.CELLS, 1)))
+        summary = qa.validate(old, SHA)
+        self.assertEqual(summary["result"], "PASS")
+        self.assertEqual(summary["package_status"]["qualified_cells"], 0)
+        self.assertEqual(invoke("validate-packages", SHA, data=json.dumps(old).encode()).returncode, 1)
+        rows = [invented_package(cell, i) for i, (cell, spec) in enumerate(qa.CELLS.items(), 1)
+                if spec["source"] == "native"]
+        doc = reviewed(*rows)
+        self.assertEqual(qa.validate(doc, SHA)["result"], "INCOMPLETE")
+        result = invoke("validate-packages", SHA, data=json.dumps(doc).encode())
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(json.loads(result.stdout)["qualified_cells"], 15)
+        self.assertNotIn(b"c"*64, result.stdout)
+
+    def test_package_mismatches_and_retries(self):
+        def verdict(doc):
+            return qa.validate(doc, SHA)["package_status"]["cells"][UX]
+        first = invented_package()
+        self.assertEqual(verdict(ledger(first)), ["UNREVIEWED"])
+        self.assertEqual(verdict(reviewed(first, fixture(UX, 2, False))), ["MISSING"])
+        for field in qa.DIGESTS:
+            doc = reviewed(first)
+            doc["reviewed_packages"]["W"][field] = "d"*64
+            self.assertEqual(verdict(doc), ["MISMATCH"])
+        second = invented_package(attempt=2)
+        second["provenance"]["executable_sha256"] = "d"*64
+        self.assertEqual(verdict(reviewed(second, first)), ["MISMATCH"])
+        first["provenance"]["clean_setup"] = False
+        self.assertEqual(verdict(reviewed(first)), ["INCOMPLETE"])
+        first["provenance"]["source"] = "fixture"
+        self.assertEqual(verdict(reviewed(first)), ["PRACTICE"])
+
+    def test_package_schema_and_binding(self):
+        row = invented_package()
+        for change in ({"source": "hosted_ci"}, {"target": "LX"}, {"platform": "linux"},
+                       {"architecture": "aarch64"}, {"revision": "e"*40}, {"clean_setup": 1},
+                       {"archive_sha256": "e"*64}, {"executable_sha256": "c"*63},
+                       {"executable_sha256": "b"*64}, {"path": "PRIVATE"}):
+            with self.assertRaises(ValueError):
+                qa.validate(reviewed(dict(row, provenance={**row["provenance"], **change})), SHA)
+        for invalid in (dict(row, source="synthetic"), dict(fixture(PAIR), provenance=row["provenance"])):
+            with self.assertRaises(ValueError):
+                qa.validate(reviewed(invalid), SHA)
+
+    def test_hash_only_explicit_fixtures_without_paths(self):
+        root = Path(__file__).resolve().parents[1] / "target"
+        root.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=root, prefix="PRIVATE") as folder:
+            archive = Path(folder) / "outer.fixture"
+            binary = Path(folder) / "inner.fixture"
+            archive.write_bytes(b"invented container")
+            binary.write_bytes(b"inert bytes")
+            result = invoke("hash-fixture", SHA, "MA", str(archive), str(binary))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn(b"PRIVATE", result.stdout + result.stderr)
+            proof = json.loads(result.stdout)
+            self.assertEqual(proof["archive_sha256"], hashlib.sha256(b"invented container").hexdigest())
+            self.assertEqual(proof["executable_sha256"], hashlib.sha256(b"inert bytes").hexdigest())
+            self.assertEqual((proof["platform"], proof["architecture"]), ("macos", "aarch64"))
+            self.assertEqual(proof["source"], "fixture")
+            self.assertIs(proof["clean_setup"], False)
+            binary.write_bytes(b"")
+            for invalid in (binary, archive, folder, Path(folder) / "absent"):
+                result = invoke("hash-fixture", SHA, "MA", str(archive), str(invalid))
+                self.assertEqual(result.returncode, 2)
+                self.assertFalse(result.stdout)
+                self.assertNotIn(b"PRIVATE", result.stderr)
+                self.assertNotIn(b"Traceback", result.stderr)
+
     def test_cli_matrix_and_empty_template(self):
         matrix = json.loads(invoke("matrix").stdout)
         self.assertEqual(len(matrix["cells"]), 25)

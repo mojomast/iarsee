@@ -1,8 +1,10 @@
-"""Offline C27–C34 operator worksheets. No discovery, application launch or file arguments."""
+"""Offline C27–C34 worksheets. Only hash-fixture opens explicitly named input files."""
 from datetime import date
+import hashlib
 import json
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
+import stat
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -10,7 +12,8 @@ import lan_evidence as lan
 
 
 USAGE = """check_connectivity.py matrix | template FULL_SHA | row CELL | validate FULL_SHA
-validate reads one bounded ASCII JSON ledger on stdin. See docs/connectivity-qualification.md."""
+check_connectivity.py validate-packages FULL_SHA | hash-fixture FULL_SHA TARGET ARCHIVE EXECUTABLE
+Both validators read bounded ASCII JSON on stdin. See docs/connectivity-qualification.md."""
 SCHEMA = "iarsee-connectivity-1"
 LIMIT = 256 * 1024
 TARGETS = {
@@ -18,6 +21,12 @@ TARGETS = {
     "MI": "macOS Intel", "MA": "macOS Apple silicon",
 }
 PAIRS = ("W-LX", "W-MA", "LW-MI")
+PLATFORMS = {
+    "W": ("windows", "x86_64"), "LX": ("linux", "x86_64"), "LW": ("linux", "x86_64"),
+    "MI": ("macos", "x86_64"), "MA": ("macos", "aarch64"),
+}
+FIXTURE_LIMIT = 16 * 1024 * 1024
+DIGESTS = ("archive_sha256", "executable_sha256")
 TRIO = "W-LW-MA"
 PREREQS = ("consent", "disposable_users", "build_verified", "isolation", "independent_devices")
 BLOCKERS = ("consent", "equipment", "isolation", "build", "feature", "procedure", "cleanup")
@@ -88,11 +97,75 @@ def hex_id(value, size):
                 and value != "0" * size)
 
 
+def fixture_digest(name):
+    # Reject network/device syntax before filesystem access. Use stationary local fixtures.
+    win = PureWindowsPath(name)
+    lan.require(not name.replace("/", "\\").startswith("\\\\") and ":" not in name[len(win.drive):])
+    path = Path(name).absolute()
+    for part in reversed(path.parents):
+        info = part.lstat()
+        lan.require(stat.S_ISDIR(info.st_mode) and not getattr(info, "st_file_attributes", 0)
+                    & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+    info = path.lstat()
+    lan.require(stat.S_ISREG(info.st_mode) and 0 < info.st_size <= FIXTURE_LIMIT
+                and not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+    with path.open("rb") as stream:
+        data = stream.read(FIXTURE_LIMIT + 1)
+    after = path.lstat()
+    lan.require(len(data) == info.st_size == after.st_size and info.st_mtime_ns == after.st_mtime_ns
+                and (info.st_dev, info.st_ino) == (after.st_dev, after.st_ino))
+    return hashlib.sha256(data).hexdigest()
+
+
+def fingerprint(revision, target, archive, executable):
+    hex_id(revision, 40)
+    lan.require(target in PLATFORMS)
+    platform, architecture = PLATFORMS[target]
+    outer, inner = fixture_digest(archive), fixture_digest(executable)
+    lan.require(outer != inner)
+    return dict(source="fixture", target=target, platform=platform, architecture=architecture,
+                revision=revision, archive_sha256=outer, executable_sha256=inner, clean_setup=False)
+
+
+def validate_digests(pair):
+    for field in DIGESTS:
+        hex_id(pair[field], 64)
+    lan.require(pair[DIGESTS[0]] != pair[DIGESTS[1]])
+
+
+def package_status(row, revision, reviewed):
+    if "provenance" not in row:
+        return "MISSING"
+    proof = row["provenance"]
+    lan.exact_keys(proof, ("source", "target", "platform", "architecture", "revision",
+                           "clean_setup", *DIGESTS))
+    target = CELLS[row["cell"]]["targets"][0]
+    lan.require(proof["revision"] == revision and proof["target"] == target)
+    lan.require((proof["platform"], proof["architecture"]) == PLATFORMS[target])
+    lan.require(type(proof["clean_setup"]) is bool)
+    validate_digests(proof)
+    lan.require(proof["archive_sha256"] == row["packages"][target])
+    if proof["source"] == "fixture":
+        lan.require(not proof["clean_setup"])
+        return "PRACTICE"
+    lan.require(proof["source"] == "genuine_native" and row["source"] == "native")
+    if target not in reviewed:
+        return "UNREVIEWED"
+    if any(proof[k] != reviewed[target][k] for k in DIGESTS):
+        return "MISMATCH"
+    if not proof["clean_setup"] or not all(row["prerequisites"].values()) or row["checks"]["cleanup"] != "pass":
+        return "INCOMPLETE"
+    return "PASS"
+
+
 def evaluate(row, packages, worksheets):
     lan.require(type(row) is dict and row.get("cell") in CELLS)
     cell = row["cell"]
     spec = CELLS[cell]
-    lan.exact_keys(row, worksheet(cell))
+    fields = worksheet(cell)
+    if spec["source"] == "native" and "provenance" in row:
+        fields["provenance"] = None
+    lan.exact_keys(row, fields)
     lan.require(type(row["attempt"]) is int and 1 <= row["attempt"] <= 999999)
     stamp = row["utc_date"]
     lan.require(type(stamp) is str and date.fromisoformat(stamp).isoformat() == stamp)
@@ -153,8 +226,17 @@ def evaluate(row, packages, worksheets):
 
 def validate(ledger, sha):
     hex_id(sha, 40)
-    lan.exact_keys(ledger, empty(sha))
+    fields = empty(sha)
+    if type(ledger) is dict and "reviewed_packages" in ledger:
+        fields["reviewed_packages"] = {}
+    lan.exact_keys(ledger, fields)
     lan.require(ledger["schema"] == SCHEMA and ledger["revision"] == sha)
+    reviewed = ledger.get("reviewed_packages", {})
+    lan.require(type(reviewed) is dict and reviewed.keys() <= TARGETS.keys())
+    for pair in reviewed.values():
+        lan.exact_keys(pair, DIGESTS)
+        validate_digests(pair)
+    native = {cell: set() for cell, spec in CELLS.items() if spec["source"] == "native"}
     blocked, runs = ledger["blocked"], ledger["runs"]
     lan.require(type(blocked) is dict and type(runs) is list and len(runs) <= 256)
     states = {cell: {"status": "MISSING", "gaps": []} for cell in CELLS}
@@ -168,6 +250,10 @@ def validate(ledger, sha):
         attempts.add(row["attempt"])
         cell = row["cell"]
         previous = states[cell]
+        if cell in native:
+            evidence = package_status(row, sha, reviewed)
+            if status != "PRACTICE":
+                native[cell].add(evidence)
         if status == "PRACTICE":
             if previous["status"] == "MISSING":
                 previous["status"] = status
@@ -178,7 +264,16 @@ def validate(ledger, sha):
             status = previous["status"]
         states[cell] = {"status": status, "gaps": sorted(set(previous["gaps"] + gaps))}
     passed = sum(s["status"] == "PASS" for s in states.values())
+    package_cells = {}
+    for cell, results in native.items():
+        # A later success cannot conceal an earlier mismatch or absent provenance.
+        issues = sorted(results - {"PASS"})
+        package_cells[cell] = issues or (["PASS"] if results else ["MISSING"])
+    qualified = sum(result == ["PASS"] for result in package_cells.values())
     return {"result": "PASS" if passed == len(states) else "INCOMPLETE",
+            "package_status": {"result": "PASS" if qualified == len(native) else "INCOMPLETE",
+                               "qualified_cells": qualified, "required_cells": len(native),
+                               "cells": package_cells},
             "scope": "operator reports only; no release or journey verdict",
             "passed_cells": passed, "required_cells": len(states), "cells": states}
 
@@ -192,14 +287,18 @@ def main(args):
             output = {"targets": TARGETS, "cells": CELLS}
         elif len(args) == 2 and args[0] == "row" and args[1] in CELLS:
             output = worksheet(args[1])
-        elif len(args) == 2 and args[0] in ("template", "validate"):
+        elif len(args) == 5 and args[0] == "hash-fixture":
+            output = fingerprint(*args[1:])
+        elif len(args) == 2 and args[0] in ("template", "validate", "validate-packages"):
             hex_id(args[1], 40)
             output = empty(args[1])
-            if args[0] == "validate":
+            if args[0] != "template":
                 raw = sys.stdin.buffer.read(LIMIT + 1)
                 lan.require(len(raw) <= LIMIT)
                 ledger = json.loads(raw.decode("ascii"), object_pairs_hook=lan.unique_object)
                 output = validate(ledger, args[1])
+                if args[0] == "validate-packages":
+                    output = output["package_status"]
         else:
             raise ValueError
         print(json.dumps(output, indent=2))
