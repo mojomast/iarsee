@@ -5,6 +5,7 @@ use iarsee_studio::{
     Action as Simulation, Control, Editor, MAX_PACKAGE_BYTES, Project, Session, bundled_project,
     decode, export,
 };
+use std::rc::Rc;
 
 const MAX_SNAPSHOTS: usize = 16;
 const MAX_FIELD_BYTES: usize = 160;
@@ -125,7 +126,18 @@ enum Op {
     Reopen(usize),
 }
 
+impl Op {
+    fn resets_lab(&self, pane: &Pane) -> bool {
+        match self {
+            Self::Apply => !matches!(pane, Pane::Form(Field::Name)),
+            Self::Finish | Self::ConfirmCc0 | Self::Undo | Self::Redo => true,
+            _ => false,
+        }
+    }
+}
+
 pub(super) struct Studio {
+    pub(super) click_token: Rc<()>,
     document: Option<Document>,
     session: Option<Session>,
     pane: Pane,
@@ -141,6 +153,8 @@ impl Studio {
             let input = cx.new(|cx| InputState::new(window, cx));
             cx.subscribe_in(&input, window, |this, field, event, window, cx| {
                 if matches!(event, InputEvent::Change)
+                    && this.studio_active()
+                    && matches!(this.app_studio.pane, Pane::Form(_))
                     && field.read(cx).value().len() > MAX_FIELD_BYTES
                 {
                     field.update(cx, |s, cx| *s = InputState::new(window, cx));
@@ -153,6 +167,7 @@ impl Studio {
             input
         });
         Self {
+            click_token: Rc::new(()),
             document: None,
             session: None,
             pane: Pane::Canvas,
@@ -180,6 +195,7 @@ impl Studio {
 
     pub(super) fn resume(&mut self, project: Project) -> Result<(), String> {
         self.document = Some(Document::Draft(Editor::resume_local(project)?));
+        self.click_token = Rc::new(());
         self.slot = None;
         self.session = None;
         self.pane = Pane::Canvas;
@@ -187,10 +203,12 @@ impl Studio {
         Ok(())
     }
 
-    pub(super) fn review_file(&mut self, project: Project) {
-        self.status = self
-            .begin_review(project, Intent::Open)
+    pub(super) fn review_file(&mut self, project: Project) -> Result<(), String> {
+        let result = self.begin_review(project, Intent::Open);
+        self.status = result
+            .clone()
             .map(|_| "Review all source claims before opening.");
+        result
     }
 
     fn project(&self) -> Result<&Project, String> {
@@ -209,6 +227,7 @@ impl Studio {
 
     fn begin_review(&mut self, source: Project, intent: Intent) -> Result<(), String> {
         self.pane = Pane::Review(Review::new(source, intent)?);
+        self.click_token = Rc::new(());
         Ok(())
     }
 
@@ -412,7 +431,27 @@ impl Studio {
     }
 }
 
+fn apply_source_changed(editor: &mut Editor, base: &str, edited: &str) -> Result<bool, String> {
+    let before = editor.project().clone();
+    iarsee_studio::source_edit::apply_source(editor, base, edited)?;
+    Ok(editor.project() != &before)
+}
+
 impl Iarsee {
+    pub(super) fn studio_active(&self) -> bool {
+        self.overlay == Some(Overlay::AppStudio) && !self.creator_storage.blocking()
+    }
+
+    // Studio and source buttons share a generation. A callback from an old
+    // pane must never act on a new review, run, or even an identical reload.
+    pub(super) fn take_studio_click(&mut self, token: &Rc<()>) -> bool {
+        if !self.studio_active() || !Rc::ptr_eq(token, &self.app_studio.click_token) {
+            return false;
+        }
+        self.app_studio.click_token = Rc::new(());
+        true
+    }
+
     pub(super) fn apply_project_source(
         &mut self,
         base: &str,
@@ -420,7 +459,10 @@ impl Iarsee {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        iarsee_studio::source_edit::apply_source(self.app_studio.editor()?, base, edited)?;
+        if !apply_source_changed(self.app_studio.editor()?, base, edited)? {
+            self.app_studio.status = Ok("Source unchanged.");
+            return Ok(());
+        }
         self.app_studio.session = None;
         self.simulation_lab = Default::default();
         self.app_studio.status = Ok("Source applied. Run again to test it.");
@@ -433,19 +475,19 @@ impl Iarsee {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let on_click = |button: Stateful<Div>, op: Op| {
+            let token = self.app_studio.click_token.clone();
             button.on_click(cx.listener(move |this, _, window, cx| {
-                if this.overlay != Some(Overlay::AppStudio) {
+                if !this.take_studio_click(&token) {
                     return;
                 }
                 let studio = &mut this.app_studio;
+                let resets_lab = op.resets_lab(&studio.pane);
                 studio.status = studio.act(op.clone(), window, cx);
-                if studio.status.is_ok()
-                    && matches!(
-                        op,
-                        Op::Finish | Op::Apply | Op::ConfirmCc0 | Op::Undo | Op::Redo
-                    )
-                {
+                if studio.status.is_ok() && resets_lab {
                     this.simulation_lab = Default::default();
+                    if matches!(op, Op::Finish) {
+                        this.project_source = project_source::Source::new(window, cx);
+                    }
                 }
                 if studio.status.is_err() || !matches!(op, Op::Simulate(_)) {
                     this.dialog_scroll.set_offset(point(px(0.), px(0.)));
@@ -873,7 +915,36 @@ impl Panel<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Document, Intent, Review, bundled_project, decode, export};
+    use super::{
+        Document, Field, Intent, Op, Pane, Review, apply_source_changed, bundled_project, decode,
+        export,
+    };
+
+    #[test]
+    fn saving_a_snapshot_preserves_the_lab() {
+        assert!(!Op::Save.resets_lab(&Pane::Canvas));
+        assert!(!Op::Apply.resets_lab(&Pane::Form(Field::Name)));
+        assert!(Op::Apply.resets_lab(&Pane::Form(Field::Step(1))));
+    }
+
+    #[test]
+    fn only_changed_source_restarts_simulations() {
+        let mut review = Review::new(bundled_project(), Intent::New).unwrap();
+        review.acknowledge(0).unwrap();
+        let Document::Draft(mut editor) = review.finish().unwrap() else {
+            panic!()
+        };
+        let base = iarsee_studio::source_edit::source_json(editor.project()).unwrap();
+        assert!(!apply_source_changed(&mut editor, &base, &base).unwrap());
+        assert!(!apply_source_changed(&mut editor, &base, &format!(" {base}")).unwrap());
+        let edited = base.replace("Cheers", "Claps");
+        assert!(apply_source_changed(&mut editor, &base, &edited).unwrap());
+        assert!(apply_source_changed(&mut editor, &base, &base).is_err());
+        editor.undo().unwrap();
+        assert!(!apply_source_changed(&mut editor, &base, &base).unwrap());
+        editor.redo().unwrap();
+        assert_eq!(editor.project().controls[1].label(), "Claps");
+    }
 
     #[test]
     fn opening_a_snapshot_never_authorizes_a_remix() {

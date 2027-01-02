@@ -44,7 +44,11 @@ impl Source {
     pub(super) fn new(window: &mut Window, cx: &mut Context<Iarsee>) -> Self {
         let editor = cx.new(|cx| TextareaState::new(window, cx).rows(12));
         cx.subscribe_in(&editor, window, |this, field, event, window, cx| {
-            if this.overlay != Some(Overlay::AppStudio) || !matches!(event, InputEvent::Change) {
+            if !matches!(event, InputEvent::Change)
+                || !this.studio_active()
+                || this.app_studio.draft().is_none()
+                || this.project_source.editor.entity_id() != field.entity_id()
+            {
                 return;
             }
             let source = &mut this.project_source;
@@ -70,7 +74,10 @@ impl Source {
             PLACEHOLDERS.map(|hint| cx.new(|cx| InputState::new(window, cx).placeholder(hint)));
         for (index, term) in terms.iter().enumerate() {
             cx.subscribe_in(term, window, move |this, field, event, window, cx| {
-                if this.overlay != Some(Overlay::AppStudio) || !matches!(event, InputEvent::Change)
+                if !matches!(event, InputEvent::Change)
+                    || !this.studio_active()
+                    || this.app_studio.draft().is_none()
+                    || this.project_source.terms[index].entity_id() != field.entity_id()
                 {
                     return;
                 }
@@ -131,10 +138,7 @@ enum Action {
 
 impl Iarsee {
     fn source_action(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
-        if self.overlay != Some(Overlay::AppStudio) {
-            return;
-        }
-        let Some(project) = self.app_studio.current_project() else {
+        let Some(project) = self.app_studio.draft() else {
             return;
         };
         let source = &mut self.project_source;
@@ -201,15 +205,16 @@ impl Iarsee {
 
     pub(super) fn project_source_panel(&self, cx: &Context<Self>) -> Div {
         let mut panel = col().flex_none().gap_2();
-        if self.overlay != Some(Overlay::AppStudio) {
+        if !self.studio_active() {
             return panel;
         }
-        let Some(project) = self.app_studio.current_project() else {
+        let Some(project) = self.app_studio.draft() else {
             return panel.child(self.panel_note("Open an editable remix to edit its JSON."));
         };
         let source = &self.project_source;
         let t = &self.ws.theme;
         let button = |id: &'static str, label: &'static str, action: Action| {
+            let token = self.app_studio.click_token.clone();
             let primary = matches!(action, Action::Apply);
             let hover = if primary { t.secondary } else { t.border };
             row()
@@ -225,7 +230,9 @@ impl Iarsee {
                 .text_color(rgb(if primary { t.bg } else { t.text }))
                 .child(label)
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.source_action(action, window, cx);
+                    if this.take_studio_click(&token) {
+                        this.source_action(action, window, cx);
+                    }
                 }))
         };
         if let Some(draft) = source.draft.as_ref().filter(|d| d.project_id == project.id) {
