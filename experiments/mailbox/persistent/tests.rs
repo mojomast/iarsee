@@ -234,6 +234,150 @@ fn expiry_alone_neither_retires_nor_rotates() {
 }
 
 #[test]
+fn retire_then_exit_child() {
+    use std::io::Read;
+    if std::env::var_os("MAILBOX_RETIRE_CHILD").is_none() {
+        return;
+    }
+    let dir = std::env::current_dir().unwrap();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+    assert_eq!(dir.parent(), Some(root.as_path()));
+    assert!(
+        dir.file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with(".tmp")
+    );
+    let (peer, service, delivery): (Binding, String, (u64, [u8; 32])) =
+        serde_json::from_reader(std::io::stdin().lock().take(32 * 1024)).unwrap();
+    let mut sender =
+        Endpoint::open_existing(&dir, &[1; 32], &[2; 32], Role::Sender, Some(&service), 3).unwrap();
+    sender
+        .review_transition(Action::Retire)
+        .unwrap()
+        .confirm(&peer, &service, delivery)
+        .unwrap();
+    // No destructors, no handoff of the reference or in-memory review.
+    std::process::exit(73);
+}
+
+#[test]
+fn retirement_survives_exit_before_recipient_withdrawal() {
+    use std::process::{Command, Stdio};
+    let f = Fixture::new();
+    let mut queue = Mailbox::new(f.sender.pin.clone(), f.recipient.pin.clone());
+    queue.put(f.sender.pin.bound_caller(), &f.wire).unwrap();
+    queue.advance(crate::queue::TTL_SECONDS).unwrap();
+    {
+        let mut sender = f.sender(3);
+        assert!(
+            sender
+                .retired_publications(&f.recipient, &f.service)
+                .unwrap()
+                .is_empty()
+        );
+        let delivery = sender.review_transition(Action::Retire).unwrap().delivery();
+        drop(sender);
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "persistent::tests::retire_then_exit_child"])
+            .current_dir(f.from.path())
+            .env("MAILBOX_RETIRE_CHILD", "1")
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        serde_json::to_writer(
+            child.stdin.take().unwrap(),
+            &(&f.recipient, &f.service, delivery),
+        )
+        .unwrap();
+        assert_eq!(child.wait().unwrap().code(), Some(73));
+    }
+    let used = {
+        let sender = f.sender(4);
+        assert_eq!(sender.state(), Ok(State::Ready));
+        assert!(sender.sealed().is_err());
+        assert_eq!(
+            sender.retired_publications(&f.sender, &f.service),
+            Err(Failure::Route)
+        );
+        assert_eq!(
+            sender.retired_publications(&f.recipient, &f.sender.card),
+            Err(Failure::Route)
+        );
+        let pairs = sender
+            .retired_publications(&f.recipient, &f.service)
+            .unwrap();
+        assert_eq!(pairs.len(), 1);
+        assert_eq!(pairs[0].0, 7);
+        assert_eq!(sender.revision(), 4);
+        pairs[0]
+    };
+    {
+        let mut recipient = f.open(3);
+        assert!(
+            recipient
+                .retired_publications(&f.sender, &f.service)
+                .is_err()
+        );
+        assert!(recipient.publish().unwrap() == f.package);
+        recipient
+            .review_withdrawal(used)
+            .unwrap()
+            .confirm(&f.sender, &f.service)
+            .unwrap();
+    }
+    let fresh = f.open(4).publish().unwrap();
+    assert!(fresh != f.package);
+    {
+        let mut sender = f.sender(4);
+        assert_eq!(
+            sender.seal(&f.package, 39, b"spent"),
+            Err(Failure::Conflict)
+        );
+        sender.seal(&fresh, 39, b"after crash").unwrap();
+    }
+    {
+        let sender = f.sender(5);
+        assert_eq!(
+            sender
+                .retired_publications(&f.recipient, &f.service)
+                .unwrap(),
+            vec![used]
+        );
+        queue
+            .put(f.sender.pin.bound_caller(), sender.sealed().unwrap().1)
+            .unwrap();
+    }
+    let head = queue
+        .peek(f.recipient.pin.bound_caller())
+        .unwrap()
+        .unwrap()
+        .clone();
+    assert_eq!(f.open(4).accept(head.clone()), Ok(Delivery::Accepted(39)));
+    let verified = {
+        let mut recipient = f.open(6);
+        assert!(recipient.read_accepted(39).unwrap().as_slice() == b"after crash");
+        assert!(recipient.read_accepted(7).is_err());
+        let ack = recipient.confirm_head(&head).unwrap();
+        queue.ack(f.recipient.pin.bound_caller(), ack.1).unwrap();
+        recipient
+            .review_transition(Action::Rotate)
+            .unwrap()
+            .delivery()
+    };
+    f.sender(5)
+        .review_transition(Action::Retire)
+        .unwrap()
+        .confirm(&f.recipient, &f.service, verified)
+        .unwrap();
+    let pairs = f
+        .sender(6)
+        .retired_publications(&f.recipient, &f.service)
+        .unwrap();
+    assert_eq!(pairs, vec![used, (39, head.package_reference().unwrap())]);
+}
+
+#[test]
 fn interruption_after_reservation_never_reinstalls_the_bundle() {
     let f = Fixture::new();
     f.open(3).begin_open(f.wire.clone()).unwrap();
