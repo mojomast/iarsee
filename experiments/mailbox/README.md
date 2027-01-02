@@ -18,6 +18,14 @@ are dropped. At simulated +60 seconds Bob joins using his retained private
 state, authenticates the message, checks its contents, and retries a lost
 acknowledgement. The binary checks that the queue ends empty.
 
+**Broker scope:** [Mailbox](queue.rs) implements the FIFO, caller checks,
+expiry and ACKs in process. The [demo](main.rs) uses real OpenMLS messages
+and an in-memory queue. Pairing, connectivity changes, elapsed time and
+lost replies are simulated. Native tests add real encrypted SQLite files
+and child processes. The harness supplies keys and retains any broker
+session needed to delete a message. There is no running broker service,
+network transport or session reauthentication.
+
 ## Protected queue restart (native tests only)
 
 ```sh
@@ -61,29 +69,51 @@ and ID history. The test covers orderly queue process exits.
 cargo test --manifest-path experiments/mailbox/Cargo.toml --offline --locked -j1 queue::checkpoint::inbox
 ```
 
-The recipient uses a separate `iarsee-private-store` database and independent
-random test key for one pinned sender/recipient pair. The version 2 test
-snapshot requires an explicit receive state. Older snapshots are rejected.
+The [recipient inbox](inbox.rs) uses a separate `iarsee-private-store`
+database and independent random test key for one ordered pair of device
+pins. Version 3 is the inbox payload format. The queue format stays at
+version 1. Store revisions count commits independently in each database.
 
-### Interrupted receive and fresh pairing
+### Version 3 receive lifecycle
 
-For the first delivery, the protected inbox advances through three revisions:
+For the first delivery into a new inbox, each numbered step is one
+revision-checked commit:
 
 1. `Ready` with no accepted records.
 2. `Opening` with the exact queue ID, Welcome and PrivateMessage under the
    ordered route pins. Only the caller whose revision-checked marker commit
    succeeded may now call OpenMLS, once. A write error stops before MLS.
-3. `Ready` with the verified body and full envelope in one accepted record.
-   This commit replaces the marker atomically at the revision returned by
-   step 2. The recipient independently reopens the store before requesting
-   an ACK. An exact redelivery of the accepted head needs no further write
-   or MLS open.
+3. `Pending` replaces `Opening` immediately after [Device::open](mls.rs)
+   returns the authenticated application body. The inbox stores that body
+   with the exact envelope. The accepted history is unchanged. This state
+   permits recovery but cannot authorize an ACK.
+4. `Ready` with the pending record appended once. The recipient reopens
+   the inbox to validate `Pending`, then commits the append and clears
+   `Pending` together. It closes the writer and independently verifies
+   `Ready`, both pins, the next revision, the version and the entire
+   accepted history before requesting an ACK.
 
-**Finding `Opening` on reopen requires a fresh trusted session.** The
-recipient refuses further opens, acceptance confirmation and ACK retries
-on that route, even for an earlier accepted record or after queue expiry.
-A lost marker reply or a crash before MLS can therefore abandon an unused
-KeyPackage. Failed MLS validation also leaves the marker in place.
+Recovery from step 3 needs no MLS provider. An exact redelivery of the latest
+accepted head needs no further inbox write or MLS open. On restart, an empty queue
+or newer head still allows promotion of `Pending` without an ACK. An earlier
+head or the same ID with changed bytes blocks promotion and ACK.
+
+**Version 2:** A valid `Ready` snapshot retains its accepted history and
+can confirm a retry without migration. The next new delivery writes version
+3 with its `Opening` marker. A version 2 `Opening` still requires a fresh
+session. Readers reject version 2 `Pending`, a missing receive state and
+all versions other than 2 and 3.
+
+### Where a receive can still be lost
+
+**Reopening an inbox in `Opening` requires a fresh trusted session.**
+The marker cannot distinguish a lost marker reply before MLS from a crash
+during MLS or after successful authentication but before `Pending` commits.
+For these devices, `StagedWelcome::new_from_welcome` consumes Welcome key
+material even if the caller never completes the join. Failed validation
+also leaves the marker. The recipient refuses further opens and ACKs on
+that route, including retries for earlier records, even after queue expiry.
+This can abandon an unused KeyPackage or lose a body held only in memory.
 
 `crash_after_open_before_inbox_commit_leaves_no_ack_authority` simulates
 losing the opened body and both devices before step 3. A fresh child process
@@ -93,58 +123,59 @@ devices with separate pins, a new KeyPackage, group, queue, inbox and keys.
 Only a new message is delivered and acknowledged there. The old head stays
 pending until its simulated expiry; the lost body is never reconstructed.
 
-`recipient_exits_before_ack` runs two native child processes with separate
-temporary databases. Each child creates both MLS devices and exits from the
-acceptance callback with the stores still open, bypassing Rust destructors.
+[`recipient_exits_before_ack`](interruption.rs) runs three native child
+processes with separate temporary databases. Each child creates both MLS
+devices and exits with both stores still open, bypassing Rust destructors.
 The parent retains the store keys and receives only public pins and ciphertext
 from the child. It independently reopens the queue and inbox:
 
 | Exit point | Durable evidence and recovery decision |
 | --- | --- |
-| After MLS open, before acceptance commit | Queue head intact, revision 2 opening marker, no accepted body. Require a new session. |
-| After acceptance commit, before confirmation or ACK | Queue head intact, revision 3 with one matching record. The recipient can request an ACK retry. |
+| After MLS open, before staging commits | Revision 2: `Opening` only. Require a new session. |
+| After staging commits, before acceptance | Revision 3: `Pending` with the exact body and envelope. Promote to revision 4, verify, then allow an ACK retry. |
+| After acceptance commits, before confirmation or ACK | Revision 4: `Ready` with one matching record. Allow an ACK retry without another write. |
 
-The test checks the retry decision without granting a new process access
-to the old broker session. It exercises process exit at two known boundaries.
+The parent verifies the queue head is intact and reconciles twice to check
+that acceptance never duplicates a record. This test stops at the recovery
+decision; the parent has no broker session for submitting an ACK.
 Machine power loss and interruption inside SQLite commit remain untested.
 
 ### Lost inbox commit result
 
 ```sh
 cargo test --manifest-path experiments/mailbox/Cargo.toml --offline --locked -j1 lost_inbox_result
+cargo test --manifest-path experiments/mailbox/Cargo.toml --offline --locked -j1 promotion_requires_independent_confirmation_before_ack
 ```
 
-After one MLS open, the recipient keeps the expected pins and accepted
-record in memory. It closes the writer and independently reopens the existing
-inbox before requesting deletion. The authenticated snapshot must validate
-for both ordered pins. Its latest record must match the ID, every byte of
-the Welcome and PrivateMessage, and the accepted body. The broker still
-checks the observed head before staging the queue ACK.
-
-The tests inject the same storage error at the acceptance write and drop both
-MLS devices before confirmation. They use real temporary protected stores:
+After one MLS open, the recipient keeps the expected pins, envelope and
+authenticated body in memory across an uncertain staging write. The
+`lost_inbox_result` tests inject a storage error, drop both MLS devices
+and independently reopen the protected inbox:
 
 | What persisted | Result |
 | --- | --- |
-| Exact record, commit reply lost | ACK once; reopen an empty queue and one inbox record. |
-| No acceptance commit | The marker remains. Require a fresh session and leave the original head pending. |
+| Exact `Pending` record, staging reply lost | Promote and verify, ACK once, then reopen an empty queue and one accepted inbox record. |
+| No staging commit | `Opening` remains. Require a fresh session and leave the original head pending. |
 | Valid snapshot at the expected revision with either pin, ID, either wire field or body changed | Withhold the ACK even for a one-byte difference in the body alone. |
-| Committed inbox temporarily inaccessible | Leave the head untouched. Once access returns, retry only the independent read, then ACK on an exact match. |
+| Staged inbox temporarily inaccessible | Leave the head untouched. Once access returns, validate the staged record, promote and verify before ACK. |
 
-The expected body is cleared when the pending record is dropped. This check
-requires that volatile evidence to survive the lost reply. It never rewinds
-MLS state, retries the Welcome or repeats the write. A process crash can
-lose that evidence. After restart, reconciliation relies on the trusted
-inbox writer and the exact envelope in the authenticated record. The
-original in-memory body is no longer available for independent comparison.
+The separate promotion test loses the **acceptance** write result. If
+`Pending` remains, the recipient withholds the ACK and can reconcile again.
+If the expected `Ready` commit persisted, independent confirmation permits
+the retry. A changed body fails confirmation. After process loss the
+original in-memory body is unavailable. Recovery trusts the inbox writer
+and the authenticated snapshot. It can compare the history across promotion
+only if it starts from `Pending`. A restart from `Ready` checks the latest
+accepted envelope against the observed head.
 
 ### Lost queue ACK and recipient restart
 
-`recipient_restart` drops both MLS devices. The parent test harness retains
-the ephemeral store keys and a previously authenticated local queue session.
-Each fresh recipient process receives only the inbox key, route pins and
-observed head via stdin. It recovers the body and latest delivery ID from
-the encrypted inbox without opening the Welcome again.
+In `recipient_restart` the first child promotes `Pending` before the parent
+stages an ACK. The parent drops the uncommitted queue writer and both MLS
+devices are gone by the first retry. The harness retains the ephemeral store
+keys and a trusted local queue session. Each recipient child receives only
+the inbox key, route pins and observed head via stdin. It returns a decision
+by exit code. The parent submits any ACK through the retained session.
 
 | Observed after restart | Action |
 | --- | --- |
@@ -159,10 +190,11 @@ committed inbox record and persisted removal. This restarts storage handles
 only: Bob retains his original provider and unused private KeyPackage state.
 Restoring file access cannot replace those keys or undo a consumed Welcome.
 
-The marker counts toward the inbox limits of four entries and 16 KiB of
-combined wire bytes. Each envelope must fit 8 KiB and follow the accepted
-IDs in increasing order. The encrypted snapshot also holds the recovered
-bodies and pinned route. ACK and queue expiry do not erase inbox history.
+`Opening` or `Pending` counts as one entry toward the inbox limits of four
+entries and 16 KiB of combined wire bytes. Each envelope must fit 8 KiB and
+follow the accepted IDs in increasing order. Each stored body must fit
+within its PrivateMessage length. The JSON payload is capped at 132 KiB.
+ACK and queue expiry do not erase inbox history.
 Inbox pruning and reauthentication after session loss remain open.
 
 ## Trust and visibility
@@ -209,10 +241,28 @@ test-only. The marker assumes a trusted writer and an intact inbox. Replacing
 the database with an older authenticated copy can erase the guard. Neither
 file protects against rollback. MLS processing, inbox persistence and queue
 ACK remain separate operations without an exactly-once guarantee. No MLS
-provider or private KeyPackage state is saved or restored. The inbox can
-recover only previously committed application records. Deletion
-drops the queue's copy without guaranteeing secure erasure. The demo supplies one
+provider or private KeyPackage state is saved or restored. Only committed
+`Pending` or accepted records preserve a body. Deletion drops the queue's
+copy without guaranteeing secure erasure. The demo supplies one
 fresh KeyPackage per delivery by convention; package reservation, replenishment,
 key rotation, persistent MLS state, provider storage limits, crash recovery
 and durable delivery guarantees remain open. No sockets, service, desktop
 integration, vault or real credentials are involved.
+
+### Integration gate for earlier recovery
+
+The [locked](Cargo.lock) OpenMLS 0.10.0 stack uses `OpenMlsRustCrypto`
+0.7.0 with `MemoryStorage`. The `openmls_traits` 0.7.0 `StorageProvider`
+API exposes separate operations such as `delete_key_package` and
+`write_message_secrets`. It supplies no transaction spanning those calls
+and the inbox. [Store::commit](../../crates/private-store/src/lib.rs)
+atomically replaces one application snapshot. Keep live MLS state out of
+that store.
+
+Before relaxing `NeedsNewSession`, demonstrate a supported provider that
+durably commits one-time key consumption, receive state and the authenticated
+body plus exact envelope together. Extend `recipient_exits_before_ack` with
+exits during Welcome handling and around that commit. A fresh process must
+recover exactly one verified record after commit and refuse ambiguous
+state before commit. Reject any Welcome replay, stale-state restore,
+duplicate append or premature ACK.
