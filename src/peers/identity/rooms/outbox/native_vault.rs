@@ -3,10 +3,11 @@ use super::super::tests::TestDirectory;
 use super::tests::{SESSION, TEXT};
 use super::*;
 use iarsee_delivery::transcript::{self, Line, Source};
-use std::{cell::OnceCell, env, io::Write, process::Command};
+use std::{cell::OnceCell, env, fs::TryLockError, io::Write, process::Command};
 
 const OPT_IN: &str = "IARSEE_TEST_OUTBOX_VAULT";
 const CHILD: &str = "IARSEE_OUTBOX_CHILD";
+const REVISION: &str = "IARSEE_OUTBOX_PROBE_REVISION";
 const SERVICE: &str = "com.mojomast.iarsee.test.outbox.v1";
 const DRAFT: &[u8] = b"disposable unsent draft";
 const CHAT: &str = "disposable received line";
@@ -24,6 +25,17 @@ fn profiles(directory: &Path) -> [Profile; 3] {
     })
 }
 
+fn assert_missing(profile: &Profile) {
+    assert_eq!(profile.service, SERVICE);
+    assert!(
+        matches!(
+            vault::Native.with_profile(profile, || vault::Native.load(profile)),
+            Ok(Err(IdentityError::Missing))
+        ),
+        "test target occupied or unavailable"
+    );
+}
+
 // Keep the exact attempted key even if the OS reports a write error after
 // committing. Never remove an occupied, malformed or subsequently changed item.
 struct Disposable<'a> {
@@ -33,14 +45,7 @@ struct Disposable<'a> {
 
 impl<'a> Disposable<'a> {
     fn new(profile: &'a Profile) -> Self {
-        assert_eq!(profile.service, SERVICE);
-        assert!(
-            matches!(
-                vault::Native.with_profile(profile, || vault::Native.load(profile)),
-                Ok(Err(IdentityError::Missing))
-            ),
-            "test target occupied or unavailable"
-        );
+        assert_missing(profile);
         eprintln!("Disposable vault target: {SERVICE}/{}", profile.account);
         Self {
             profile,
@@ -115,12 +120,13 @@ fn lines() -> [Line; 1] {
     }]
 }
 
-fn check_in_fresh_process(directory: &Path, phase: &str) {
+fn check_in_fresh_process(directory: &Path, phase: &str, revision: u64) {
     let test = module_path!().split_once("::").unwrap().1;
     let output = Command::new(env::current_exe().unwrap())
         .args(["--ignored", "--exact", "--nocapture"])
         .arg(format!("{test}::disposable_outbox"))
         .env(CHILD, phase)
+        .env(REVISION, revision.to_string())
         .env("IARSEE_OUTBOX_DIR_NAME", directory.file_name().unwrap())
         .output()
         .unwrap();
@@ -132,6 +138,24 @@ fn check_in_fresh_process(directory: &Path, phase: &str) {
     );
 }
 
+// A broken lease must fail the child before it can change any vault entry.
+struct ChildVault;
+
+impl Vault for ChildVault {
+    fn load(&self, p: &Profile) -> Result<Entry, IdentityError> {
+        assert_eq!(p.service, SERVICE);
+        vault::Native.load(p)
+    }
+
+    fn save_new(&self, _: &Profile, _: &Entry) -> Result<(), IdentityError> {
+        panic!("probe child attempted to create a key")
+    }
+
+    fn forget(&self, _: &Profile) -> Result<(), IdentityError> {
+        panic!("probe child attempted to remove a key")
+    }
+}
+
 fn check_child(phase: &str) {
     let name = env::var("IARSEE_OUTBOX_DIR_NAME").unwrap();
     let id = name.strip_prefix("iarsee-rooms-test-").unwrap();
@@ -141,8 +165,30 @@ fn check_child(phase: &str) {
     let [outbox, draft, chat] = profiles(&directory);
     // Children only read completed stores. Never resume staging or provision.
     assert_eq!(file_len(&directory.join(TEMP)).unwrap(), None);
+    assert_eq!(file_len(&directory.join(MARKER)).unwrap(), Some(0));
+    if phase == "cleaned" {
+        for profile in [&outbox, &draft, &chat] {
+            assert_missing(profile);
+        }
+        return;
+    }
+    // The production lease maps all lock errors to BUSY. Check the OS result
+    // directly, then release our handle before exercising the slot operations.
+    let marker = File::options()
+        .read(true)
+        .write(true)
+        .open(directory.join(MARKER))
+        .unwrap();
+    if phase == "busy" {
+        assert!(matches!(marker.try_lock(), Err(TryLockError::WouldBlock)));
+    } else {
+        marker.try_lock().unwrap();
+    }
+    drop(marker);
+
+    let revision = env::var(REVISION).unwrap().parse::<u64>().unwrap();
     let slot = Slot {
-        vault: &vault::Native,
+        vault: &ChildVault,
         profile: &outbox,
         local: SESSION.local_pin,
     };
@@ -151,11 +197,13 @@ fn check_child(phase: &str) {
             "busy" => {
                 assert_eq!(slot.inspect().unwrap_err(), BUSY);
                 assert_eq!(slot.open(SESSION, false).err().as_deref(), Some(BUSY));
+                assert_eq!(slot.delete(SESSION, revision).unwrap_err(), BUSY);
             }
             "restart" => {
                 assert_eq!(slot.inspect().unwrap(), SESSION);
                 let (delivery, _lease) = slot.open(SESSION, false).unwrap();
                 let saved = delivery.checkpoint().unwrap();
+                assert_eq!(saved.revision, revision);
                 assert_eq!(saved.pending.len(), 1);
                 let item = &saved.pending[0];
                 assert_eq!((item.sequence, item.attempt), (1, [7; 16]));
@@ -178,7 +226,6 @@ fn check_child(phase: &str) {
         assert!(draft.checkpoint().unwrap().draft.unwrap().as_bytes() == DRAFT);
         assert!(transcript::read(read(&chat, "chat.sqlite3"), SESSION).unwrap() == lines());
     }
-    eprintln!("probe completed");
 }
 
 #[test]
@@ -188,8 +235,10 @@ fn disposable_outbox() {
         env::var(OPT_IN).as_deref() == Ok("disposable"),
         "explicit consent required; see docs/outbox-verification.md"
     );
-    if let Ok(phase) = env::var(CHILD) {
-        return check_child(&phase);
+    if let Some(phase) = env::var_os(CHILD) {
+        check_child(phase.to_str().unwrap());
+        eprintln!("probe completed");
+        return;
     }
 
     let dir = TestDirectory::new();
@@ -233,7 +282,7 @@ fn disposable_outbox() {
     for (i, key) in keys.iter().enumerate() {
         assert!(keys[..i].iter().all(|other| other[..32] != key[..32]));
     }
-    check_in_fresh_process(&directory, "busy");
+    check_in_fresh_process(&directory, "busy", revision);
     assert_eq!(
         queue.locked(|| slot.delete(SESSION, revision)).unwrap_err(),
         BUSY
@@ -259,10 +308,20 @@ fn disposable_outbox() {
         assert_eq!(slot.open(SESSION, true).err().as_deref(), Some(OCCUPIED));
         assert!(slot.delete(SESSION, revision - 1).is_err());
     });
-    check_in_fresh_process(&directory, "restart");
+    check_in_fresh_process(&directory, "restart", revision);
     queue.locked(|| slot.delete(SESSION, revision)).unwrap();
-    check_in_fresh_process(&directory, "deleted");
+    check_in_fresh_process(&directory, "deleted", revision);
     queue.cleanup().unwrap();
     draft_key.cleanup().unwrap();
     chat_key.cleanup().unwrap();
+    check_in_fresh_process(&directory, "cleaned", revision);
+
+    // TestDirectory's fallback cleanup ignores errors. Require removal on success.
+    fs::remove_dir_all(&directory).unwrap();
+    drop(dir);
+    assert!(matches!(
+        fs::symlink_metadata(&directory),
+        Err(error) if error.kind() == ErrorKind::NotFound
+    ));
+    eprintln!("IARSEE_OUTBOX_PROBE_COMPLETE_V1");
 }
