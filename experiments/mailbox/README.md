@@ -68,6 +68,36 @@ the ID, exact Welcome and application wire bytes **before requesting an ACK**.
 That single record is also the retry marker. Seeing the same delivery again
 leaves the inbox revision and record count unchanged.
 
+### Lost inbox commit result
+
+```sh
+cargo test --manifest-path experiments/mailbox/Cargo.toml --offline --locked -j1 lost_inbox_result
+```
+
+After one MLS open, the recipient keeps the expected pins and accepted
+record in memory. It closes the writer and independently reopens the existing
+inbox before requesting deletion. The authenticated snapshot must validate
+for both ordered pins. Its latest record must match the ID, every byte of
+the Welcome and PrivateMessage, and the accepted body. The broker still
+checks the observed head before staging the queue ACK.
+
+The tests inject the same storage error at the write boundary and drop both
+MLS devices before confirmation. They use real temporary protected stores:
+
+| What persisted | Result |
+| --- | --- |
+| Exact record, commit reply lost | ACK once; reopen an empty queue and one inbox record. |
+| No commit | The inbox stays empty and the original head remains pending. |
+| Valid snapshot at the expected revision with either pin, ID, either wire field or body changed | Withhold the ACK even for a one-byte difference in the body alone. |
+| Committed inbox temporarily inaccessible | Leave the head untouched. Once access returns, retry only the independent read, then ACK on an exact match. |
+
+The expected body is cleared when the pending record is dropped. This check
+requires that volatile evidence to survive the lost reply. It never rewinds
+MLS state, retries the Welcome or repeats the write. A process crash can
+lose that evidence; the experiment does not simulate a power failure.
+
+### Lost queue ACK and recipient restart
+
 `recipient_restart` drops both MLS devices. The parent test harness retains
 the ephemeral store keys and a previously authenticated local queue session.
 Each fresh recipient process receives only the inbox key, route pins and
@@ -91,9 +121,8 @@ Restoring file access cannot replace those keys or undo a consumed Welcome.
 device state before saving. Reopening the empty inbox supplies no evidence
 of acceptance, so the message stays unacknowledged. A replacement device
 cannot decrypt it. The head can block delivery until expiry and the body can
-be lost. If the inbox commit result itself is uncertain, reopen and check
-for the exact record first. MLS state, application acceptance and queue ACK
-are separate operations. This does not guarantee exactly-once delivery.
+be lost. MLS state, application acceptance and queue ACK are separate
+operations. This does not guarantee exactly-once delivery.
 
 The inbox retains up to four records with 16 KiB combined wire bytes, plus
 the recovered bodies and pinned route inside the encrypted snapshot. It
