@@ -2,6 +2,7 @@ use super::super::*;
 use super::{
     Choice, Op, Screen,
     adapter::{Call, Change, Contents, ITEMS, Outgoing, Receive, Record, Role},
+    handoff, worker,
 };
 
 fn operation(call: Call) -> String {
@@ -28,6 +29,19 @@ fn operation(call: Call) -> String {
 fn label(choice: Choice) -> &'static str {
     use Choice::*;
     match choice {
+        Select(Role::Sender) => "Set up as sender",
+        Select(Role::Recipient) => "Set up as recipient",
+        Create => "Create this local endpoint",
+        LocalCard => "Exchange public endpoints",
+        OpenLocal => "Open paired profile",
+        CopyCard => "Copy my public endpoint",
+        PastePeer => "Paste peer endpoint",
+        CopyRegistration => "Both endpoints verified · Copy registration",
+        PasteService => "Paste service card",
+        Pair => "I verified every identity · Save pairing",
+        PasteInvite => "Paste fresh invitation",
+        PastePackage => "Paste recipient package",
+        CopyPackage => "Copy public package",
         Setup => "Review first setup",
         Resume => "Reopen protected mailbox",
         Verify => "All fingerprints match · Continue",
@@ -70,9 +84,7 @@ impl Iarsee {
             .child(tag("PROTECTED MAILBOX · OPTIONAL", t.accent))
             .child(note("Separate from LAN chat and the outbox. Every network request needs your approval. Queued and pending messages have no delivery confirmation."));
         let owner = self.rooms.identity.saved_owner(&self.rooms.service);
-        if m.host.is_none() {
-            panel = panel.child(note("Mailbox backend unavailable. No endpoint is attached. Setup and recovery require a persistent endpoint and a saved device."));
-        } else if owner.is_none() || owner != m.owner || self.rooms.identity.busy().is_some() {
+        if owner.is_none() || owner != m.owner || self.rooms.identity.busy().is_some() {
             panel = panel.child(note(
                 "Close this panel and finish saving or restoring the original device first.",
             ));
@@ -80,11 +92,11 @@ impl Iarsee {
             if let Some(message) = m.notice {
                 panel = panel.child(note(message).text_color(rgb(t.warning)));
             }
-            if let Some(scope) = match m.screen {
-                Screen::Compare(scope, _) => Some(scope),
-                _ => m.snapshot.as_ref().map(|s| s.scope),
+            if let Some(r) = match &m.screen {
+                Screen::Compare(scope, _) => Some(scope.route),
+                Screen::Exchange(public) => public.route(m.owner.expect("visible owner")),
+                _ => m.snapshot.as_ref().map(|s| s.scope.route),
             } {
-                let r = scope.route;
                 let role = if r.local == Role::Sender {
                     "Sender"
                 } else {
@@ -110,9 +122,39 @@ impl Iarsee {
                     );
                 }
             }
+            if let Some(package) = &m.package {
+                panel=panel.child(self.panel_note(format!("One-time public package · Delivery #{} · SHA-256",package.id)))
+                    .child(crate::native::display_pin(worker::hash(&package.bytes)))
+                    .child(note("Compare this ID and package fingerprint with the other device before use. Never reuse a spent package."));
+            }
             panel = match &m.screen {
                 Screen::Closed | Screen::Recover => panel,
+                Screen::Start if m.host.is_none() => panel
+                    .child(tag("LOCAL SETUP",t.accent))
+                    .child(note("Choose one role for this saved device. Create an endpoint once, exchange public codes with your peer and verify the operator’s service card."))
+                    .child(note("Already created yours? Exchange public endpoints to continue setup, or open your paired profile.")),
                 Screen::Start => panel.child(note("First setup binds an existing unbound profile. After restart, reopen the protected mailbox and compare identities again.")),
+                Screen::Create(role)=>panel.child(tag("CREATE A SEPARATE MAILBOX IDENTITY",t.warning))
+                    .child(note(match role {
+                        Role::Sender=>"Sender · Seal messages for one verified recipient. Public label: Mailbox sender.",
+                        Role::Recipient=>"Recipient · Prepare one-time packages and receive from one verified sender. Public label: Mailbox recipient.",
+                    }))
+                    .child(note("Creation writes protected local keys and storage for this saved desktop owner. It cannot replace an existing profile."))
+                    .child(crate::native::display_pin(m.owner.expect("visible owner"))),
+                Screen::Local(_)=>panel.child(note("Local operation in progress. Check the result to continue. Stopping cannot undo a completed write.")),
+                Screen::Exchange(public)=>{
+                    let mut p=panel.child(tag("PUBLIC ENDPOINT EXCHANGE",t.accent))
+                        .child(note("Share your public code with the other device. Paste theirs and independently compare both TLS and MLS fingerprints before sharing registration with the operator."));
+                    if public.service.is_none(){
+                        for (who,binding) in [("THIS ENDPOINT",Some(&public.local)),("PEER",public.peer.as_ref())]{
+                            if let Some(b)=binding && let (Some(tls),Some(mls))=(handoff::tls(&b.card),handoff::mls(b)) {
+                                p=p.child(tag(who,t.secondary)).child(self.panel_note(format!("{:?} · TLS",b.role)))
+                                    .child(crate::native::display_pin(tls)).child(tag("MLS",t.secondary)).child(crate::native::display_pin(mls));
+                            }
+                        }
+                    }
+                    p.child(note("Paste the operator’s public service card. Check every fingerprint with its owner before saving. No invitation or private key belongs here."))
+                }
                 Screen::Compare(_,setup) => panel
                     .child(note("Compare every fingerprint through an independent trusted channel. The desktop owner and mailbox TLS identity use separate credentials. Stop on any difference."))
                     .child(note(if *setup { "Continuing opts in and saves this route in the unbound profile." } else { "Continuing opens existing private records locally. Interrupted requests stay paused." })),
@@ -122,7 +164,8 @@ impl Iarsee {
                     .child(note("The clipboard still holds your text. Queuing uses local storage only.")),
                 Screen::Network(call) => panel.child(tag("ONE NETWORK REQUEST",t.warning))
                     .child(self.panel_note(operation(*call)))
-                    .child(note("Requires a fresh invitation for this endpoint. The service can observe activity, timing and size.")),
+                    .child(note("Paste a new invitation for this request only. Clipboard history may retain it. The service can observe activity, timing and size."))
+                    .when_some(m.invitation.as_ref(),|p,i|p.child(self.panel_note(format!("Verified invitation pins · Loopback address {}",i.address)))),
                 Screen::Transition(e) => {
                     let mut review = panel.child(tag("PERMANENT LOCAL CHANGE", t.warning))
                         .child(note(match e.change {
@@ -145,7 +188,7 @@ impl Iarsee {
                     let s = m.snapshot.as_ref().expect("managed snapshot");
                     panel = panel.child(self.panel_note(format!("Replay floor: {} · New deliveries require a higher ID.", s.floor)));
                     match &s.contents {
-                        Contents::Send(None) => panel.child(note("No local message queued. Preview only text intended for this recipient. Clipboard history may retain a copy.")),
+                        Contents::Send(None) => panel.child(note("Paste the recipient’s public package first. Then copy and preview only the message you intend to queue. Clipboard history may retain a copy.")),
                         Contents::Send(Some((id,status))) => panel.child(self.panel_note(format!("Outgoing #{id} · {}",match status {
                             Outgoing::Queued => "Queued locally · Awaiting submission",
                             Outgoing::Pending => "Pending at service · Recipient acceptance unknown",

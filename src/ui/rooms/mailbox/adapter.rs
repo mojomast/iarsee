@@ -149,9 +149,9 @@ pub struct Review {
 }
 
 pub enum Event {
-    Candidate(Scope),
-    Loaded(Snapshot),
-    Reviewed(Review),
+    Candidate(Box<Scope>),
+    Loaded(Box<Snapshot>),
+    Reviewed(Box<Review>),
     Unavailable,
     Changed,
     Uncertain,
@@ -168,7 +168,7 @@ pub enum Event {
 /// SendAck consumes the matching Acknowledgement, never an ID alone.
 /// Revalidate Scope under lease before each operation. Inspect is local,
 /// metadata only; setup requires an independently provisioned unbound store.
-pub trait Endpoint {
+pub trait Endpoint: Send {
     fn start(&mut self, intent: Intent, reply: SyncSender<Event>, cancel: Receiver<()>);
     fn reset(&mut self) {}
 }
