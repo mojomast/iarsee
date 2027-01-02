@@ -53,6 +53,8 @@ fn verify_database(path: &Path, key: &Key, revision: u64) -> Result<(), Failure>
         .map_err(|_| Failure::Changed)
 }
 
+type MemberRecord = (Vec<u8>, [u8; 32], [u8; 32], Role);
+
 #[derive(Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Reference {
@@ -64,7 +66,7 @@ struct Reference {
     locator: [u8; 32],
     marked_revision: u64,
     // Creator first, then recipients in the approved KeyPackage order.
-    members: Vec<(Vec<u8>, [u8; 32], [u8; 32], Role)>,
+    members: Vec<MemberRecord>,
 }
 
 impl Reference {
@@ -357,7 +359,7 @@ pub(crate) fn open(
 enum Phase {
     Fresh,
     Reserved(Material),
-    Installed(Material, Lease),
+    Installed(Material, Box<Lease>),
     Stopped,
 }
 
@@ -482,7 +484,7 @@ impl Setup {
         let Phase::Installed(material, custody) = self.phase else {
             return Err(Failure::Changed);
         };
-        Installation::verified(&self.slot, material, self.device, custody)
+        Installation::verified(&self.slot, material, self.device, *custody)
     }
 }
 
@@ -561,7 +563,7 @@ impl provision::Custody for Setup {
             Ok(custody)
         };
         let custody = install().map_err(|_| provision::Error::Uncertain)?;
-        self.phase = Phase::Installed(material, custody);
+        self.phase = Phase::Installed(material, Box::new(custody));
         Ok(())
     }
 }

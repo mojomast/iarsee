@@ -1,7 +1,9 @@
 //! The window owns only bounded mailboxes and an opener. The opener runs on
 //! the worker: no Vault, Store, review authority or MLS state crosses back.
-use super::model::{Backend, Event, Refusal, Request, Ticket};
+use super::model::{Backend, Direction, Event, Intent, Projection, Refusal, Request, Ticket};
 use super::{live, recovery};
+use crate::peers::identity::group_keys::Setup;
+use irc_mls_feasibility::provision::{Creator, Recipient};
 use std::{
     sync::{
         Arc,
@@ -24,18 +26,119 @@ pub struct Host {
     /// from a local file or retry a transaction with an uncertain outcome.
     pub open: Option<Open<live::Session>>,
     pub recovery: Option<Open<recovery::Access>>,
+    pub bootstrap: Option<Open<Box<dyn Bootstrap>>>,
     pub changes: watch::Receiver<()>,
 }
 
 enum Session {
+    Bootstrap(Box<dyn Bootstrap>),
     Live(Box<live::Session>),
     Recovery(Box<recovery::Session>),
 }
 
+/// The independent host authenticates the pairing, holds the lease, consumes
+/// one exact approval and supplies fresh operator evidence during exchange.
+/// The GUI never sees device secrets or the installation key.
+pub trait Bootstrap {
+    fn inspect(&mut self, request: Request) -> Result<Projection, Refusal>;
+    fn approve(&mut self, request: &Request) -> Result<Approved, Refusal>;
+    fn exchange(
+        &mut self,
+        setup: &mut Setup,
+        participant: Participant,
+        current: &dyn Fn() -> bool,
+    ) -> Result<recovery::Access, Refusal>;
+}
+
+pub struct Approved {
+    pub owner: [u8; 32],
+    pub device: iarsee_direct::Device,
+    pub identity: Vec<u8>,
+    pub joining: Option<[u8; 32]>,
+}
+
+pub enum Participant {
+    Creating(Box<Creator>),
+    Joining(Box<Recipient>),
+}
+
+impl Session {
+    fn execute(
+        &mut self,
+        request: Request,
+        current: &dyn Fn() -> bool,
+    ) -> Result<Projection, Refusal> {
+        let host = match self {
+            Self::Live(s) => return s.execute(request, current),
+            Self::Recovery(s) => return s.execute(request, current),
+            Self::Bootstrap(host) => host,
+        };
+        let joining = match &request.intent {
+            Intent::Load | Intent::InspectInvitation { .. } => return host.inspect(request),
+            Intent::Create { name, .. } if iarsee_room_core::printable(name, 80) => false,
+            Intent::Confirm {
+                direction: Direction::Join,
+                token,
+                ..
+            } if *token != [0; 32] => true,
+            _ => return Err(Refusal::Denied),
+        };
+        let approval = host.approve(&request)?;
+        let Approved {
+            owner,
+            device,
+            identity,
+            joining: group,
+        } = approval;
+        if !current() || joining != group.is_some() || group == Some([0; 32]) {
+            return Err(Refusal::Changed);
+        }
+        let (mut setup, participant) = match group {
+            Some(id) => Setup::recipient(owner, &device, &identity, id)
+                .map(|(s, r)| (s, Participant::Joining(Box::new(r)))),
+            None => Setup::creator(owner, &device, &identity)
+                .map(|(s, c)| (s, Participant::Creating(Box::new(c)))),
+        }
+        .map_err(|_| Refusal::Witness)?;
+        if !current() {
+            return Err(Refusal::UnknownOutcome);
+        }
+        let pin = match &participant {
+            Participant::Creating(c) => c.pin().clone(),
+            Participant::Joining(r) => r.pin().clone(),
+        };
+        let access = host.exchange(&mut setup, participant, current)?;
+        let installed = setup.finish().map_err(|_| Refusal::UnknownOutcome)?;
+        if !current()
+            || installed.local != pin
+            || access.owner != owner
+            || access.device.fingerprint() != device.fingerprint()
+            || access.initial != installed.assignments
+        {
+            return Err(Refusal::UnknownOutcome);
+        }
+        drop(installed);
+        let mut session = Box::new(recovery::Session::new(access.reopen()?));
+        let result = session.execute(
+            Request {
+                ticket: request.ticket,
+                intent: Intent::Load,
+            },
+            current,
+        )?;
+        *self = Self::Recovery(session);
+        Ok(result)
+    }
+}
+
 impl Host {
     fn opener(&self) -> Result<Open<Session>, Refusal> {
-        match (&self.open, &self.recovery) {
-            (None, Some(open)) => {
+        match (&self.open, &self.recovery, &self.bootstrap) {
+            (None, None, Some(open)) => {
+                let open = open.clone();
+                Ok(Arc::new(move || open().map(Session::Bootstrap)))
+            }
+            (None, Some(open), None) => {
                 let open = open.clone();
                 Ok(Arc::new(move || {
                     open()?
@@ -43,7 +146,7 @@ impl Host {
                         .map(|p| Session::Recovery(Box::new(recovery::Session::new(p))))
                 }))
             }
-            (Some(open), None) => {
+            (Some(open), None, None) => {
                 let open = open.clone();
                 Ok(Arc::new(move || open().map(|s| Session::Live(Box::new(s)))))
             }
@@ -98,10 +201,8 @@ impl Worker {
                         Some(existing) => Ok(existing),
                         None => open(),
                     };
-                    let result = acquired.and_then(|s| match session.insert(s) {
-                        Session::Live(s) => s.execute(request, &current),
-                        Session::Recovery(s) => s.execute(request, &current),
-                    });
+                    let result =
+                        acquired.and_then(|s| session.insert(s).execute(request, &current));
                     // A failed check can poison provider/checkpoint state.
                     // The next explicit load must reacquire all handles.
                     if result.is_err() {
@@ -230,6 +331,7 @@ mod tests {
         let mut host = Host {
             open: Some(Arc::new(|| panic!("must not open the other vault"))),
             recovery: Some(Arc::new(|| Err(Refusal::Witness))),
+            bootstrap: None,
             changes,
         };
         assert!(matches!(host.opener(), Err(Refusal::Unavailable)));
@@ -250,6 +352,7 @@ mod tests {
                 Err(Refusal::Locked)
             })),
             recovery: None,
+            bootstrap: None,
             changes,
         };
         let running = Arc::new(AtomicBool::new(false));
