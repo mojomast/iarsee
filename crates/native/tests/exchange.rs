@@ -2,11 +2,14 @@
 
 use std::{net::Ipv4Addr, time::Duration};
 
-use iarsee_delivery::{Binding, Checkpoint, Delivery, InboundStatus, OutboundStatus};
+use iarsee_delivery::{
+    Binding, Checkpoint, Delivery, InboundStatus, OutboundStatus,
+    schedule::{Reason, State},
+};
 use iarsee_direct::{Device, Host, inspect};
 use iarsee_native::{
     Event, Service,
-    exchange::{Exchange, Report},
+    exchange::{Exchange, Report, Retry},
 };
 use iarsee_private_store::Store;
 use tempfile::{TempDir, tempfile_in};
@@ -99,6 +102,14 @@ impl Peer {
         Exchange::new(&self.service, delivery, lease, &reviewed, send_front).unwrap()
     }
 
+    fn scheduled(&self, retry: &mut Retry) -> Option<Exchange> {
+        let lease = tempfile_in(self.dir.path()).unwrap();
+        lease.try_lock().unwrap();
+        retry
+            .begin(&self.service, self.open(), lease, self.binding)
+            .unwrap()
+    }
+
     fn assert_state(&self, ack: u64, pending: &[&str], received: &[&str]) {
         let state = self.state();
         assert_eq!(state.acknowledged_through, ack);
@@ -127,6 +138,15 @@ async fn exchange(
 ) -> (String, Result<Report, String>, Result<Report, String>) {
     let listener = host.exchange(host_sends);
     let client = guest.exchange(guest_sends);
+    connect(host, listener, guest, client).await
+}
+
+async fn connect(
+    host: &Peer,
+    listener: Exchange,
+    guest: &Peer,
+    client: Exchange,
+) -> (String, Result<Report, String>, Result<Report, String>) {
     let card = guest.service.card().unwrap();
     listener.review_card(&card).unwrap();
     let (tx, rx) = oneshot::channel();
@@ -146,6 +166,115 @@ async fn exchange(
         (invite, left, right)
     })
     .await
+}
+
+#[tokio::test]
+async fn scheduled_retry_needs_a_fresh_connection_and_stops_at_the_reviewed_receipt() {
+    use tokio::io::AsyncReadExt;
+
+    let (a, b) = peers([test_id(); 2]);
+    a.queue("first");
+    a.queue("later");
+    b.queue("reply");
+    let (_, left, right) = exchange(&a, false, &b, false).await;
+    for report in [left.unwrap(), right.unwrap()] {
+        assert!(!report.sent && !report.received && !report.duplicate);
+    }
+    a.assert_state(0, &["first", "later"], &[]);
+    b.assert_state(0, &["reply"], &[]);
+
+    let mut retry = Retry::opt_in(a.binding, a.state(), Duration::from_secs(60)).unwrap();
+    let sender = a.scheduled(&mut retry).unwrap();
+    let guest = Device::restore(&b.service.save_device().unwrap()).unwrap();
+    let (tx, rx) = oneshot::channel();
+    // Drop a real authenticated TLS channel during room confirmation.
+    let (result, interrupted) = bounded(async {
+        tokio::join!(sender.host(LOCAL, guest.card(), tx), async {
+            let invite = rx.await.unwrap();
+            assert!(inspect(&invite).unwrap().0.ip().is_loopback());
+            let mut channel = iarsee_direct::join(&guest, &invite).await.unwrap();
+            channel.read_u8().await.unwrap();
+            invite
+        })
+    })
+    .await;
+    assert!(result.is_err());
+    retry.finish(&a.open(), true).unwrap();
+    let schedule = retry.schedule().unwrap();
+    assert_eq!(schedule.evidence().starts, 1);
+    assert!(!schedule.evidence().offered);
+    let due = schedule.next_wake().unwrap();
+    assert!(a.scheduled(&mut retry).is_none());
+    tokio::time::sleep(due.saturating_sub(retry.elapsed())).await;
+    a.assert_state(0, &["first", "later"], &[]);
+
+    // A wake does no work. Explicitly retry as guest with a fresh invitation.
+    let sender = a.scheduled(&mut retry).unwrap();
+    let (fresh, receiver, sender) = connect(&b, b.exchange(false), &a, sender).await;
+    assert!(fresh != interrupted);
+    let (receiver, sender) = (receiver.unwrap(), sender.unwrap());
+    assert!(sender.sent && !sender.received);
+    assert!(receiver.received && !receiver.sent && !receiver.duplicate);
+    retry.finish(&a.open(), false).unwrap();
+    let schedule = retry.schedule().unwrap();
+    assert_eq!(schedule.state(), State::Acknowledged);
+    assert_eq!(schedule.next_wake(), None);
+    let evidence = schedule.evidence();
+    assert_eq!(evidence.starts, 2);
+    assert!(evidence.offered && evidence.peer_acknowledged && evidence.receipt_confirmed);
+    assert!(a.scheduled(&mut retry).is_none());
+    a.assert_state(1, &["later"], &[]);
+    b.assert_state(0, &["reply"], &["first"]);
+}
+
+#[tokio::test]
+async fn scheduled_offer_requires_confirmation_of_the_reviewed_room() {
+    let (a, b) = peers([test_id(), test_id()]);
+    a.queue("original");
+    let mut retry = Retry::opt_in(a.binding, a.state(), Duration::from_secs(60)).unwrap();
+    let sender = a.scheduled(&mut retry).unwrap();
+    let (_, left, right) = connect(&a, sender, &b, b.exchange(false)).await;
+    assert!(left.is_err() && right.is_err());
+    retry.finish(&a.open(), false).unwrap();
+    let schedule = retry.schedule().unwrap();
+    assert!(!schedule.evidence().offered);
+    assert_eq!(schedule.state(), State::Attention(Reason::Stopped));
+    a.assert_state(0, &["original"], &[]);
+    b.assert_state(0, &[], &[]);
+}
+
+#[tokio::test]
+async fn scheduled_review_rejects_changed_scope_expiry_and_revocation() {
+    let (a, b) = peers([test_id(); 2]);
+    a.queue("original");
+    let lifetime = Duration::from_secs(60);
+    assert!(Retry::opt_in(b.binding, a.state(), lifetime).is_err());
+    let mut changed = Retry::opt_in(a.binding, a.state(), lifetime).unwrap();
+    a.queue("new tail");
+    assert!(a.scheduled(&mut changed).is_none());
+    assert_eq!(
+        changed.schedule().unwrap().state(),
+        State::Attention(Reason::ReviewChanged)
+    );
+
+    let mut expired = Retry::opt_in(a.binding, a.state(), Duration::ZERO).unwrap();
+    assert!(a.scheduled(&mut expired).is_none());
+    assert_eq!(expired.schedule().unwrap().state(), State::Expired);
+
+    let mut revoked = Retry::opt_in(a.binding, a.state(), lifetime).unwrap();
+    let sender = a.scheduled(&mut revoked).unwrap();
+    revoked.revoke();
+    let (tx, mut rx) = oneshot::channel();
+    assert!(
+        bounded(sender.host(LOCAL, b.service.card().unwrap(), tx))
+            .await
+            .is_err()
+    );
+    assert!(rx.try_recv().is_err());
+    revoked.finish(&a.open(), true).unwrap();
+    assert_eq!(revoked.schedule().unwrap().state(), State::Cancelled);
+    assert!(a.scheduled(&mut revoked).is_none());
+    a.assert_state(0, &["original", "new tail"], &[]);
 }
 
 #[tokio::test]
@@ -208,6 +337,11 @@ async fn exchange_with_blocked_journal(
     receiver_sends: bool,
     blocked: &Peer,
 ) -> (String, Result<Report, String>, Result<Report, String>) {
+    with_blocked_journal(blocked, exchange(sender, true, receiver, receiver_sends)).await
+}
+
+#[cfg(windows)]
+async fn with_blocked_journal<T>(blocked: &Peer, work: impl Future<Output = T>) -> T {
     use std::os::windows::fs::OpenOptionsExt;
 
     // SQLite DELETE mode can read the checkpoint with an empty journal.
@@ -219,10 +353,63 @@ async fn exchange_with_blocked_journal(
         .share_mode(1) // FILE_SHARE_READ
         .open(&journal)
         .unwrap();
-    let result = exchange(sender, true, receiver, receiver_sends).await;
+    let result = work.await;
     drop(blocker);
     std::fs::remove_file(journal).unwrap();
     result
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn scheduled_lost_ack_retries_the_same_submission_but_an_observed_ack_stops_it() {
+    let (a, b) = peers([test_id(); 2]);
+    a.queue("first");
+    a.queue("later");
+    let mut retry = Retry::opt_in(a.binding, a.state(), Duration::from_secs(60)).unwrap();
+    let sender = a.scheduled(&mut retry).unwrap();
+    let (invite, left, right) =
+        with_blocked_journal(&b, connect(&a, sender, &b, b.exchange(false))).await;
+    assert!(left.unwrap_err().contains("unconfirmed"));
+    assert!(right.is_err());
+    retry.finish(&a.open(), true).unwrap();
+    let schedule = retry.schedule().unwrap();
+    assert!(schedule.evidence().offered && !schedule.evidence().peer_acknowledged);
+    let due = schedule.next_wake().unwrap();
+    let pending = a.state();
+    assert_eq!(
+        (pending.submitted_through, pending.acknowledged_through),
+        (1, 0)
+    );
+    b.assert_state(0, &[], &[]);
+
+    tokio::time::sleep(due.saturating_sub(retry.elapsed())).await;
+    let sender = a.scheduled(&mut retry).unwrap();
+    // The same prepared item needs no write until the matching ACK arrives.
+    let (fresh, left, right) =
+        with_blocked_journal(&a, connect(&a, sender, &b, b.exchange(false))).await;
+    assert!(fresh != invite);
+    assert!(
+        left.unwrap_err()
+            .contains("saving the receipt was not confirmed")
+    );
+    assert!(right.unwrap().received);
+    retry.finish(&a.open(), true).unwrap();
+    let schedule = retry.schedule().unwrap();
+    assert_eq!(
+        schedule.state(),
+        State::Attention(Reason::ReceiptUnconfirmed)
+    );
+    let evidence = schedule.evidence();
+    assert_eq!(evidence.starts, 2);
+    assert!(evidence.peer_acknowledged && !evidence.receipt_confirmed);
+    assert!(a.scheduled(&mut retry).is_none());
+    let after = a.state();
+    assert_eq!(after.revision, pending.revision);
+    assert_eq!(
+        after.content_digest().unwrap(),
+        pending.content_digest().unwrap()
+    );
+    b.assert_state(0, &[], &["first"]);
 }
 
 #[cfg(windows)]

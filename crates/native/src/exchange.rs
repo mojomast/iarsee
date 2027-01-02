@@ -1,14 +1,21 @@
 //! Manual, one-shot text delivery over a fresh mutually authenticated channel.
 //!
 //! Provision the same stable conversation ID and mirrored device pins on both
-//! sides independently of the invitation. Each attempt needs a fresh review.
+//! sides independently of the invitation. Each attempt needs a fresh review
+//! unless explicitly started under a bounded [`Retry`] for the same front.
 //! Cancellation closes the network path; a local commit may still finish.
 
 use super::{IO_LIMIT, Service, display_invite, display_pin, write};
+use iarsee_delivery::schedule::{Flight, Outcome, Schedule, State};
 use iarsee_delivery::{Attempt, Binding, Checkpoint, Delivery, Error, InboundStatus, Outgoing};
 use iarsee_direct::{Device, Host, fingerprint, inspect};
 use iarsee_room_core::printable;
-use std::{fs::File, net::Ipv4Addr, time::Duration};
+use std::{
+    fs::File,
+    net::Ipv4Addr,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     sync::{oneshot, watch},
@@ -121,19 +128,215 @@ impl Review {
     }
 }
 
+/// In-memory permission for one reviewed front. Never starts a timer, opens a
+/// connection or advances to another item. Drop or revoke to stop the attempt.
+/// Call the synchronous storage operations off the async executor, under the
+/// conversation's exclusive lease. Do not replace a live retry with another.
+pub struct Retry {
+    origin: Instant,
+    lifetime: Duration,
+    stop: watch::Sender<bool>,
+    shared: Arc<Mutex<Approval>>,
+}
+
+struct Approval {
+    schedule: Schedule,
+    active: Option<(Flight, Review, Observation)>,
+}
+
+#[derive(Clone)]
+struct Permit {
+    origin: Instant,
+    lifetime: Duration,
+    stop: watch::Receiver<bool>,
+    shared: Arc<Mutex<Approval>>,
+}
+
+impl Retry {
+    /// Supply the independently verified room and both role-specific pins.
+    pub fn opt_in(
+        verified: Binding,
+        reviewed: Checkpoint,
+        lifetime: Duration,
+    ) -> Result<Self, String> {
+        let origin = Instant::now();
+        Review::new(&reviewed, true)?;
+        let schedule =
+            Schedule::opt_in(verified, reviewed, Duration::ZERO, lifetime).map_err(|_| STALE)?;
+        Ok(Self {
+            origin,
+            lifetime,
+            stop: watch::channel(false).0,
+            shared: Arc::new(Mutex::new(Approval {
+                schedule,
+                active: None,
+            })),
+        })
+    }
+
+    /// Clock used by the schedule, including its next wake.
+    pub fn elapsed(&self) -> Duration {
+        self.origin.elapsed()
+    }
+
+    /// Nonblocking, including while a submission commit is in progress.
+    pub fn revoke(&mut self) {
+        self.stop.send_replace(true);
+    }
+
+    // Never wait on a blocking worker's mutex. Every holder of the leased
+    // store keeps a strong reference, even after timeout or task cancellation.
+    fn idle(&mut self) -> Result<&mut Approval, String> {
+        let approval = Arc::get_mut(&mut self.shared)
+            .ok_or("Wait for the protected exchange and storage worker to finish.")?
+            .get_mut()
+            .map_err(|_| STORE)?;
+        if *self.stop.borrow() {
+            approval.schedule.revoke();
+        }
+        approval.schedule.advance(self.origin.elapsed());
+        Ok(approval)
+    }
+
+    /// Inspect state and cumulative evidence between attempts.
+    pub fn schedule(&mut self) -> Result<&Schedule, String> {
+        Ok(&self.idle()?.schedule)
+    }
+
+    /// Check the current leased store against the original approval. Only
+    /// `Some` permits the caller to explicitly host or join a fresh invitation.
+    pub fn begin(
+        &mut self,
+        service: &Service,
+        delivery: Delivery,
+        lease: File,
+        verified: Binding,
+    ) -> Result<Option<Exchange>, String> {
+        let origin = self.origin;
+        let approval = self.idle()?;
+        if !matches!(approval.schedule.state(), State::Waiting { due } if origin.elapsed() >= due) {
+            return Ok(None);
+        }
+        let current = delivery.checkpoint().map_err(|_| STORE)?;
+        let mut exchange = Exchange::new(service, delivery, lease, &current, true)?;
+        let Some(flight) = approval
+            .schedule
+            .begin(origin.elapsed(), verified, &exchange.store.delivery)
+            .map_err(|_| STORE)?
+        else {
+            return Ok(None);
+        };
+        approval.active = Some((flight, exchange.review, exchange.observe()));
+        exchange.store.permit = Some(Permit {
+            origin,
+            // Bound the entire attempt, including time held before host/join.
+            lifetime: self.lifetime.min(origin.elapsed().saturating_add(TOTAL)),
+            stop: self.stop.subscribe(),
+            shared: self.shared.clone(),
+        });
+        Ok(Some(exchange))
+    }
+
+    /// After joining (even on cancellation), reacquire the same lease and
+    /// reopen the original delivery store. Pass `true` only for a known
+    /// transient interruption or lost ACK. Stop on ambiguous, protocol or
+    /// storage failures. An observed ACK always overrides this choice.
+    pub fn finish(&mut self, delivery: &Delivery, transient: bool) -> Result<(), String> {
+        let origin = self.origin;
+        let approval = self.idle()?;
+        let (flight, review, observation) = approval.active.take().ok_or(STALE)?;
+        let outcome = if observation.0.borrow().matching_receipt {
+            Outcome::PeerAcknowledged {
+                binding: review.binding,
+                sequence: review.front.expect("scheduled front").0,
+            }
+        } else if transient {
+            Outcome::Retryable
+        } else {
+            Outcome::Stop
+        };
+        approval
+            .schedule
+            .finish(flight, origin.elapsed(), outcome, delivery)
+            .map_err(|_| STORE.into())
+    }
+}
+
+impl Permit {
+    fn check(&self) -> Result<(), String> {
+        if self.stop.has_changed().is_err()
+            || *self.stop.borrow()
+            || self.origin.elapsed() >= self.lifetime
+        {
+            return Err(STOPPED.into());
+        }
+        Ok(())
+    }
+
+    fn prepare(&self, review: Review, db: &mut Delivery) -> Result<Outgoing, String> {
+        let mut approval = self.shared.lock().map_err(|_| STORE)?;
+        let Approval { schedule, active } = &mut *approval;
+        let (flight, expected, _) = active.as_ref().ok_or(STALE)?;
+        if review != *expected {
+            return Err(STALE.into());
+        }
+        self.check()?;
+        schedule
+            .offer(flight, self.origin.elapsed(), review.binding, db)
+            .map_err(|_| STALE)?
+            .ok_or_else(|| STALE.into())
+    }
+}
+
 // Always move the delivery handle and its caller-held exclusive lease together.
 // A detached blocking operation can finish locally but never owns the channel.
 struct Leased {
     delivery: Delivery,
     _lease: File,
+    permit: Option<Permit>,
 }
 
 impl Leased {
+    fn check(&self) -> Result<(), String> {
+        self.permit.as_ref().map_or(Ok(()), Permit::check)
+    }
+
+    async fn prepare(self, review: Review) -> Result<(Self, Option<Outgoing>), String> {
+        let permit = self.permit.clone();
+        let started = Instant::now();
+        let (store, item) = self
+            .apply(move |db| match (permit, review.front) {
+                (Some(permit), _) => permit.prepare(review, db).map(Some),
+                (None, Some((sequence, attempt))) => db
+                    .prepare_reviewed_front(review.revision, sequence, attempt, review.digest)
+                    .map(Some)
+                    .map_err(|_| STALE.into()),
+                (None, None) => review.check(db).map(|()| None),
+            })
+            .await?;
+        // A ready worker can win a timeout poll even after the deadline.
+        // A late intent commit may stand, but must never release the body.
+        if store.permit.is_some() && started.elapsed() >= IO_LIMIT {
+            return Err(STOPPED.into());
+        }
+        store.check()?;
+        Ok((store, item))
+    }
+
     async fn apply<T: Send + 'static>(
         mut self,
         operation: impl FnOnce(&mut Delivery) -> Result<T, String> + Send + 'static,
     ) -> Result<(Self, T), String> {
+        // A queued blocking worker can outlive the future waiting for it.
+        // Never start a scheduled effect after its waiter or deadline is gone.
+        let waiter = self.permit.as_ref().map(|_| oneshot::channel::<()>());
+        let (guard, _waiting) = waiter.unzip();
+        let deadline = Instant::now() + IO_LIMIT;
         let worker = spawn_blocking(move || {
+            if guard.is_some_and(|tx| tx.is_closed() || Instant::now() >= deadline) {
+                return Err(STOPPED.into());
+            }
+            self.check()?;
             let value = operation(&mut self.delivery)?;
             Ok((self, value))
         });
@@ -141,6 +344,25 @@ impl Leased {
             .await
             .map_err(|_| STOPPED)?
             .map_err(|_| STORE)?
+    }
+}
+
+async fn run(
+    permit: Option<Permit>,
+    work: impl Future<Output = Result<Report, String>>,
+) -> Result<Report, String> {
+    let Some(mut permit) = permit else {
+        return timeout(TOTAL, work)
+            .await
+            .unwrap_or_else(|_| Err(STOPPED.into()));
+    };
+    permit.check()?;
+    let remaining = permit.lifetime.saturating_sub(permit.origin.elapsed());
+    tokio::select! {
+        biased;
+        _ = permit.stop.changed() => Err(STOPPED.into()),
+        _ = tokio::time::sleep(remaining) => Err(STOPPED.into()),
+        result = work => result,
     }
 }
 
@@ -169,6 +391,7 @@ impl Exchange {
             store: Leased {
                 delivery,
                 _lease: lease,
+                permit: None,
             },
         })
     }
@@ -203,28 +426,30 @@ impl Exchange {
     ) -> Result<Report, String> {
         self.review_card(&card)?;
         let progress = self.progress;
-        timeout(TOTAL, async {
+        run(self.store.permit.clone(), async {
             let review = self.review;
             let (store, ()) = self.store.apply(move |db| review.check(db)).await?;
+            store.check()?;
             let host = Host::bind(&self.device, ip, &card)
                 .await
                 .map_err(|_| STOPPED)?;
+            store.check()?;
             invitation.send(host.invitation()).map_err(|_| STOPPED)?;
             // Direct bounds both accept and TLS by the invitation's 120 s deadline.
             let channel = host.accept().await.map_err(|_| STOPPED)?;
             transfer(channel, true, review, store, &progress).await
         })
         .await
-        .unwrap_or_else(|_| Err(STOPPED.into()))
         .map_err(|reason| progress.borrow().failure(reason))
     }
 
     pub async fn join(self, invite: String) -> Result<Report, String> {
         self.review_invite(&invite)?;
         let progress = self.progress;
-        timeout(TOTAL, async {
+        run(self.store.permit.clone(), async {
             let review = self.review;
             let (store, ()) = self.store.apply(move |db| review.check(db)).await?;
+            store.check()?;
             let channel = timeout(IO_LIMIT, iarsee_direct::join(&self.device, &invite))
                 .await
                 .map_err(|_| STOPPED)?
@@ -232,7 +457,6 @@ impl Exchange {
             transfer(channel, false, review, store, &progress).await
         })
         .await
-        .unwrap_or_else(|_| Err(STOPPED.into()))
         .map_err(|reason| progress.borrow().failure(reason))
     }
 }
@@ -327,15 +551,7 @@ async fn transfer(
     confirm(&mut io, host, review.binding.room).await?;
     // Both sides prepare before either applies incoming data: a receive could
     // otherwise invalidate the reviewed revision of the local outbox.
-    let (mut store, item) = store
-        .apply(move |db| match review.front {
-            Some((sequence, attempt)) => db
-                .prepare_reviewed_front(review.revision, sequence, attempt, review.digest)
-                .map(Some)
-                .map_err(|_| STALE.into()),
-            None => review.check(db).map(|()| None),
-        })
-        .await?;
+    let (mut store, item) = store.prepare(review).await?;
     progress.send_modify(|p| p.offered = item.is_some());
     offer(&mut io, item).await?;
 
@@ -401,6 +617,7 @@ mod tests {
         Leased {
             delivery: Delivery::open(db, BINDING, true).unwrap(),
             _lease: lease,
+            permit: None,
         }
     }
 
@@ -702,6 +919,7 @@ mod tests {
                 Leased {
                     delivery: Delivery::open(db, binding, create).unwrap(),
                     _lease: lease,
+                    permit: None,
                 }
             })
         }
@@ -866,6 +1084,85 @@ mod tests {
         let db = Store::open_existing(&path, [4; 32]).unwrap();
         let reopened = Delivery::open(db, binding, false).unwrap();
         assert_eq!(reopened.checkpoint().unwrap().revision, state.revision);
+    }
+
+    #[test]
+    fn queued_preparation_checks_revocation_expiry_and_waiter_at_execution() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let service = Service::new(&tokio::runtime::Handle::current());
+            let binding = Binding {
+                local_pin: service.device_pin().unwrap(),
+                ..BINDING
+            };
+            for stop in [
+                State::Cancelled,
+                State::Expired,
+                State::Attention(iarsee_delivery::schedule::Reason::Stopped),
+            ] {
+                let dir = tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+                let path = dir.path().join("texts.sqlite");
+                let mut db =
+                    Delivery::open(Store::open(&path, [4; 32]).unwrap(), binding, true).unwrap();
+                db.enqueue(1, [5; 16], b"queued", false).unwrap();
+                let lease = File::create(dir.path().join("lease")).unwrap();
+                lease.try_lock().unwrap();
+                let lifetime = if stop == State::Expired {
+                    Duration::from_secs(1)
+                } else {
+                    TOTAL
+                };
+                let mut retry = Retry::opt_in(binding, db.checkpoint().unwrap(), lifetime).unwrap();
+                let exchange = retry.begin(&service, db, lease, binding).unwrap().unwrap();
+                let (resume, wait) = oneshot::channel::<()>();
+                let blocker = spawn_blocking(move || wait.blocking_recv());
+                let mut work = Box::pin(exchange.store.prepare(exchange.review));
+                // Poll once to enqueue behind the only worker.
+                tokio::select! {
+                    biased;
+                    _ = &mut work => panic!("worker was not blocked"),
+                    _ = std::future::ready(()) => {}
+                }
+                let waiting = match stop {
+                    State::Cancelled => {
+                        retry.revoke();
+                        Some(work)
+                    }
+                    State::Expired => {
+                        tokio::time::sleep(lifetime).await;
+                        Some(work)
+                    }
+                    _ => {
+                        drop(work);
+                        None
+                    }
+                };
+                assert!(retry.schedule().is_err());
+                resume.send(()).unwrap();
+                blocker.await.unwrap().unwrap();
+                if let Some(work) = waiting {
+                    assert!(work.await.is_err());
+                }
+                spawn_blocking(|| ()).await.unwrap();
+                let lease = File::open(dir.path().join("lease")).unwrap();
+                lease.try_lock().unwrap();
+                let db = Delivery::open(
+                    Store::open_existing(&path, [4; 32]).unwrap(),
+                    binding,
+                    false,
+                )
+                .unwrap();
+                retry.finish(&db, false).unwrap();
+                let schedule = retry.schedule().unwrap();
+                assert_eq!(schedule.state(), stop);
+                assert!(!schedule.evidence().offered);
+                assert_eq!(db.checkpoint().unwrap().submitted_through, 0);
+            }
+        });
     }
 
     #[tokio::test]
