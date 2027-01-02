@@ -291,7 +291,13 @@ entries and 16 KiB of combined wire bytes. Each envelope must fit 8 KiB and
 follow the accepted IDs in increasing order. Each stored body must fit
 within its PrivateMessage length. The JSON payload is capped at 132 KiB.
 ACK and queue expiry do not erase inbox history.
-Inbox pruning and reauthentication after session loss remain open.
+`client::RemovalReview::prepare` selects older entries from the start of a
+ready inbox. The host must show `selected()` privately and obtain explicit
+approval before `confirm`. The latest full receipt always stays available
+for replay checks and ACK recovery. Confirmation checks the ordered pins,
+revision and full reviewed history, then independently reopens the result.
+No automatic removal, archival copy, secure erasure or rollback detection
+is provided. Reauthentication after session loss remains open.
 
 ## Trust and visibility
 
