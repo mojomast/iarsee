@@ -11,7 +11,7 @@ are demonstrated. The implementation column records narrower work separately.
 | C · Community | [C20](renaissance-communities.md) · 20 | Channel editing and bounded name search use supplied current membership. Profile and document search and autonomous group authority remain open. |
 | D · Communication | [C21](renaissance-media.md) · 20 | Synthetic consent, hold, push-to-talk and PCM level tests. [Media options](renaissance-media-assessment.md) reviewed. No devices opened or media transport selected. |
 | E · Intelligence | [C19](renaissance-communities.md) · 20 | Offline template provider, preview and two simulated participants. No paid inference or background provider traffic. |
-| F · Creative ecosystem | [C22](renaissance-media.md) · 20 | Local catalog search and category filters. No remote publication. |
+| F · Creative ecosystem | [C22](renaissance-media.md) · 20 | Local catalog filters and unsigned `.iarspace` import/export through workspace review. Publisher verification, native picker qualification and remote publication remain open. |
 | F | [C23](renaissance-desktop.md) · 25 | Ten palettes with static contrast checks. Native rendering and accessibility review remain open. |
 | F | [C24](renaissance-desktop.md) · 18 | SDK tests review poll totals, sprites, inert grids, scores and task counts. [External formats and licenses](renaissance-ecosystem.md) reviewed. Host mediation and live interchange remain open. |
 | F | [C25](renaissance-library.md) · 24 | Boards and Decisions examples use scripted participants. Decisions replays withdrawals across three replicas. No durable host. |

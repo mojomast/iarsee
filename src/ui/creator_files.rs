@@ -12,6 +12,7 @@ use std::{
 pub(super) enum Format {
     App,
     Workspace,
+    Space,
     Sprite,
 }
 
@@ -25,10 +26,23 @@ pub(super) enum Document {
 type Result<T> = std::result::Result<T, &'static str>;
 
 impl Format {
+    fn for_path(self, path: &Path) -> Self {
+        if self == Self::Workspace
+            && path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case(Self::Space.extension()))
+        {
+            Self::Space
+        } else {
+            self
+        }
+    }
+
     fn extension(self) -> &'static str {
         match self {
             Self::App => "iarsee-app",
             Self::Workspace => "iarsee-workspace",
+            Self::Space => "iarspace",
             Self::Sprite => "iarsee-sprite",
         }
     }
@@ -37,6 +51,7 @@ impl Format {
         match self {
             Self::App => iarsee_studio::MAX_PACKAGE_BYTES,
             Self::Workspace => iarsee_workspaces::MAX_TEMPLATE_BYTES,
+            Self::Space => iarsee_workspaces::space::MAX_BYTES,
             Self::Sprite => PixelBoard::MAX_SPRITE_BYTES,
         }
     }
@@ -60,7 +75,7 @@ impl Format {
         {
             return Err(match self {
                 Self::App => "Choose a .iarsee-app file.",
-                Self::Workspace => "Choose a .iarsee-workspace file.",
+                Self::Workspace | Self::Space => "Choose a .iarsee-workspace or .iarspace file.",
                 Self::Sprite => "Choose a .iarsee-sprite file.",
             });
         }
@@ -75,6 +90,7 @@ impl Format {
             Self::Workspace => Template::import_json(bytes)
                 .map(Document::Workspace)
                 .map_err(|_| "Invalid workspace definition."),
+            Self::Space => iarsee_workspaces::space::decode(bytes).map(Document::Workspace),
             Self::Sprite => PixelBoard::import_sprite_json(bytes)
                 .map(Document::Sprite)
                 .map_err(|_| "Invalid sprite."),
@@ -99,6 +115,10 @@ impl Format {
     }
 
     fn read(self, path: &Path) -> Result<Document> {
+        self.for_path(path).read_checked(path)
+    }
+
+    fn read_checked(self, path: &Path) -> Result<Document> {
         const ERROR: &str = "Could not read this definition.";
         self.check_path(path)?;
         self.regular(fs::symlink_metadata(path).map_err(|_| ERROR)?)?;
@@ -137,9 +157,13 @@ impl Document {
 
     fn publish(&self, path: &Path) -> Result<()> {
         const ERROR: &str = "Export failed. Choose a new file in a writable folder.";
-        self.format().check_path(path)?;
+        let format = self.format().for_path(path);
+        format.check_path(path)?;
         let bytes = match self {
             Self::App(project) => iarsee_studio::export(project).map_err(|_| ERROR)?,
+            Self::Workspace(template) if format == Format::Space => {
+                iarsee_workspaces::space::encode(template)?
+            }
             Self::Workspace(template) => template.export_json().map_err(|_| ERROR)?,
             Self::Sprite(pixels) => PixelBoard::export_sprite_json(pixels).map_err(|_| ERROR)?,
         };
@@ -232,7 +256,11 @@ impl Iarsee {
             .child(self.panel_action("Open file…", Choice::DefinitionFile(false), false, cx))
             .when(document.is_some(), |r| {
                 r.child(self.panel_action(
-                    "Export unencrypted…",
+                    if self.overlay == Some(Overlay::Workspaces) {
+                        "Export unencrypted (.iarsee-workspace or .iarspace)…"
+                    } else {
+                        "Export unencrypted…"
+                    },
                     Choice::DefinitionFile(true),
                     false,
                     cx,
@@ -311,7 +339,7 @@ impl Iarsee {
                     .is_some_and(|request| std::sync::Arc::ptr_eq(request, &token))
             };
             let selection_changed = |this: &Self| match format {
-                Format::Workspace => {
+                Format::Workspace | Format::Space => {
                     !std::sync::Arc::ptr_eq(&generation, &this.workspace_manager.generation())
                 }
                 Format::App => !std::rc::Rc::ptr_eq(&studio, &this.app_studio.click_token),
@@ -372,7 +400,7 @@ impl Iarsee {
                     Ok(Some(Document::Workspace(template))) => {
                         this.workspace_manager.review_file(template);
                         window.focus(&this.panel_focus, cx);
-                        "Review the suggested layout and requests."
+                        "Unsigned workspace. Review the layout and requests. No permissions granted."
                     }
                     Ok(Some(Document::Sprite(pixels))) => {
                         this.sprite_editor.load(pixels);
@@ -412,8 +440,34 @@ mod tests {
     }
 
     #[test]
+    fn workspace_picker_keeps_formats_distinct_and_never_overwrites_packages() {
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let doc =
+            Document::Workspace(iarsee_workspaces::BundledTemplate::CreativeStudio.template());
+        let package = dir.path().join("layout.IARSPACE");
+        let legacy = package.with_extension("iarsee-workspace");
+        doc.publish(&package).unwrap();
+        assert!(doc.publish(&package).is_err());
+        assert!(Format::Workspace.read(&package).unwrap() == doc);
+        assert!(Format::App.read(&package).is_err());
+        fs::rename(&package, &legacy).unwrap();
+        assert!(Format::Workspace.read(&legacy).is_err());
+        fs::remove_file(&legacy).unwrap();
+        doc.publish(&legacy).unwrap();
+        fs::rename(&legacy, &package).unwrap();
+        assert!(Format::Workspace.read(&package).is_err());
+        fs::write(&package, vec![0; Format::Space.limit() + 1]).unwrap();
+        assert!(Format::Workspace.read(&package).is_err());
+    }
+
+    #[test]
     fn unknown_private_fields_cannot_be_imported_or_echoed() {
-        for kind in [Format::App, Format::Workspace, Format::Sprite] {
+        for kind in [
+            Format::App,
+            Format::Workspace,
+            Format::Space,
+            Format::Sprite,
+        ] {
             let error = kind.decode(br#"{"private":"secret"}"#).err().unwrap();
             assert!(!error.contains("secret"));
         }
