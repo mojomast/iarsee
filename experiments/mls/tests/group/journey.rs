@@ -1,0 +1,426 @@
+//! Test-only bridge from authenticated MLS senders to the Pixel Board SDK.
+//! Membership and consent are fixture decisions. A clean suspension consumes
+//! the participant, including the MLS provider, TLS device and application.
+use super::{Device, decode, pinned_sender, restart::Checkpoint, three_member_group};
+use iarsee_direct::{Device as Endpoint, Host, inspect, join};
+use iarsee_room_apps::{
+    Action, Capability, Event, Grant, Id, Package, RoomApp, Scope, Stamp, VERSION, decode_action,
+    encode_action,
+};
+use iarsee_workspaces::{BundledTemplate, Template, Workspace, WorkspaceId};
+use openmls::prelude::*;
+use std::{net::Ipv4Addr, time::Duration};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+const LIMIT: usize = 16 * 1024;
+
+// An invitation for each leg, including forwarding. A forwarding peer's
+// authenticated transport identity is never used as the original app author.
+async fn ship(from: &Endpoint, to: &Endpoint, wire: &[u8]) -> Vec<u8> {
+    assert!((1..=LIMIT).contains(&wire.len()));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let listener = Host::bind(from, Ipv4Addr::LOCALHOST, &to.card())
+            .await
+            .unwrap();
+        let invite = listener.invitation();
+        let (addr, source, destination) = inspect(&invite).unwrap();
+        assert!(addr.ip().is_loopback());
+        assert!(source == from.fingerprint() && destination == to.fingerprint());
+        let (mut tx, mut rx) = tokio::try_join!(listener.accept(), join(to, &invite)).unwrap();
+        let send = async {
+            tx.write_u32(wire.len() as u32).await.unwrap();
+            tx.write_all(wire).await.unwrap();
+            tx.flush().await.unwrap();
+        };
+        let receive = async {
+            let size = rx.read_u32().await.unwrap() as usize;
+            assert!((1..=LIMIT).contains(&size));
+            let mut bytes = vec![0; size];
+            rx.read_exact(&mut bytes).await.unwrap();
+            bytes
+        };
+        tokio::join!(send, receive).1
+    })
+    .await
+    .expect("local TLS transfer timed out")
+}
+
+struct Participant {
+    device: Device,
+    endpoint: Endpoint,
+    group: MlsGroup,
+    board: RoomApp,
+    grants: [Grant; 3],
+    me: usize,
+    clock: u64,
+    chat: Vec<(usize, String)>,
+    next: [u64; 3],
+    history: Vec<(usize, Vec<u8>)>,
+}
+
+// Trusted fixture metadata kept by the test operator while the member is
+// offline. No app permissions are saved. A reload must explicitly reauthorize.
+struct Offline {
+    checkpoint: Checkpoint,
+    id: GroupId,
+    fingerprint: Id,
+    me: usize,
+    scope: Scope,
+    actors: [Id; 3],
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Local {
+    identity: Vec<u8>,
+    history: Vec<(usize, Vec<u8>)>,
+}
+
+impl Drop for Local {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.identity.zeroize();
+        for (_, body) in &mut self.history {
+            body.zeroize();
+        }
+    }
+}
+
+impl Offline {
+    fn resume(
+        mut self,
+        pins: &[CredentialWithKey; 3],
+        approved: [bool; 3],
+    ) -> Result<Participant, &'static str> {
+        let (device, group, mut saved): (_, _, Local) = self
+            .checkpoint
+            .restore_with(&self.id, &pins[self.me], &pins.each_ref())
+            .map_err(|_| "inconsistent checkpoint")?;
+        let endpoint = Endpoint::restore(&saved.identity).map_err(|_| "invalid device")?;
+        if endpoint.fingerprint() != self.fingerprint || saved.history.len() > 256 {
+            return Err("unexpected device or history");
+        }
+        let mut client =
+            Participant::new(device, group, self.me, self.scope, self.actors, endpoint);
+        for (grant, active) in client.grants.iter_mut().zip(approved) {
+            grant.active = active;
+        }
+        for (sender, bytes) in &saved.history {
+            client.accept(*sender, bytes)?;
+        }
+        client.history = std::mem::take(&mut saved.history);
+        Ok(client)
+    }
+}
+
+impl Participant {
+    fn new(
+        device: Device,
+        group: MlsGroup,
+        me: usize,
+        scope: Scope,
+        actors: [Id; 3],
+        endpoint: Endpoint,
+    ) -> Self {
+        Self {
+            device,
+            endpoint,
+            group,
+            board: RoomApp::new(scope),
+            grants: actors.map(|actor| Grant {
+                scope,
+                actor,
+                capability: Capability::Write,
+                generation: 1,
+                active: false,
+            }),
+            me,
+            clock: 0,
+            chat: Vec::new(),
+            next: [1; 3],
+            history: Vec::new(),
+        }
+    }
+
+    fn suspend(self) -> Offline {
+        let mut checkpoint = Checkpoint::new();
+        let id = self.group.group_id().clone();
+        let local = Local {
+            identity: std::mem::take(&mut *self.endpoint.export()),
+            history: self.history,
+        };
+        checkpoint
+            .save_with(self.device, self.group, local)
+            .unwrap();
+        Offline {
+            checkpoint,
+            id,
+            fingerprint: self.endpoint.fingerprint(),
+            me: self.me,
+            scope: self.board.scope(),
+            actors: self.grants.map(|g| g.actor),
+        }
+    }
+
+    fn send(&mut self, body: Vec<u8>) -> Vec<u8> {
+        assert!(self.history.len() < 256);
+        self.accept(self.me, &body).unwrap();
+        let wire = self.device.send(&mut self.group, &body);
+        self.history.push((self.me, body));
+        wire
+    }
+
+    fn say(&mut self, text: &str) -> Vec<u8> {
+        assert!(iarsee_room_core::printable(text, 4096));
+        assert!(self.chat.len() < 128);
+        let mut body = b"chat-v1".to_vec();
+        body.extend_from_slice(&self.next[self.me].to_be_bytes());
+        body.extend_from_slice(text.as_bytes());
+        self.send(body)
+    }
+
+    fn paint(&mut self, x: u8, color: u8) -> Vec<u8> {
+        let grant = self.grants[self.me];
+        let event = Event {
+            version: VERSION,
+            scope: self.board.scope(),
+            generation: grant.generation,
+            stamp: Stamp {
+                counter: self.clock + 1,
+                actor: grant.actor,
+            },
+            action: Action::Pixel { x, y: 2, color },
+        };
+        // The MLS application plaintext binds the operation to an instance,
+        // generation and logical time. No sender or grant comes from the wire.
+        let mut payload = b"board-v1".to_vec();
+        payload.extend_from_slice(&event.scope.instance);
+        payload.extend_from_slice(&event.generation.to_be_bytes());
+        payload.extend_from_slice(&event.stamp.counter.to_be_bytes());
+        payload.extend(encode_action(&event.action).unwrap());
+        self.send(payload)
+    }
+
+    fn apply(&mut self, pins: &[CredentialWithKey; 3], wire: &[u8]) -> Result<usize, &'static str> {
+        if self.history.len() >= 256 || wire.len() > LIMIT {
+            return Err("capacity");
+        }
+        let group = &mut self.group;
+        let message = decode(wire).map_err(|_| "invalid MLS frame")?;
+        if message.group_id() != group.group_id()
+            || message.epoch() != group.epoch()
+            || message.content_type() != ContentType::Application
+        {
+            return Err("wrong group, epoch or message type");
+        }
+        let ProtocolMessage::PrivateMessage(message) = message else {
+            return Err("expected a private application message");
+        };
+        let processed = group
+            .process_message(&self.device.provider, message)
+            .map_err(|_| "MLS")?;
+        let sender = pins
+            .iter()
+            .position(|pin| pinned_sender(group, &processed, &[pin]))
+            .ok_or("unknown device")?;
+        let ProcessedMessageContent::ApplicationMessage(msg) = processed.into_content() else {
+            return Err("wrong content");
+        };
+        let bytes = msg.into_bytes();
+        self.accept(sender, &bytes)?;
+        self.history.push((sender, bytes));
+        Ok(sender)
+    }
+
+    fn accept(&mut self, sender: usize, bytes: &[u8]) -> Result<(), &'static str> {
+        let grant = *self.grants.get(sender).ok_or("unknown sender")?;
+        if let Some(body) = bytes.strip_prefix(b"chat-v1") {
+            let (seq, text) = body.split_at_checked(8).ok_or("short chat header")?;
+            if seq != self.next[sender].to_be_bytes() {
+                return Err("chat out of order");
+            }
+            let text = std::str::from_utf8(text).map_err(|_| "invalid UTF-8")?;
+            if !iarsee_room_core::printable(text, 4096) || self.chat.len() >= 128 {
+                return Err("invalid chat or full history");
+            }
+            self.chat.push((sender, text.to_owned()));
+            self.next[sender] += 1;
+            return Ok(());
+        }
+        let body = bytes.strip_prefix(b"board-v1").ok_or("wrong app")?;
+        let (header, operation) = body.split_at_checked(48).ok_or("short header")?;
+        let scope = self.board.scope();
+        if header[..32] != scope.instance {
+            return Err("wrong instance");
+        }
+        let counter = u64::from_be_bytes(header[40..48].try_into().unwrap());
+        let event = Event {
+            version: VERSION,
+            scope,
+            generation: u64::from_be_bytes(header[32..40].try_into().unwrap()),
+            stamp: Stamp {
+                counter,
+                actor: grant.actor,
+            },
+            action: decode_action(operation).map_err(|_| "bad edit")?,
+        };
+        self.board
+            .apply(&event, grant.actor, &grant)
+            .map_err(|_| "permission or edit")?;
+        self.clock = self.clock.max(counter);
+        Ok(())
+    }
+
+    async fn deliver(&mut self, via: &Self, pins: &[CredentialWithKey; 3], wire: &[u8]) -> usize {
+        let incoming = ship(&via.endpoint, &self.endpoint, wire).await;
+        self.apply(pins, &incoming).unwrap()
+    }
+}
+
+fn group() -> ([Participant; 3], [CredentialWithKey; 3]) {
+    let [a, b, c] = ["Alice", "Bob", "Charlie"].map(Device::new);
+    let pins = [
+        a.credential.clone(),
+        b.credential.clone(),
+        c.credential.clone(),
+    ];
+    let (ga, gb, gc) = three_member_group(&a, &b, &c);
+    // Per-instance random pseudonyms assigned by the test host. No MLS
+    // credential or device name is exposed to the app.
+    let random = || {
+        use ring::rand::{SecureRandom, SystemRandom};
+        let mut bytes = [0; 32];
+        SystemRandom::new().fill(&mut bytes).unwrap();
+        bytes
+    };
+    let actors = [random(), random(), random()];
+    let scope = Scope {
+        room: random(),
+        instance: random(),
+        package: Package::PixelBoard,
+    };
+    let members = [(0, a, ga), (1, b, gb), (2, c, gc)].map(|(i, device, group)| {
+        Participant::new(
+            device,
+            group,
+            i,
+            scope,
+            actors,
+            Endpoint::generate().unwrap(),
+        )
+    });
+    (members, pins)
+}
+
+#[tokio::test]
+async fn workspace_survives_alternating_disconnects_and_exports_only_the_layout() {
+    let mut workspace = Workspace::create(
+        WorkspaceId::new([1; 16]).unwrap(),
+        &BundledTemplate::CreativeStudio.template(),
+    );
+    let ([mut alice, mut bob, mut charlie], pins) = group();
+    for client in [&mut alice, &mut bob, &mut charlie] {
+        for grant in &mut client.grants {
+            grant.active = true;
+        }
+    }
+    let hello = alice.say("Let's draw a sunrise.");
+    bob.deliver(&alice, &pins, &hello).await;
+    charlie.deliver(&alice, &pins, &hello).await;
+    let reply = bob.say("I'll paint the hills.");
+    alice.deliver(&bob, &pins, &reply).await;
+    charlie.deliver(&bob, &pins, &reply).await;
+    let c_reply = charlie.say("I'll add the sky.");
+    bob.deliver(&charlie, &pins, &c_reply).await;
+    alice.deliver(&charlie, &pins, &c_reply).await;
+    let a = alice.paint(0, 1);
+    assert_eq!(bob.deliver(&alice, &pins, &a).await, 0);
+    assert_eq!(charlie.deliver(&alice, &pins, &a).await, 0);
+    let b = bob.paint(1, 2);
+    assert_eq!(alice.deliver(&bob, &pins, &b).await, 1);
+    assert_eq!(charlie.deliver(&bob, &pins, &b).await, 1);
+    let c = charlie.paint(2, 3);
+    assert_eq!(alice.deliver(&charlie, &pins, &c).await, 2);
+    assert_eq!(bob.deliver(&charlie, &pins, &c).await, 2);
+    let saved_bob = bob.suspend();
+    let while_away = alice.say("Try a warmer color.");
+    charlie.deliver(&alice, &pins, &while_away).await;
+    let delayed_a = alice.paint(3, 4);
+    let delayed_c = charlie.paint(3, 5);
+    charlie.deliver(&alice, &pins, &delayed_a).await;
+    alice.deliver(&charlie, &pins, &delayed_c).await;
+    let saved_alice = alice.suspend();
+    let solo = charlie.paint(4, 6);
+    let mut bob = saved_bob.resume(&pins, [true; 3]).unwrap();
+    // Bob can obtain Alice's original ciphertext from Charlie while she is
+    // absent, and still authenticate Alice as the sender.
+    assert_eq!(bob.deliver(&charlie, &pins, &while_away).await, 0);
+    assert_eq!(bob.deliver(&charlie, &pins, &delayed_a).await, 0);
+    bob.deliver(&charlie, &pins, &delayed_c).await;
+    bob.deliver(&charlie, &pins, &solo).await;
+    let late_b = bob.paint(5, 7);
+    charlie.deliver(&bob, &pins, &late_b).await;
+    let late_chat = bob.say("The hills are done.");
+    charlie.deliver(&bob, &pins, &late_chat).await;
+    let late_c = charlie.paint(6, 8);
+    bob.deliver(&charlie, &pins, &late_c).await;
+    let mut alice = saved_alice.resume(&pins, [true; 3]).unwrap();
+    alice.deliver(&charlie, &pins, &solo).await;
+    assert_eq!(alice.deliver(&charlie, &pins, &late_b).await, 1);
+    assert_eq!(alice.deliver(&charlie, &pins, &late_chat).await, 1);
+    alice.deliver(&charlie, &pins, &late_c).await;
+    assert!(alice.apply(&pins, &late_chat).is_err());
+    assert_eq!(alice.chat.len(), 5);
+    assert_eq!(alice.chat, bob.chat);
+    assert_eq!(bob.chat, charlie.chat);
+    assert_eq!(alice.board, bob.board);
+    assert_eq!(bob.board, charlie.board);
+    assert!(matches!(alice.board.pixel(3, 2), Some(4 | 5)));
+    assert_eq!(alice.board.pixel(6, 2), Some(8));
+
+    let board = workspace.pixel_board_mut().unwrap();
+    for y in 0..16 {
+        for x in 0..16 {
+            board
+                .paint(x, y, alice.board.pixel(x as u8, y as u8).unwrap())
+                .unwrap();
+        }
+    }
+    let portable = workspace.manifest().template().export_json().unwrap();
+    assert_eq!(
+        portable,
+        BundledTemplate::CreativeStudio
+            .template()
+            .export_json()
+            .unwrap()
+    );
+    let imported = Template::import_json(&portable).unwrap();
+    let fresh = Workspace::create(WorkspaceId::new([2; 16]).unwrap(), &imported);
+    assert_ne!(workspace.manifest().id(), fresh.manifest().id());
+    assert_eq!(fresh.pixel_board().unwrap().pixel(6, 2), Some(0));
+    assert_eq!(workspace.pixel_board().unwrap().pixel(6, 2), Some(8));
+}
+
+#[test]
+fn restart_never_restores_app_grants() {
+    let ([mut alice, _, _], pins) = group();
+    alice.grants[0].active = true;
+    alice.paint(1, 3);
+    assert!(matches!(
+        alice.suspend().resume(&pins, [false; 3]),
+        Err("permission or edit")
+    ));
+}
+
+#[test]
+fn deferred_edits_require_current_consent_even_after_reapproval() {
+    let ([mut alice, mut bob, _], pins) = group();
+    alice.grants[0].active = true;
+    let first = alice.paint(1, 2);
+    let second = alice.paint(1, 3);
+    assert_eq!(bob.apply(&pins, &first), Err("permission or edit"));
+    bob.grants[0].active = true;
+    bob.grants[0].generation = 2;
+    assert_eq!(bob.apply(&pins, &second), Err("permission or edit"));
+    assert_eq!(bob.board.pixel(1, 2), Some(0));
+}

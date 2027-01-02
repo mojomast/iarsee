@@ -1,12 +1,14 @@
 //! Native fixture: preverified device pins and a single trusted sequencer.
 //! Only serialized Commits with inline membership changes are logged for replay.
-//! There is no application history replay, durable delivery, rollback protection,
-//! transport, group role policy, or procedure for replacing a verified pin.
+//! The journey test adds loopback transport and scripted application replay.
+//! No durable delivery, rollback protection, role policy or pin replacement.
 //! A bad Commit selected by the sequencer would stall this fixture; it does not
 //! model consensus, a malicious relay, or recovery from invalid selections.
 
 #![cfg(not(target_family = "wasm"))]
 
+#[path = "group/journey.rs"]
+mod journey;
 #[path = "group/restart.rs"]
 mod restart;
 

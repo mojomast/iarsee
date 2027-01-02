@@ -12,6 +12,11 @@ openmls_basic_credential = "=0.7.0"
 openmls_rust_crypto = "=0.7.0"
 
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+iarsee-direct = { path = "../../crates/direct" }
+iarsee-room-apps = { path = "../../crates/room-apps" }
+iarsee-room-core = { path = "../../crates/room-core" }
+iarsee-workspaces = { path = "../../crates/workspaces" }
+tokio = { version = "1", features = ["rt", "macros", "io-util", "time"] }
 iarsee-private-store = { path = "../../crates/private-store" }
 ring = "0.17"
 serde = { version = "1", features = ["derive"] }

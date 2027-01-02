@@ -18,6 +18,7 @@ REQUIRED = (
     "crates/workspaces",
     "crates/delivery",
     "experiments/mls",
+    "experiments/mailbox",
     "sdk",
 )
 

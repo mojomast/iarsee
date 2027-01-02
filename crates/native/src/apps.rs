@@ -27,6 +27,13 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    /// Ephemeral identity for binding a local view to this exact bilateral
+    /// sharing instance. Recheck against the latest snapshot on each render.
+    /// This identifier grants no permission to read or edit an app.
+    pub fn instance_id(&self, panel: Panel) -> Option<[u8; 16]> {
+        self.instances[panel as usize]
+    }
+
     pub(super) fn current(&self, gate: &Gate) -> bool {
         self.confirmed
             .iter()
@@ -55,7 +62,7 @@ impl ChecklistSlots {
     }
 
     pub(super) fn observe(&mut self, snapshot: &Snapshot) {
-        let instance = snapshot.instances[Panel::List as usize];
+        let instance = snapshot.instance_id(Panel::List);
         if instance != self.instance {
             self.reserved = 0;
             self.instance = instance;

@@ -29,11 +29,12 @@ use RecoveryError::*;
 // Keep provider entries opaque; the format is specific to this dependency lock.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Snapshot<T> {
+struct Snapshot<T, S = ()> {
     version: u8,
     group_id: Vec<u8>,
     cursor: u64,
     entries: T,
+    workspace: S,
 }
 
 type Records = Vec<(Vec<u8>, Vec<u8>)>;
@@ -63,6 +64,17 @@ impl Checkpoint {
     }
 
     pub(super) fn save(&mut self, device: Device, group: MlsGroup) -> Result<(), RecoveryError> {
+        self.save_with(device, group, ())
+    }
+
+    // Bind application history and transport identity to the same atomic
+    // snapshot and one-use freshness check as the OpenMLS provider.
+    pub(super) fn save_with<S: Serialize>(
+        &mut self,
+        device: Device,
+        group: MlsGroup,
+        workspace: S,
+    ) -> Result<(), RecoveryError> {
         if self.witness.is_some() {
             return Err(FreshnessMismatch);
         }
@@ -71,10 +83,11 @@ impl Checkpoint {
         device.signer.store(storage).map_err(|_| InvalidSnapshot)?;
         let values = storage.values.read().map_err(|_| InvalidSnapshot)?;
         let snapshot = Snapshot {
-            version: 1,
+            version: 2,
             group_id: group.group_id().as_slice().to_vec(),
             cursor: group.epoch().as_u64(),
             entries: values.iter().collect::<Vec<_>>(),
+            workspace,
         };
         let mut bytes = Zeroizing::new(Vec::new());
         serde_json::to_writer(&mut *bytes, &snapshot).map_err(|_| InvalidSnapshot)?;
@@ -97,6 +110,16 @@ impl Checkpoint {
         own: &CredentialWithKey,
         pins: &[&CredentialWithKey],
     ) -> Result<(Device, MlsGroup), RecoveryError> {
+        self.restore_with(expected_group, own, pins)
+            .map(|(device, group, ())| (device, group))
+    }
+
+    pub(super) fn restore_with<S: serde::de::DeserializeOwned>(
+        &mut self,
+        expected_group: &GroupId,
+        own: &CredentialWithKey,
+        pins: &[&CredentialWithKey],
+    ) -> Result<(Device, MlsGroup, S), RecoveryError> {
         let witness = self.witness.take().ok_or(MissingWitness)?;
         let store = Store::open_existing(&self.path(), *self.key).map_err(|_| StoreFailed)?;
         let (revision, bytes) = store
@@ -108,9 +131,9 @@ impl Checkpoint {
         {
             return Err(FreshnessMismatch);
         }
-        let snapshot: Snapshot<Records> =
+        let snapshot: Snapshot<Records, S> =
             serde_json::from_slice(&bytes).map_err(|_| InvalidSnapshot)?;
-        if snapshot.version != 1 {
+        if snapshot.version != 2 {
             return Err(InvalidSnapshot);
         }
         if snapshot.group_id != expected_group.as_slice() {
@@ -157,6 +180,7 @@ impl Checkpoint {
                 credential: own.clone(),
             },
             group,
+            snapshot.workspace,
         ))
     }
 }
