@@ -249,6 +249,62 @@ impl Service {
 }
 
 #[tokio::test]
+async fn embedded_operator_checks_registration_before_queue_access_and_resumes_cli_storage() {
+    use crate::{Operator, Role, client::Client};
+    let sender = Endpoint::new("sender");
+    let recipient = Endpoint::new("recipient");
+    let service = Service::init(&sender, &recipient);
+    let dir = service.dir.path();
+    let config: &[u8; 32] = service.keys[..32].try_into().unwrap();
+    let queue: &[u8; 32] = service.keys[32..].try_into().unwrap();
+    let reviewed = route(&sender, &recipient);
+    let open = |card: &str, registration: &[u8]| {
+        Operator::open_existing(dir, config, queue, card, registration)
+    };
+    let revision = || {
+        iarsee_private_store::Store::open_existing(&dir.join("mailbox.sqlite"), *queue)
+            .unwrap()
+            .read()
+            .unwrap()
+            .unwrap()
+            .0
+    };
+    let before = revision();
+    assert!(open(&sender.direct.card(), &reviewed).is_err());
+    assert!(open(&service.card, &route(&recipient, &sender)).is_err());
+    assert!(open(&service.card, &route(&sender, &Endpoint::new("recipient"))).is_err());
+    assert!(Operator::open_existing(dir, config, config, &service.card, &reviewed).is_err());
+    assert_eq!(revision(), before);
+    let mut operator = open(&service.card, &reviewed).unwrap();
+    let client = Client::new(&recipient.direct, &service.card).unwrap();
+    let cancelled = operator.listen(Role::Recipient).await.unwrap().invitation();
+    assert!(client.peek(&cancelled).await.is_err());
+    let wire = sender.seal(&recipient, b"survives operator restart");
+    let listener = operator.listen(Role::Sender).await.unwrap();
+    let invite = listener.invitation();
+    let (served, sent) = tokio::join!(
+        listener.serve(),
+        call(
+            &sender.direct,
+            &service.card,
+            &invite,
+            Request::Put(wire.clone())
+        )
+    );
+    served.unwrap();
+    assert!(matches!(sent, Ok(Reply::Stored)));
+    drop(operator);
+    service.check_health(1, wire.size());
+    let mut resumed = open(&service.card, &reviewed).unwrap();
+    let listener = resumed.listen(Role::Recipient).await.unwrap();
+    let invite = listener.invitation();
+    let (served, head) = tokio::join!(listener.serve(), client.peek(&invite));
+    served.unwrap();
+    assert_eq!(head.unwrap().unwrap().id(), wire.id);
+    assert_eq!(resumed.health().unwrap().pending, 1);
+}
+
+#[tokio::test]
 async fn client_checks_pins_before_connecting_and_peek_preserves_the_head() {
     use crate::client::{Client, Health};
 

@@ -24,9 +24,9 @@ For a disposable demonstration run `cargo test --locked --offline -j1
 3. Run `mailbox init DIRECTORY` once. Immediately after the keys, send a
    bounded JSON object with `version` set to `1` and two objects, `sender`
    and `recipient`. Each contains `card` (a string) and `pin` (the serialized
-    MLS `Pin`). `irc_mailbox::registration` builds this bounded JSON from
-    the two independently verified card/pin pairs. It supplies no keys and
-    performs no identity verification. Close stdin. Initialization stores the generated service TLS
+   MLS `Pin`). `irc_mailbox::registration` builds this bounded JSON from
+   the two independently verified card/pin pairs. It supplies no keys and
+   performs no identity verification. Close stdin. Initialization stores the generated service TLS
    identity and route in encrypted `config.sqlite` and creates a separately
    encrypted queue in `mailbox.sqlite`. Capture the service public card from
    a private stdout pipe. Give both clients a verified copy to pin.
@@ -50,6 +50,21 @@ one request and exits. Start a fresh process for each step or retry.
 `mailbox health DIRECTORY` reports only the pending count and total wire
 bytes. It applies expiry using the system clock, even after downtime. Items
 expire after 300 seconds. An empty queue alone cannot confirm delivery.
+
+## Embedded operator
+
+Run `Operator` on a dedicated worker with a private directory and independent
+configuration and queue keys. `Operator::provision` creates the same stores
+as the CLI and returns the public service card. Retain the reviewed route and
+card separately. `Operator::open_existing` compares both before applying expiry
+or opening the queue. An identity mismatch requires fresh verification.
+
+Opening or checking `health` starts no network activity. After local approval,
+`listen(Role::Sender)` or `listen(Role::Recipient)` creates one loopback
+invitation for the registered device. Pass it privately and call `serve` once.
+Dropping the unused listener cancels it. After dispatch an interrupted reply
+may still mean the request committed. Check the queue and the client's durable
+receipt before retrying. There is no background listener or automatic retry.
 
 ## Limits and recovery
 
