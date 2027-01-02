@@ -43,4 +43,6 @@ fn main() {
 }
 
 #[cfg(test)]
+mod operations;
+#[cfg(test)]
 mod tests;
