@@ -133,10 +133,77 @@ fn reviewed_remix_checks_all_claims_and_preserves_arbitrary_control_ids() {
 }
 
 #[test]
+fn history_is_bounded_and_never_reverts_to_the_source() {
+    let mut editor = Editor::reviewed_remix(&bundled_project(), "Me", |_| Ok(true)).unwrap();
+    let initial = editor.project().clone();
+    assert!(editor.undo().is_err());
+    editor.offer_cc0();
+    editor.undo().unwrap();
+    assert_eq!(editor.project(), &initial);
+    editor.redo().unwrap();
+    assert_eq!(editor.project().lineage[1].license, "CC0-1.0");
+    editor.undo().unwrap();
+    for index in 0..=MAX_HISTORY {
+        editor.set_label("hello", &index.to_string()).unwrap();
+    }
+    assert!(editor.redo().is_err());
+    for _ in 0..MAX_HISTORY {
+        editor.undo().unwrap();
+    }
+    assert!(editor.undo().is_err());
+    assert_eq!(editor.project().controls[0].label(), "0");
+    assert_eq!(editor.project().lineage, initial.lineage);
+    assert_eq!(editor.project().parent, initial.parent);
+    for _ in 0..MAX_HISTORY {
+        editor.redo().unwrap();
+    }
+    assert!(editor.redo().is_err());
+    assert_eq!(
+        editor.project().controls[0].label(),
+        MAX_HISTORY.to_string()
+    );
+}
+
+#[test]
+fn builder_validates_structure_and_preserves_redo_until_a_real_edit() {
+    let mut editor = Editor::reviewed_remix(&bundled_project(), "Me", |_| Ok(true)).unwrap();
+    editor.remove_control("hello").unwrap();
+    editor.remove_control("counter").unwrap();
+    assert!(editor.remove_control("poll").is_err());
+    editor.undo().unwrap();
+    let before = editor.project().clone();
+    assert!(editor.move_control("counter", 0).is_err());
+    assert!(editor.move_control("poll", usize::MAX).is_err());
+    assert!(editor.add_control(before.controls[0].clone()).is_err());
+    assert!(editor
+        .set_label("counter", &"x".repeat(MAX_TEXT + 1))
+        .is_err());
+    editor.move_control("counter", 1).unwrap();
+    assert_eq!(editor.project(), &before);
+    editor.redo().unwrap();
+    assert_eq!(editor.project().controls.len(), 1);
+    editor.undo().unwrap();
+    editor.move_control("counter", 2).unwrap();
+    assert!(editor.redo().is_err());
+    let text = |index| Control::Text {
+        id: format!("name{index}"),
+        label: "x".repeat(MAX_TEXT),
+    };
+    for index in 2..MAX_CONTROLS {
+        editor.add_control(text(index)).unwrap();
+    }
+    assert!(editor.add_control(text(MAX_CONTROLS)).is_err());
+    assert_eq!(editor.project().controls.len(), MAX_CONTROLS);
+}
+
+#[test]
 fn rejects_untrusted_or_unbounded_data() {
     let p = bundled_project();
     let mut json = serde_json::to_value(&p).unwrap();
     json["executable"] = "malicious".into();
+    assert!(decode(&serde_json::to_vec(&json).unwrap()).is_err());
+    json = serde_json::to_value(&p).unwrap();
+    json["capabilities"] = serde_json::json!(["network"]);
     assert!(decode(&serde_json::to_vec(&json).unwrap()).is_err());
     json = serde_json::to_value(&p).unwrap();
     json["controls"][0]["kind"] = "script".into();

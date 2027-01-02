@@ -8,6 +8,54 @@ license `CC0-1.0`, and source identifier
 `bundled:community-poll-v1`. These are metadata claims, not verified evidence of
 authorship, license grant, or publisher identity.
 
+## Build a local application
+
+From this directory, start a builder session with a new filename:
+
+```text
+cargo run --offline --locked -j1 -- build club.json
+```
+
+Review the bundled starter and type `yes` if you accept its terms for your
+remix. The builder shows the initial layout and redraws it after every
+successful change, including `undo` and `redo`. It shows each counter at zero,
+its step, and the unselected choices for each poll. **Requested capabilities:
+none** applies to all supported controls. The schema rejects capability fields
+and scripts. This preview starts no simulation and reads no external data.
+
+Try these commands at `Studio>`:
+
+| Command | What to enter next or expect |
+| --- | --- |
+| `remove poll` | The starter poll disappears. |
+| `add text note` | Enter `Bring a book`. |
+| `add counter seats` | Enter `Seats`. The initial step is 1. |
+| `step seats` | Enter `2`. |
+| `add poll day` | Enter `Meeting day?`, then `Mon \| Thu`. |
+| `move day 1` | The poll moves to the top. |
+| `undo` then `redo` | Watch the poll return to the bottom and then the top. |
+| `save` | Review attribution, layout and filename. Type `yes` to create `club.json` and exit. |
+
+`quit` discards the draft. Declining a save keeps the editor open. Saving
+never replaces an existing file. `studio` is an alias for `build`, and `export`
+is an alias for `save`. The same builder opens after a successful `edit`
+review. Only the current project is saved. The last 32 changes stay in memory
+during editing, including changes to the new contribution's license claim.
+A new change clears redo; invalid or identical edits preserve it. Undo cannot
+cross the start of the remix or change the source attribution.
+
+Use 1–12 controls with unique IDs of 1–48 ASCII letters, digits, hyphens or
+underscores. Titles, labels and individual options allow up to 160 UTF-8 bytes.
+Polls need 2–8 distinct options. Positions start at 1. The project must fit
+32 KiB. Each input line is limited to 1,024 bytes including its line ending;
+oversized lines, invalid UTF-8 or EOF stop editing without saving.
+
+Run the automated journey with visible previews:
+
+```text
+cargo test --offline --locked -j1 --test cli live_builder_walkthrough -- --nocapture
+```
+
 ## Offline remix and recipient journey
 
 From this directory with Rust and cached dependencies, run a self-contained
@@ -85,8 +133,8 @@ Pop-Location
 Use another new directory if `target/recipient` already exists. The recipient
 sees the validated package and its **unverified** claims
 before being asked to type `yes` for a fresh local synthetic run; any other
-answer declines. Nothing runs merely from review. `inspect`, `studio`, `edit` and `receive`
-accept only simple `.json` filenames in their current directory, never paths.
+answer declines. Nothing runs merely from review. `inspect`, `build`, `studio`,
+`edit` and `receive` accept only simple `.json` filenames in their current directory.
 Export writes and syncs a same-directory temporary file, then publishes it with
 a no-overwrite hard link. A write or link failure cannot expose a partial
 destination; unsupported filesystems fail closed. Temporary cleanup failures are

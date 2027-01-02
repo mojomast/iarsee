@@ -145,22 +145,40 @@ fn inspect(project: &Project) {
         show_claim(claim);
     }
     println!("Static preview:");
-    for control in &project.controls {
+    render_controls(project);
+    println!("Inert data. No code, grants, network access or session state imported.");
+    println!("Verify source and license terms independently before reuse.");
+}
+
+// Render the initial widget state directly from validated declarations. The
+// schema has no external capabilities; a package cannot supply this notice.
+fn render_controls(project: &Project) {
+    println!("Requested capabilities: none (local controls only)");
+    for (index, control) in project.controls.iter().enumerate() {
+        print!("  {}. ", index + 1);
         match control {
-            Control::Text { id, label } => println!("  Text [{id}] {label:?}"),
+            Control::Text { id, label } => println!("Text [{id}] {label:?}"),
             Control::Counter { id, label, step } => {
-                println!("  Counter [{id}] {label:?} | starts at 0, step +{step}")
+                println!("Counter [{id}] {label:?} | 0 [step +{step}]")
             }
             Control::Poll { id, label, options } => {
-                println!("  Poll [{id}] {label:?} | one choice per participant");
+                println!("Poll [{id}] {label:?} | one choice per participant");
                 for (index, option) in options.iter().enumerate() {
-                    println!("    {}. {option:?}", index + 1);
+                    println!("     ( ) {}. {option:?} | 0 votes", index + 1);
                 }
             }
         }
     }
-    println!("Inert data. No code, grants, network access or session state imported.");
-    println!("Verify source and license terms independently before reuse.");
+}
+
+fn live_preview(project: &Project) {
+    println!(
+        "Live preview: {:?} ({}) | contribution license: {:?}",
+        project.title,
+        project.accent,
+        project.lineage.last().unwrap().license
+    );
+    render_controls(project);
 }
 
 fn starter() -> Result<Option<Editor>, String> {
@@ -192,12 +210,21 @@ fn edit_package(input: &str, name: &str) -> Result<(), String> {
     edit(editor, name)
 }
 
+fn poll_options() -> Result<Vec<String>, String> {
+    let input = prompt("Options (2-8 separated by |): ")?;
+    Ok(input.split('|').map(|s| s.trim().to_string()).collect())
+}
+
 fn edit(mut editor: Editor, name: &str) -> Result<(), String> {
     println!(
         "New project id: {}; attribution author claim: Local creator.",
         editor.project().id
     );
-    println!("Commands: inspect, appearance, label <id>, step <id>, title [id], options [id], preview, demo, license, export, quit.");
+    println!("Build: add text|counter|poll <id>, remove <id>, move <id> <position>");
+    println!("Edit: appearance, label <id>, step <id>, title [id], options [id], license");
+    println!("Review: undo, redo, inspect, preview, demo, save (new file: {name}), quit");
+    println!("Saved fields are plain text. Keep private information out of the project.");
+    live_preview(editor.project());
     loop {
         let line = prompt("Studio> ")?;
         let words: Vec<_> = line.split_whitespace().collect();
@@ -206,6 +233,27 @@ fn edit(mut editor: Editor, name: &str) -> Result<(), String> {
                 inspect(editor.project());
                 continue;
             }
+            ["undo"] => editor.undo(),
+            ["redo"] => editor.redo(),
+            ["add", "text", id] => editor.add_control(Control::Text {
+                id: id.to_string(),
+                label: prompt("Text: ")?,
+            }),
+            ["add", "counter", id] => editor.add_control(Control::Counter {
+                id: id.to_string(),
+                label: prompt("Counter label (initial step +1): ")?,
+                step: 1,
+            }),
+            ["add", "poll", id] => editor.add_control(Control::Poll {
+                id: id.to_string(),
+                label: prompt("Poll title: ")?,
+                options: poll_options()?,
+            }),
+            ["remove", id] => editor.remove_control(id),
+            ["move", id, position] => match position.parse() {
+                Ok(position) => editor.move_control(id, position),
+                Err(_) => Err("expected a numbered position".into()),
+            },
             ["appearance"] => {
                 let title = prompt("Application title: ")?;
                 let accent = prompt("Accent (#RRGGBB): ")?;
@@ -221,19 +269,16 @@ fn edit(mut editor: Editor, name: &str) -> Result<(), String> {
                 editor.set_poll_title(words.get(1).unwrap_or(&"poll"), &title)
             }
             ["options"] | ["options", _] => {
-                println!("Enter 2-8 options separated by | (no | inside an option).");
-                let input = prompt("Options: ")?;
-                let options = input.split('|').map(|s| s.trim().to_string()).collect();
-                editor.set_poll_options(words.get(1).unwrap_or(&"poll"), options)
+                editor.set_poll_options(words.get(1).unwrap_or(&"poll"), poll_options()?)
             }
             ["license"] => {
                 println!("Only offer your own contribution under CC0 if you have the rights and understand the terms. This permits further remixing.");
-                if prompt("Type CC0-1.0 to set the claim, anything else to cancel: ")? == "CC0-1.0"
+                if prompt("Type CC0-1.0 to set the claim, anything else to cancel: ")? != "CC0-1.0"
                 {
-                    editor.offer_cc0();
-                    println!("New contribution marked CC0-1.0.");
+                    continue;
                 }
-                continue;
+                editor.offer_cc0();
+                Ok(())
             }
             ["preview"] => {
                 show_view("Clean isolated preview", &editor.preview()?);
@@ -247,16 +292,17 @@ fn edit(mut editor: Editor, name: &str) -> Result<(), String> {
                 }
                 continue;
             }
-            ["export"] => {
+            ["save"] | ["export"] => {
                 inspect(editor.project());
-                if consent("Export inert data as a new file in the current directory? Type yes: ")?
-                {
+                if consent(&format!(
+                    "Write new project {name} without overwriting? Type yes: "
+                ))? {
                     let data = export(editor.project())?;
                     publish(Path::new(name), &data)?;
-                    println!("Inert package exported. Preview and demo state were not included.");
+                    println!("Saved {name}. History and simulation state were excluded.");
                     return Ok(());
                 }
-                println!("Export cancelled.");
+                println!("Save cancelled.");
                 continue;
             }
             ["quit"] => {
@@ -269,7 +315,7 @@ fn edit(mut editor: Editor, name: &str) -> Result<(), String> {
             }
         };
         match result {
-            Ok(()) => println!("Project updated."),
+            Ok(()) => live_preview(editor.project()),
             Err(e) => println!("Not changed: {e}"),
         }
     }
@@ -304,7 +350,7 @@ fn read_package(path: &str) -> Result<Project, String> {
 fn run() -> Result<(), String> {
     let args: Vec<_> = env::args().skip(1).collect();
     match args.as_slice() {
-        [command, name] if command == "studio" => {
+        [command, name] if command == "build" || command == "studio" => {
             safe_filename(name)?;
             if let Some(editor) = starter()? {
                 edit(editor, name)?;
@@ -341,7 +387,7 @@ fn run() -> Result<(), String> {
         [command, path] if command == "review" => inspect(&read_package(path)?),
         [command, path] if command == "run" => interactive_receive(path)?,
         _ => {
-            return Err("usage: iarsee-studio inspect [file.json] | studio <new.json> | edit <source.json> <new.json> | receive <file.json> | remix <new-file> | review <file> | run <file>".into())
+            return Err("usage: iarsee-studio inspect [file.json] | build <new.json> | studio <new.json> | edit <source.json> <new.json> | receive <file.json> | remix <new-file> | review <file> | run <file>".into())
         }
     }
     Ok(())

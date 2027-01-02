@@ -74,6 +74,75 @@ fn edit_preview_demo_export_and_recipient_review() {
 }
 
 #[test]
+fn live_builder_walkthrough() {
+    let dir = directory();
+    let result = cli(
+        &dir,
+        &["build", "club.json"],
+        "yes\nappearance\nReading club\n#334455\nremove poll\nadd text note\nBring a book\n\
+         add counter seats\nSeats\nstep seats\n2\nadd poll day\nMeeting day?\nMon | Thu\n\
+         move day 1\nundo\nstep seats\n101\nredo\nsave\nyes\n",
+    );
+    assert!(result.status.success(), "{result:?}");
+    let text = output(&result);
+    println!("{text}");
+    let previews: Vec<_> = text
+        .split("Live preview: ")
+        .skip(1)
+        .map(|s| s.split_once("Studio> ").unwrap().0)
+        .collect();
+    assert_eq!(previews.len(), 10);
+    assert!(previews
+        .iter()
+        .all(|p| p.contains("Requested capabilities: none")));
+    assert!(previews[0].contains("Community poll"));
+    assert!(previews[1].starts_with("\"Reading club\" (#334455)"));
+    assert!(!previews[2].contains("Poll [poll]"));
+    assert!(previews[3].contains("3. Text [note] \"Bring a book\""));
+    assert!(previews[4].contains("4. Counter [seats] \"Seats\" | 0 [step +1]"));
+    assert!(previews[5].contains("0 [step +2]"));
+    assert!(previews[6].contains("5. Poll [day] \"Meeting day?\""));
+    assert!(previews[6].contains("( ) 2. \"Thu\" | 0 votes"));
+    assert!(previews[7].contains("1. Poll [day]"));
+    assert_eq!(previews[8], previews[6]);
+    assert!(text.contains("Not changed: invalid counter step"));
+    assert_eq!(previews[9], previews[7]);
+    assert!(!text.contains("Local synthetic run:"));
+    assert!(text.contains("Write new project club.json without overwriting?"));
+    let bytes = fs::read(dir.join("club.json")).unwrap();
+    let project = iarsee_studio::decode(&bytes).unwrap();
+    assert_eq!(
+        project.lineage[0],
+        iarsee_studio::bundled_project().lineage[0]
+    );
+    assert_eq!(project.lineage[1].project, project.id);
+    let view = iarsee_studio::Session::new(&project).unwrap().view();
+    assert_eq!(view.controls[0].id, "day");
+    assert_eq!(view.controls[0].value, "Mon: 0, Thu: 0");
+    assert!(!String::from_utf8(bytes).unwrap().contains("Choose a topic"));
+    assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
+}
+
+#[test]
+fn build_requires_explicit_new_file_and_bounded_input() {
+    let dir = directory();
+    let args = ["build", "new.json"];
+    let cancelled = cli(&dir, &args, "yes\nremove poll\nsave\nno\nquit\n");
+    assert!(cancelled.status.success());
+    assert!(output(&cancelled).contains("Save cancelled."));
+    assert!(!cli(&dir, &args, "yes\nsave\n").status.success());
+    let long = format!("yes\nlabel hello\n{}\nsave\nyes\n", "x".repeat(1025));
+    let rejected = cli(&dir, &args, &long);
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("input line too long"));
+    assert!(!cli(&dir, &["build", "../new.json"], "").status.success());
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+    fs::write(dir.join("new.json"), b"original").unwrap();
+    assert!(!cli(&dir, &args, "yes\nsave\nyes\n").status.success());
+    assert_eq!(fs::read(dir.join("new.json")).unwrap(), b"original");
+}
+
+#[test]
 fn offline_remix_walkthrough() {
     let creator = directory();
     let recipient = directory();

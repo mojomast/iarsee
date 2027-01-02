@@ -1,6 +1,6 @@
 //! Bounded, inert project descriptions and an offline synthetic simulator.
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 #[cfg(test)]
 mod tests;
@@ -9,6 +9,7 @@ pub const MAX_PACKAGE_BYTES: usize = 32 * 1024;
 const MAX_TEXT: usize = 160;
 const MAX_CONTROLS: usize = 12;
 const MAX_LINEAGE: usize = 16;
+const MAX_HISTORY: usize = 32;
 const MAX_ACTIONS: usize = 100;
 const MAX_COUNT: i32 = 10_000;
 
@@ -211,6 +212,8 @@ pub fn new_identity() -> Result<String, String> {
 /// Each editing session creates a new project and preserves all source claims.
 pub struct Editor {
     project: Project,
+    undo: VecDeque<Project>,
+    redo: Vec<Project>,
 }
 impl Editor {
     pub fn remix(
@@ -272,17 +275,76 @@ impl Editor {
         project.id = new_id;
         project.revision = 1;
         export(&project)?;
-        Ok(Self { project })
+        Ok(Self {
+            project,
+            undo: VecDeque::new(),
+            redo: Vec::new(),
+        })
     }
     /// Only the new contribution can be offered for further remixing.
     pub fn offer_cc0(&mut self) {
-        self.project.lineage.last_mut().unwrap().license = "CC0-1.0".into();
+        let mut next = self.project.clone();
+        // Replacing "Unspecified" with this shorter claim always fits.
+        next.lineage.last_mut().unwrap().license = "CC0-1.0".into();
+        self.record(next);
+    }
+    // History holds validated snapshots of this fork only, never the source
+    // project or a preview Session. Failed edits and no-ops preserve redo.
+    fn record(&mut self, next: Project) {
+        if next == self.project {
+            return;
+        }
+        self.redo.clear();
+        if self.undo.len() == MAX_HISTORY {
+            self.undo.pop_front();
+        }
+        self.undo
+            .push_back(std::mem::replace(&mut self.project, next));
+    }
+    pub fn undo(&mut self) -> Result<(), String> {
+        let previous = self.undo.pop_back().ok_or("nothing to undo")?;
+        self.redo
+            .push(std::mem::replace(&mut self.project, previous));
+        Ok(())
+    }
+    pub fn redo(&mut self) -> Result<(), String> {
+        let next = self.redo.pop().ok_or("nothing to redo")?;
+        self.undo
+            .push_back(std::mem::replace(&mut self.project, next));
+        Ok(())
     }
     fn commit(&mut self, next: Project) -> Result<(), String> {
         // A compact input near the size limit may not fit the exported format.
         export(&next)?;
-        self.project = next;
+        self.record(next);
         Ok(())
+    }
+    pub fn add_control(&mut self, control: Control) -> Result<(), String> {
+        let mut next = self.project.clone();
+        next.controls.push(control);
+        self.commit(next)
+    }
+    fn control_index(&self, id: &str) -> Result<usize, String> {
+        self.project
+            .controls
+            .iter()
+            .position(|c| c.id() == id)
+            .ok_or_else(|| "control not found".into())
+    }
+    pub fn remove_control(&mut self, id: &str) -> Result<(), String> {
+        let mut next = self.project.clone();
+        next.controls.remove(self.control_index(id)?);
+        self.commit(next)
+    }
+    /// Positions in the rendered project start at 1.
+    pub fn move_control(&mut self, id: &str, position: usize) -> Result<(), String> {
+        if !(1..=self.project.controls.len()).contains(&position) {
+            return Err("position outside project".into());
+        }
+        let mut next = self.project.clone();
+        let control = next.controls.remove(self.control_index(id)?);
+        next.controls.insert(position - 1, control);
+        self.commit(next)
     }
     pub fn set_appearance(&mut self, title: &str, accent: &str) -> Result<(), String> {
         let mut next = self.project.clone();
