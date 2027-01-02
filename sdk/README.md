@@ -199,14 +199,20 @@ this is an open vote.
 
 Only a connected writer can publish a `snapshot`. `producer()`, `generation()`
 and `revision()` describe the source of this in-memory copy. The host must
-authenticate its contents and position in the same log. For deferred delivery
-call `recover_checked(&snapshot, authenticated_producer, producer_grant, local_grant)`
-with fresh, independent host lookups under the same lock as revocation.
-Changing the recipient's grant closes the handle. The checkpoint must advance
-the local revision without passing the known head. It never grants permissions.
+authenticate its contents and position in the same log. For deferred delivery:
 
-The original `recover` entry point assumes the host has already checked both
-current grants. Both paths reject snapshots from a different scope or a
+1. At scheduling time call `producer.defer_snapshot(recipient_grant)` using
+   the host's current grant. Queue the returned `DeferredSnapshot`, which
+   binds the recipient's scope, pseudonym, permission and generation.
+2. At delivery call `recover_checked(transfer, authenticated_producer, producer_grant, local_grant)`
+   with fresh, independent host lookups under the same lock as revocation.
+   Each attempt consumes its transfer. A retry requires a fresh capture.
+   An old transfer cannot update a replica reopened after regrant. If the
+   live handle's own grant has changed, the handle closes.
+
+Use `recover` only for immediate consumption under host authorization. Never
+queue a raw snapshot. The checkpoint must advance the local revision without
+passing the known head. Both paths reject snapshots from a different scope or a
 source handle explicitly revoked since capture. This revocation marker is
 local to that handle; it cannot cover other handles, processes or copies
 already delivered. Dropping a handle alone does not revoke its snapshots.

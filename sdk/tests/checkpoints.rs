@@ -74,15 +74,17 @@ fn delayed_checkpoint_checks_producer_identity_permission_and_generation() {
             Error::StaleGrant,
         ),
     ] {
+        let transfer = source.defer_snapshot(bob).unwrap();
         assert_eq!(
-            reader.recover_checked(&snapshot, authenticated, current, bob),
+            reader.recover_checked(transfer, authenticated, current, bob),
             Err(error)
         );
         assert_eq!(reader.revision(), 0);
         assert_eq!(reader.state().unwrap().pixel(1, 2), Some(0));
     }
+    let transfer = source.defer_snapshot(bob).unwrap();
     reader
-        .recover_checked(&snapshot, alice.participant, alice, bob)
+        .recover_checked(transfer, alice.participant, alice, bob)
         .unwrap();
     assert_eq!(reader.state(), source.state());
     assert!(matches!(reader.snapshot(), Err(Error::Unauthorized)));
@@ -99,8 +101,9 @@ fn revocation_invalidates_pending_snapshots_and_changed_recipient_closes() {
         generation: 8,
         ..bob
     };
+    let pending = source.defer_snapshot(bob).unwrap();
     assert_eq!(
-        reader.recover_checked(&snapshot, alice.participant, alice, changed),
+        reader.recover_checked(pending, alice.participant, alice, changed),
         Err(Error::StaleGrant)
     );
     assert_eq!(reader.status(), Status::Revoked);
@@ -113,13 +116,85 @@ fn revocation_invalidates_pending_snapshots_and_changed_recipient_closes() {
     let mut reopened = Replica::<PixelBoard>::open(VERSION, renewed, 1).unwrap();
     assert_eq!(reopened.recover(&snapshot), Err(Error::StaleGrant));
     let mut peer = Replica::<PixelBoard>::open(VERSION, changed, 1).unwrap();
+    let pending = source.defer_snapshot(changed).unwrap();
     source.revoke();
     assert_eq!(peer.recover(&snapshot), Err(Error::Revoked));
     assert_eq!(
-        peer.recover_checked(&snapshot, alice.participant, alice, changed),
+        peer.recover_checked(pending, alice.participant, alice, changed),
         Err(Error::Revoked)
     );
     assert_eq!(peer.revision(), 0);
+}
+
+#[test]
+fn reopened_recipient_requires_a_transfer_scheduled_after_regrant() {
+    let (alice, source) = published();
+    let bob = grant::<PixelBoard>(4, Permission::Read);
+    let mut original = Replica::<PixelBoard>::open(VERSION, bob, 1).unwrap();
+    let old = source.defer_snapshot(bob).unwrap();
+    assert_eq!(old.producer(), alice.participant);
+    assert_eq!(old.recipient(), bob.participant);
+    original.revoke();
+
+    let renewed = Grant {
+        generation: 9,
+        ..bob
+    };
+    let mut reopened = Replica::<PixelBoard>::open(VERSION, renewed, 1).unwrap();
+    let before = reopened.status();
+    assert_eq!(
+        reopened.recover_checked(old, alice.participant, alice, renewed),
+        Err(Error::StaleGrant)
+    );
+    assert_eq!(reopened.status(), before);
+    assert_eq!(reopened.revision(), 0);
+    assert_eq!(reopened.state().unwrap().pixel(1, 2), Some(0));
+
+    let fresh = source.defer_snapshot(renewed).unwrap();
+    reopened
+        .recover_checked(fresh, alice.participant, alice, renewed)
+        .unwrap();
+    assert_eq!(reopened.status(), Status::Live);
+    assert_eq!(reopened.state(), source.state());
+}
+
+#[test]
+fn transfers_require_active_grants_and_cannot_be_redirected() {
+    let (alice, source) = published();
+    let bob = grant::<PixelBoard>(4, Permission::Read);
+    for invalid in [
+        Grant {
+            generation: 0,
+            ..bob
+        },
+        Grant {
+            permission: Permission::Revoked,
+            ..bob
+        },
+    ] {
+        assert!(matches!(
+            source.defer_snapshot(invalid),
+            Err(Error::Unauthorized)
+        ));
+    }
+    let charlie = grant::<PixelBoard>(5, Permission::Read);
+    let mut reader = Replica::<PixelBoard>::open(VERSION, charlie, 1).unwrap();
+    let misdirected = source.defer_snapshot(bob).unwrap();
+    assert_eq!(
+        reader.recover_checked(misdirected, alice.participant, alice, charlie),
+        Err(Error::Unauthorized)
+    );
+    let different_permission = Grant {
+        permission: Permission::Write,
+        ..charlie
+    };
+    let pending = source.defer_snapshot(different_permission).unwrap();
+    assert_eq!(
+        reader.recover_checked(pending, alice.participant, alice, charlie),
+        Err(Error::StaleGrant)
+    );
+    assert_eq!(reader.revision(), 0);
+    assert_eq!(reader.state().unwrap().pixel(1, 2), Some(0));
 }
 
 #[test]
@@ -170,8 +245,13 @@ fn reused_pseudonyms_cannot_cross_room_instance_or_package() {
         foreign.participant.scope = other;
         let mut replica = Replica::<PixelBoard>::open(VERSION, foreign, 1).unwrap();
         assert_eq!(replica.recover(&snapshot), Err(Error::WrongScope));
+        assert!(matches!(
+            source.defer_snapshot(foreign),
+            Err(Error::WrongScope)
+        ));
+        let transfer = source.defer_snapshot(alice).unwrap();
         assert_eq!(
-            replica.recover_checked(&snapshot, alice.participant, alice, foreign),
+            replica.recover_checked(transfer, alice.participant, alice, foreign),
             Err(Error::WrongScope)
         );
         assert_eq!(replica.revision(), 0);
@@ -182,8 +262,9 @@ fn reused_pseudonyms_cannot_cross_room_instance_or_package() {
         Err(Error::WrongScope)
     ));
     let mut peer = Replica::<PixelBoard>::open(VERSION, alice, 1).unwrap();
+    let transfer = source.defer_snapshot(alice).unwrap();
     assert_eq!(
-        peer.recover_checked(&snapshot, wrong.participant, wrong, alice),
+        peer.recover_checked(transfer, wrong.participant, wrong, alice),
         Err(Error::WrongScope)
     );
 }
@@ -249,8 +330,9 @@ fn silent_grid_converges_after_snapshot_and_replay() {
     let on = a.propose(cell).unwrap();
     b.disconnect();
     a.receive(1, &on, alice.participant, alice).unwrap();
+    let transfer = a.defer_snapshot(bob).unwrap();
     b.reconnect(bob, 1).unwrap();
-    b.recover_checked(&a.snapshot().unwrap(), alice.participant, alice, bob)
+    b.recover_checked(transfer, alice.participant, alice, bob)
         .unwrap();
     assert_eq!(b.state().unwrap().cell(7, 15), Some(true));
     let off = b

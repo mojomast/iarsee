@@ -157,6 +157,23 @@ impl<A> Snapshot<A> {
     }
 }
 
+/// A checkpoint captured for one recipient grant. A delivery attempt consumes
+/// the transfer; it cannot be retargeted or converted back to a raw snapshot.
+pub struct DeferredSnapshot<A> {
+    snapshot: Snapshot<A>,
+    recipient: Grant,
+}
+
+impl<A> DeferredSnapshot<A> {
+    pub fn recipient(&self) -> Participant {
+        self.recipient.participant
+    }
+
+    pub fn producer(&self) -> Participant {
+        self.snapshot.producer
+    }
+}
+
 /// One local participant's view. Drop to close; call [`Self::revoke`] on any
 /// local grant change before further access. A new grant requires a fresh open.
 pub struct Replica<A> {
@@ -334,35 +351,57 @@ impl<A: SharedApp> Replica<A> {
         })
     }
 
-    /// For deferred transfers, recheck both host grants and the independently
-    /// authenticated producer. Serialize this with revocation in the host.
+    /// Capture and bind at scheduling time, using the host's current recipient
+    /// grant. Regrant requires a fresh capture even for the same participant.
+    pub fn defer_snapshot(&self, recipient: Grant) -> Result<DeferredSnapshot<A>, Error> {
+        if recipient.participant.scope != self.participant().scope {
+            return Err(Error::WrongScope);
+        }
+        if recipient.generation == 0 || recipient.permission == Permission::Revoked {
+            return Err(Error::Unauthorized);
+        }
+        Ok(DeferredSnapshot {
+            snapshot: self.snapshot()?,
+            recipient,
+        })
+    }
+
+    /// Recheck both host grants and the independently authenticated producer.
+    /// Serialize this with revocation in the host. Even rejection consumes the
+    /// transfer, so a retry must be explicitly scheduled.
     pub fn recover_checked(
         &mut self,
-        snapshot: &Snapshot<A>,
+        transfer: DeferredSnapshot<A>,
         authenticated: Participant,
         current_producer: Grant,
         current_local: Grant,
     ) -> Result<(), Error> {
         self.check_local(current_local)?;
-        if authenticated.scope != self.participant().scope
+        let DeferredSnapshot {
+            snapshot,
+            recipient,
+        } = transfer;
+        if recipient.participant.scope != self.participant().scope
+            || authenticated.scope != self.participant().scope
             || current_producer.participant.scope != self.participant().scope
         {
             return Err(Error::WrongScope);
         }
-        if snapshot.producer != authenticated
+        if recipient.participant != self.participant()
+            || snapshot.producer != authenticated
             || current_producer.participant != authenticated
             || current_producer.permission != Permission::Write
         {
             return Err(Error::Unauthorized);
         }
-        if current_producer.generation != snapshot.generation {
+        if recipient != current_local || current_producer.generation != snapshot.generation {
             return Err(Error::StaleGrant);
         }
-        self.recover(snapshot)
+        self.recover(&snapshot)
     }
 
-    /// For a host checkpoint already authenticated and authorized at this
-    /// instant. Use [`Self::recover_checked`] to verify current grants.
+    /// Immediate use only, after host authentication and authorization. Never
+    /// queue a raw snapshot. Use [`Self::defer_snapshot`] for delayed delivery.
     pub fn recover(&mut self, snapshot: &Snapshot<A>) -> Result<(), Error> {
         self.check_connected()?;
         if snapshot.producer.scope != self.participant().scope {

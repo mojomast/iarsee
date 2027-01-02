@@ -42,10 +42,10 @@ fn main() -> Result<(), Error> {
         peer.receive(2, &second, bob.participant, bob)?;
     }
 
-    // The host authenticates Alice and looks up both current grants at delivery.
-    let snapshot = a.snapshot()?;
+    // Bind Charlie's grant before queuing, then refresh both grants at delivery.
+    let transfer = a.defer_snapshot(charlie)?;
     c.reconnect(charlie, 2)?;
-    c.recover_checked(&snapshot, alice.participant, alice, charlie)?;
+    c.recover_checked(transfer, alice.participant, alice, charlie)?;
     assert_eq!(c.status(), Status::Live);
     assert_eq!(a.state()?, b.state()?);
     assert_eq!(b.state()?, c.state()?);
