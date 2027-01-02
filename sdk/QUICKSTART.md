@@ -6,6 +6,9 @@ Alice, Bob, Charlie and a simulated host in one process. No account, desktop
 client or server is needed. The host supplies identities, grants and delivery
 order locally. This exercise cannot verify live collaboration between devices.
 
+For an independent exercise on permissions, skip to
+[Send selected checklist counts once](#send-selected-checklist-counts-once).
+
 **Target: 10 minutes on a prepared machine.** The checkpoints below are a
 suggested budget, not measured results. Start a timer before the first command.
 Record the time to the first successful run and the total through the final
@@ -105,6 +108,57 @@ participant. Apply grant changes with increasing generations via `change_grant`;
 revocation ends the run. Check `authorize_effect` with the live host grant
 immediately before a write, alongside shared operation authorization. A
 replica disconnect in this example only simulates interrupted delivery.
+
+## Send selected checklist counts once
+
+What happens if someone withdraws permission while a review is open, then
+grants it again before you click? Try the [permission walkthrough](examples/permission_journey.rs)
+from `sdk`. It uses the public Rust host, checklist and task widget APIs with
+fictional data in memory. You need only the SDK and cached dependencies
+described above. In a packaged SDK, check that `examples/permission_journey.rs`
+is present beside the dashboard example. Cargo discovers it directly.
+
+```sh
+cargo run --offline --locked -j1 --example permission_journey -- --ask
+```
+
+1. **Inspect the review.** Export alone cannot open a preview. After the
+   simulated host allows import, check the route, resource, revision and fields:
+
+   ```text
+   Review once: iarsee.checklist/1 -> example.task-widget/1 | selected checklist r2 | 1 open, 1 done (2 bytes)
+   ```
+
+   Three local tasks produce two selected rows. `project` filters before
+   assigning slots or revisions and substitutes a constant label. The widget
+   receives only the two counts. The route and revision stay in the host UI.
+2. **Watch the two delayed clicks.** The example withdraws and replaces export,
+   then repeats with import. Both old tickets fail, even though the preview
+   looks identical. `Consent::issue` creates a new permission lifetime. Neither
+   the old lookup nor its ticket can authorize a transfer after renewal.
+3. **Cancel the fresh review.** Press Enter at the prompt. Expect
+   `Cancelled. Widget empty.` Run again and type `apply` at the final prompt.
+   Expect `Applied once: 1 open, 1 done.` The example then withdraws import
+   and restores it. The old totals remain inaccessible through `Host::widget`.
+   Withdrawing access cannot erase information someone already saw.
+
+`Host::confirm` consumes the ticket on success or denial. A repeat requires
+a new review. This exercise also limits each run to one delivery and two
+logical bytes, so another review after success hits `Error::Capacity`.
+After delivery, `Host::revoke` permanently ends this local run.
+
+For a scripted run with no prompt and the focused regression tests:
+
+```sh
+cargo run --offline --locked -j1 --example permission_journey
+cargo test --offline --locked -j1 --example permission_journey
+```
+
+Try changing just the unselected task's `done` flag in `TASKS`. The entire
+transcript should stay the same. The tests also compare runs with different
+labels, reject an empty selection, check cancellation and try to redirect
+the review to another widget instance. The scripted approvals are fixtures;
+a real host must obtain each decision from its own trusted UI.
 
 ## Try a reviewed transfer and restart
 
