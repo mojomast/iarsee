@@ -213,8 +213,44 @@ impl Iarsee {
                     .child(row().gap_2().flex_wrap()
                         .child(button("Host exchange", Host, true))
                         .child(button("Join exchange", Join, false))
+                        .when(loaded.send && !state.pending.is_empty(), |r| r.child(button("Review manual host retries…", PlanHost, false)))
                         .when(pages(state)>0, |r| r.child(button("Review messages", History, false))))
                     .child(button("Delete local outbox…", Delete, false))
+            }
+            State::Plan(loaded) => panel
+                .child(tag("OPTIONAL · MANUAL HOST RETRIES", t.warning))
+                .child(devices(&loaded.state.binding))
+                .children(first(&loaded.state, true))
+                .child(note("Allow up to six attempts in ten minutes for this message only. Preparation counts as an attempt. Each connection needs your confirmation and a fresh invitation. Closing cancels permission."))
+                .child(note("Ask the other device to choose Join exchange, leave it receive-only and share its device card. A lost receipt can mean the message already arrived."))
+                .child(self.panel_field("Your LAN IPv4 address", Some("No port"), &rooms.ip))
+                .child(self.panel_field("Guest device card", None, &rooms.card))
+                .child(button("Allow retries · Prepare without connecting", AllowRetry, false)),
+            State::Scheduled(plan) => {
+                let panel = panel
+                    .child(tag("MANUAL HOST RETRIES · SEND FIRST AND RECEIVE", t.warning))
+                    .child(self.panel_note(format!("Message #{} · Attempt {} of 6 · Ten-minute limit", plan.sequence, plan.number)))
+                    .child(devices(&plan.binding))
+                    .child(self.panel_note(format!("Your LAN address: {}", plan.ip)))
+                    .child(Label::new(plan.text.to_string()).selectable(true));
+                match &plan.phase {
+                    HostPhase::Waiting { due, .. } => panel
+                        .child(note("Delivery unconfirmed. The message may already have arrived. Only the same message can be retried."))
+                        .when(!*due, |p| p.child(note("Waiting before another attempt. No connection will start automatically.")))
+                        .when(*due, |p| p.child(button("Prepare another attempt", PrepareAgain, false))),
+                    HostPhase::Attempt(job) if job.confirm.is_some() => panel
+                        .when(plan.number > 1, |p| p.child(note("Previous delivery is unconfirmed. This sends the same message again.")))
+                        .child(note("Check both fingerprints, the address and text. Confirmation opens a temporary LAN listener, shares your address and accepts up to one incoming message. Confirm within two minutes."))
+                        .child(button("Confirm · Host, send and receive", ConfirmHost(plan.number), true)),
+                    HostPhase::Attempt(job) if job.observation.is_none() => panel
+                        .child(note("Checking the original outbox. No connection has started.")),
+                    HostPhase::Attempt(job) => panel
+                        .child(note("Hosting or checking receipts. Cancelling cannot recall a message."))
+                        .when_some(job.code.as_deref(), |p, code| p
+                            .child(self.panel_note(inspect_invite(code).unwrap_or_else(|error| error)))
+                            .child(note("Share this fresh invitation privately. It expires in 120 seconds and may remain in clipboard history."))
+                            .child(button("Copy exchange invitation", CopyInvitation, true))),
+                }
             }
             State::Link(link) => {
                 let panel = panel.child(plan(&link.reviewed, link.send));
