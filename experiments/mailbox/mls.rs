@@ -1,6 +1,7 @@
 //! Each delivery uses a fresh two-member group and one prepublished KeyPackage.
 use openmls::prelude::tls_codec::Deserialize as _;
 use openmls::prelude::*;
+use openmls::{key_packages::KeyPackageBundle, storage::StorageProvider};
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_rust_crypto::OpenMlsRustCrypto;
 
@@ -10,6 +11,111 @@ pub struct Device {
     provider: OpenMlsRustCrypto,
     signer: SignatureKeyPair,
     pin: Pin,
+}
+
+// Only typed, pre-group material crosses a restart. These wrappers stay
+// internal to the encrypted endpoint stores.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Identity {
+    signer: SignatureKeyPair,
+    pin: Pin,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct Publication(KeyPackageBundle);
+
+impl Publication {
+    fn install<S: StorageProvider>(
+        &self,
+        provider: &impl OpenMlsProvider<StorageProvider = S>,
+    ) -> Result<(), Error> {
+        let reference = self
+            .0
+            .key_package()
+            .hash_ref(provider.crypto())
+            .map_err(|_| Error::LocalMls)?;
+        provider
+            .storage()
+            .write_key_package(&reference, &self.0)
+            .map_err(|_| Error::LocalMls)
+    }
+
+    pub(crate) fn public(&self, pin: &Pin) -> Result<Vec<u8>, Error> {
+        let package = self.0.key_package();
+        let leaf = package.leaf_node();
+        if package.ciphersuite() != SUITE
+            || package.last_resort()
+            || !pin.matches(leaf.credential(), leaf.signature_key().as_slice())
+        {
+            return Err(Error::WrongRecipient);
+        }
+        MlsMessageOut::from(package.clone())
+            .to_bytes()
+            .map_err(|_| Error::LocalMls)
+    }
+}
+
+impl Device {
+    pub(crate) fn into_identity(self) -> Identity {
+        Identity {
+            signer: self.signer,
+            pin: self.pin,
+        }
+    }
+
+    pub(crate) fn restore(identity: Identity) -> Result<Self, Error> {
+        let Identity { signer, pin } = identity;
+        if signer.signature_scheme() != SUITE.signature_algorithm()
+            || signer.public() != pin.signing_key()
+            || pin.signing_key().len() != 32
+        {
+            return Err(Error::LocalMls);
+        }
+        Ok(Self {
+            provider: OpenMlsRustCrypto::default(),
+            signer,
+            pin,
+        })
+    }
+
+    pub(crate) fn publication(&self) -> Result<Publication, Error> {
+        KeyPackage::builder()
+            .build(
+                SUITE,
+                &OpenMlsRustCrypto::default(),
+                &self.signer,
+                self.pin.0.clone(),
+            )
+            .map(Publication)
+            .map_err(|_| Error::LocalMls)
+    }
+
+    pub(crate) fn seal_once(
+        &mut self,
+        recipient: &Pin,
+        package: &[u8],
+        id: u64,
+        body: &[u8],
+    ) -> Result<Envelope, Error> {
+        let result = self.seal(recipient, package, id, body);
+        self.provider = OpenMlsRustCrypto::default();
+        result
+    }
+
+    pub(crate) fn open_once(
+        &mut self,
+        publication: &Publication,
+        sender: &Pin,
+        wire: &Envelope,
+    ) -> Result<Vec<u8>, Error> {
+        publication.public(&self.pin)?;
+        self.provider = OpenMlsRustCrypto::default();
+        publication.install(&self.provider)?;
+        let result = self.open(sender, wire);
+        self.provider = OpenMlsRustCrypto::default();
+        result
+    }
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize, PartialEq)]
