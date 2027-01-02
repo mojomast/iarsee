@@ -61,6 +61,16 @@ impl Review {
         Ok(())
     }
 
+    fn previous_claim(&mut self, index: usize) -> Result<(), String> {
+        if !matches!(self.intent, Intent::Snapshot(_))
+            || self.reviewed.checked_sub(1) != Some(index)
+        {
+            return Err("No previous snapshot claim.".into());
+        }
+        self.reviewed = index;
+        Ok(())
+    }
+
     fn finish(&self) -> Result<Document, String> {
         let claims = &self.source.lineage;
         if self.reviewed != claims.len() {
@@ -241,6 +251,7 @@ enum Op {
     Export,
     Remix,
     Acknowledge(usize),
+    PreviousClaim(usize),
     Finish,
     Back,
     Controls,
@@ -260,6 +271,20 @@ enum Op {
 }
 
 impl Op {
+    fn snapshot_tab_stop(&self, pane: &Pane) -> bool {
+        match pane {
+            Pane::Canvas => matches!(self, Self::Library),
+            Pane::Library => matches!(self, Self::Back | Self::Reopen(_)),
+            Pane::Review(review) if matches!(review.intent, Intent::Snapshot(_)) => {
+                matches!(
+                    self,
+                    Self::Back | Self::PreviousClaim(_) | Self::Acknowledge(_) | Self::Finish
+                )
+            }
+            _ => false,
+        }
+    }
+
     fn edits_draft(&self, pane: &Pane) -> bool {
         match self {
             Self::Apply => !matches!(pane, Pane::Form(Field::Name)),
@@ -509,6 +534,12 @@ impl Studio {
                 };
                 review.acknowledge(i)?;
             }
+            Op::PreviousClaim(i) => {
+                let Pane::Review(review) = &mut self.pane else {
+                    return Err("No pending review.".into());
+                };
+                review.previous_claim(i)?;
+            }
             Op::Finish => {
                 let Pane::Review(review) = &self.pane else {
                     return Err("No pending review.".into());
@@ -703,6 +734,8 @@ impl Panel<'_> {
     fn button(&self, label: &'static str, index: usize, op: Op) -> Stateful<Div> {
         let t = &self.ui.ws.theme;
         let hover = t.border;
+        let focus = t.accent;
+        let focus_text = t.bg;
         let primary = matches!(
             op,
             Op::New | Op::Run | Op::Finish | Op::Apply | Op::Acknowledge(_)
@@ -718,6 +751,12 @@ impl Panel<'_> {
             .border_color(rgb(if primary { t.accent } else { t.border }))
             .bg(rgb(t.raised))
             .hover(move |s| s.bg(rgb(hover)))
+            .when(op.snapshot_tab_stop(&self.ui.app_studio.pane), |button| {
+                button
+                    .tab_index(0)
+                    .tab_stop(true)
+                    .focus(move |s| s.bg(rgb(focus)).text_color(rgb(focus_text)))
+            })
             .text_size(px(12.))
             .text_color(rgb(if primary { t.accent } else { t.text }))
             .child(label);
@@ -843,6 +882,13 @@ impl Panel<'_> {
                 }
             } else {
                 pane = pane.child(format!("Snapshot: {:?}", saved.name));
+            }
+            if let Some(previous) = review.reviewed.checked_sub(1) {
+                pane = pane.child(tools().child(self.button(
+                    "Previous claim",
+                    previous,
+                    Op::PreviousClaim(previous),
+                )));
             }
         }
         if let Some(a) = p.lineage.get(review.reviewed) {
@@ -1414,6 +1460,36 @@ mod tests {
         );
         saved.lineage.clear();
         assert!(super::snapshot_summary(&current, &saved).is_err());
+    }
+
+    #[test]
+    fn snapshot_keyboard_path_rechecks_claims_after_going_back() {
+        assert!(Op::Library.snapshot_tab_stop(&Pane::Canvas));
+        assert!(Op::Reopen(0).snapshot_tab_stop(&Pane::Library));
+        assert!(Op::Back.snapshot_tab_stop(&Pane::Library));
+        let source = draft().project().clone();
+        let mut review = Review::new(source.clone(), Intent::Snapshot(0)).unwrap();
+        assert!(review.previous_claim(0).is_err());
+        review.acknowledge(0).unwrap();
+        review.acknowledge(1).unwrap();
+        assert!(review.previous_claim(0).is_err());
+        review.previous_claim(1).unwrap();
+        assert!(review.previous_claim(1).is_err());
+        assert!(review.finish().is_err());
+        let pane = Pane::Review(review);
+        for op in [Op::Back, Op::PreviousClaim(0), Op::Acknowledge(1)] {
+            assert!(op.snapshot_tab_stop(&pane));
+            assert!(!op.edits_draft(&pane));
+        }
+        let Pane::Review(mut review) = pane else {
+            unreachable!()
+        };
+        review.acknowledge(1).unwrap();
+        assert!(matches!(review.finish(), Ok(Document::ReadOnly(p)) if p == source));
+        assert!(Op::Finish.snapshot_tab_stop(&Pane::Review(review)));
+        let mut imported = Review::new(source, Intent::Open).unwrap();
+        imported.acknowledge(0).unwrap();
+        assert!(imported.previous_claim(0).is_err());
     }
 
     #[test]
