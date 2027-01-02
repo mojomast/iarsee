@@ -15,6 +15,7 @@ const REFUSED: &str = "Mailbox operation refused.";
 
 /// No network activity on construction. The caller must independently verify
 /// the service card before binding it to this local TLS identity.
+#[derive(Clone, Copy)]
 pub struct Client<'a> {
     device: &'a Device,
     service: &'a str,
@@ -29,6 +30,98 @@ pub struct Health {
 /// A service-reported head. It has not yet been authenticated by MLS.
 /// No acknowledgement can be constructed from an ID or a head alone.
 pub struct Pending<'a>(Envelope, Client<'a>);
+
+/// Single-use, volatile sender. The host independently verifies that both
+/// MLS pins and TLS cards belong to the intended directed service.
+pub struct Sender(mls::Device);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PutStatus {
+    Stored,
+    AlreadyPending,
+}
+
+/// Retain this value on an uncertain submission. It holds no message text.
+#[must_use]
+pub struct Sealed<'a> {
+    client: Client<'a>,
+    wire: Envelope,
+}
+
+impl Sender {
+    pub fn generate(label: &str) -> Result<Self, Failure> {
+        Recipient::generate(label).map(|recipient| Self(recipient.0))
+    }
+
+    pub fn pin(&self) -> Pin {
+        self.0.pin()
+    }
+
+    /// Local work only. Consuming the sender prevents accidental resealing.
+    pub fn seal<'a>(
+        self,
+        client: &Client<'a>,
+        recipient: &Pin,
+        package: &[u8],
+        id: u64,
+        body: &[u8],
+    ) -> Result<Sealed<'a>, Failure> {
+        if id == 0
+            || !(1..=4096).contains(&body.len())
+            || !(1..=MAX_ITEM_BYTES).contains(&package.len())
+        {
+            return Err(Failure::Invalid);
+        }
+        if recipient.signing_key().len() != 32
+            || self.pin().signing_key() == recipient.signing_key()
+        {
+            return Err(Failure::Route);
+        }
+        let wire = self
+            .0
+            .seal(recipient, package, id, body)
+            .map_err(|error| match error {
+                mls::Error::WrongRecipient => Failure::Route,
+                mls::Error::LocalMls => Failure::NeedsNewSession,
+                _ => Failure::Invalid,
+            })?;
+        if !valid_size(&wire) {
+            return Err(Failure::Full);
+        }
+        Ok(Sealed {
+            client: *client,
+            wire,
+        })
+    }
+}
+
+impl Sealed<'_> {
+    pub fn id(&self) -> u64 {
+        self.wire.id
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.wire.size()
+    }
+
+    /// A fresh invitation submits the identical wire once. Either success
+    /// reports queue state only; neither proves recipient acceptance.
+    pub async fn put(&self, invite: &str) -> Result<PutStatus, &'static str> {
+        match call(
+            self.client.device,
+            self.client.service,
+            invite,
+            Request::Put(self.wire.clone()),
+        )
+        .await?
+        {
+            Reply::Stored => Ok(PutStatus::Stored),
+            Reply::AlreadyPending => Ok(PutStatus::AlreadyPending),
+            Reply::Rejected => Err(REFUSED),
+            _ => Err(INVALID),
+        }
+    }
+}
 
 /// Volatile MLS identity. Persistent private KeyPackage recovery is not
 /// available through this API. Losing this value requires new provisioning.
@@ -159,15 +252,7 @@ impl<'a> Client<'a> {
 
     pub async fn peek(&self, invite: &str) -> Result<Option<Pending<'a>>, &'static str> {
         let wire = head(call(self.device, self.service, invite, Request::Peek).await?)?;
-        Ok(wire.map(|wire| {
-            Pending(
-                wire,
-                Client {
-                    device: self.device,
-                    service: self.service,
-                },
-            )
-        }))
+        Ok(wire.map(|wire| Pending(wire, *self)))
     }
 }
 
@@ -197,6 +282,51 @@ fn head(reply: Reply) -> Result<Option<Envelope>, &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sealing_checks_scope_package_and_bounds_before_submission() {
+        let local = Device::generate().unwrap();
+        let card = Device::generate().unwrap().card();
+        let client = Client::new(&local, &card).unwrap();
+        let recipient = Recipient::generate("recipient").unwrap();
+        let pin = recipient.pin();
+        let (_publication, package) = recipient.publish().unwrap();
+        let attempt = |pin: &Pin, bytes: &[u8], id, body: &[u8]| {
+            Sender::generate("sender")
+                .unwrap()
+                .seal(&client, pin, bytes, id, body)
+        };
+        for (id, len) in [(0, 1), (1, 0), (1, 4097)] {
+            assert!(matches!(
+                attempt(&pin, &package, id, &vec![1; len]),
+                Err(Failure::Invalid)
+            ));
+        }
+        for bytes in [
+            vec![],
+            vec![1],
+            vec![1; MAX_ITEM_BYTES + 1],
+            [package.as_slice(), &[0]].concat(),
+        ] {
+            assert!(matches!(
+                attempt(&pin, &bytes, 1, b"text"),
+                Err(Failure::Invalid)
+            ));
+        }
+        let other = Recipient::generate("recipient").unwrap().pin();
+        assert!(matches!(
+            attempt(&other, &package, 1, b"text"),
+            Err(Failure::Route)
+        ));
+        let sender = Sender::generate("sender").unwrap();
+        let own = sender.pin();
+        assert!(matches!(
+            sender.seal(&client, &own, &package, 1, b"text"),
+            Err(Failure::Route)
+        ));
+        let sealed = attempt(&pin, &package, 1, &[1; 4096]).unwrap();
+        assert!(sealed.bytes() <= MAX_ITEM_BYTES);
+    }
 
     #[test]
     fn reject_inconsistent_counts_and_invalid_heads() {

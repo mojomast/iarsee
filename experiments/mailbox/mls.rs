@@ -134,6 +134,9 @@ impl Device {
         let package = package
             .validate(self.provider.crypto(), ProtocolVersion::Mls10)
             .map_err(|_| Error::InvalidPackage)?;
+        if package.ciphersuite() != SUITE || package.last_resort() {
+            return Err(Error::InvalidPackage);
+        }
         let leaf = package.leaf_node();
         if !recipient.matches(leaf.credential(), leaf.signature_key().as_slice()) {
             return Err(Error::WrongRecipient);
