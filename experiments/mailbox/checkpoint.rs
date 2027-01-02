@@ -11,6 +11,9 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+#[path = "inbox.rs"]
+mod inbox;
+
 // JSON byte arrays need at most four characters per byte, plus fixture metadata.
 const MAX_ENCODED: usize = MAX_BYTES * 4 + 4096;
 const VERSION: u8 = 1;

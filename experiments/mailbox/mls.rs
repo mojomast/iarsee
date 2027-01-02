@@ -16,8 +16,21 @@ pub struct Device {
 #[cfg_attr(test, derive(serde::Serialize, serde::Deserialize, PartialEq))]
 pub struct Pin(CredentialWithKey);
 
-// Trusted in-process caller identity. Only a Device can issue this borrow.
+// Trusted in-process caller identity, issued by a device or its test session.
 pub struct Caller<'a>(&'a CredentialWithKey);
+
+// The fixture broker keeps its existing authenticated session across an
+// application restart. No signing key, provider, or serializable authority.
+#[cfg(test)]
+pub struct Session(Pin);
+
+#[cfg(test)]
+impl Session {
+    pub fn caller(&self) -> Caller<'_> {
+        let Pin(credential) = &self.0;
+        Caller(credential)
+    }
+}
 
 impl Pin {
     fn matches(&self, credential: &Credential, key: &[u8]) -> bool {
@@ -79,6 +92,11 @@ impl Device {
 
     pub fn caller(&self) -> Caller<'_> {
         Caller(&self.pin.0)
+    }
+
+    #[cfg(test)]
+    pub fn session(&self) -> Session {
+        Session(self.pin())
     }
 
     pub fn publish(&self) -> Result<Vec<u8>, Error> {

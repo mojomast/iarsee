@@ -55,6 +55,46 @@ reopening. **There is no rollback protection.** Replacing the file with an
 older valid copy can resurrect acknowledged items and reset the saved clock
 and ID history. The test covers orderly queue process exits.
 
+## Recipient restart and ambiguous ACKs (native tests only)
+
+```sh
+cargo test --manifest-path experiments/mailbox/Cargo.toml --offline --locked -j1 queue::checkpoint::inbox
+```
+
+The recipient uses a separate `iarsee-private-store` database and independent
+random test key for one pinned sender/recipient pair. After OpenMLS verifies
+a new delivery, the application commits the recovered body together with
+the ID, exact Welcome and application wire bytes **before requesting an ACK**.
+That single record is also the retry marker. Seeing the same delivery again
+leaves the inbox revision and record count unchanged.
+
+`recipient_restart` drops both MLS devices. The parent test harness retains
+the ephemeral store keys and a previously authenticated local queue session.
+Each fresh recipient process receives only the inbox key, route pins and
+observed head via stdin. It recovers the body and latest delivery ID from
+the encrypted inbox without opening the Welcome again.
+
+| Observed after restart | Action |
+| --- | --- |
+| The ACK was staged but the queue write never committed. ID 7 and both wire fields match. | Request a retry. The broker rechecks the route and exact observed head before a revision-checked queue commit. |
+| The queue committed the ACK but its reply was lost. ID 9 is now first. | Leave ID 9 alone. An empty queue also needs no ACK. Absence alone cannot distinguish deletion from expiry. |
+| Same ID with changed bytes, an earlier head, mismatched pins, unreadable store or missing record | Withhold the retry. Never substitute a new head for the observed one. |
+
+**Crash before inbox commit:** The test discards the opened body and volatile
+device state before saving. Reopening the empty inbox supplies no evidence
+of acceptance, so the message stays unacknowledged. A replacement device
+cannot decrypt it. The head can block delivery until expiry and the body can
+be lost. If the inbox commit result itself is uncertain, reopen and check
+for the exact record first. MLS state, application acceptance and queue ACK
+are separate operations. This does not guarantee exactly-once delivery.
+
+The inbox retains up to four records with 16 KiB combined wire bytes, plus
+the recovered bodies and pinned route inside the encrypted snapshot. It
+rejects new deliveries at capacity before opening them. ACK and queue expiry
+do not erase inbox history. The same SQLite metadata and rollback caveats
+apply independently to both files. Inbox pruning and reauthentication after
+session loss remain open.
+
 ## Trust and visibility
 
 - The fixture generates separate, temporary device keys. Pairing supplies
@@ -85,8 +125,8 @@ bytes conflict. A high-water mark rejects old IDs after ACK or expiry, and
 skipped IDs cannot be backfilled. Reaching `u64::MAX` exhausts the route.
 
 Fetch leaves the head in place. Only a matching head ACK removes it before
-expiry; stale or repeated ACKs fail without deleting another entry. The
-recipient keeps the accepted ID in memory to retry an ACK without reopening
+expiry; stale or repeated ACKs fail without deleting another entry. In the
+runnable demo the recipient keeps the ID in memory to retry without reopening
 the Welcome. An ACK means the recipient requested deletion. The queue cannot
 prove that the message was read. On verification failure the client withholds
 the ACK. A bad head can block later messages until expiry, and a failed join
@@ -94,10 +134,10 @@ or decryption may already have consumed one-time state.
 
 ## Limits
 
-The runnable demo remains in memory. Only tests checkpoint the queue.
-Restarting an MLS client loses its keys, provider state and pending receipts;
-the queue cannot recover them. Deletion drops the current queue's copy
-without guaranteeing secure erasure. The demo supplies one
+The runnable demo remains in memory. Protected queue and inbox storage are
+test-only. Restarting an MLS client loses its keys and provider state; the
+inbox can recover only previously committed application records. Deletion
+drops the queue's copy without guaranteeing secure erasure. The demo supplies one
 fresh KeyPackage per delivery by convention; package reservation, replenishment,
 key rotation, persistent MLS state, provider storage limits, crash recovery
 and durable delivery guarantees remain open. No sockets, service, desktop
