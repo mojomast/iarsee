@@ -3,7 +3,7 @@ use Choice::*;
 use std::{
     cell::RefCell,
     rc::Rc,
-    sync::mpsc::{self, Receiver, SyncSender},
+    sync::mpsc::{Receiver, SyncSender},
 };
 
 type Work = (Intent, SyncSender<Event>, Receiver<()>);
@@ -27,7 +27,7 @@ impl Fixture {
 fn scope(local: Role) -> Scope {
     Scope {
         route: Route {
-            address: "127.0.0.1:7777".parse().unwrap(),
+            desktop: [7; 32],
             service: [1; 32],
             sender_tls: [2; 32],
             recipient_tls: [3; 32],
@@ -52,11 +52,7 @@ fn open(local: Role, contents: Contents) -> (Panel, Fixture) {
     let mut p = Panel::default();
     let host = Fixture::default();
     let s = scope(local);
-    let pin = if local == Role::Sender {
-        s.route.sender_tls
-    } else {
-        s.route.recipient_tls
-    };
+    let pin = s.route.desktop;
     p.connect(Box::new(host.clone()));
     p.act(Op::Open, Some(pin), || None);
     assert!(host.0.borrow().is_empty());
@@ -72,7 +68,9 @@ fn open(local: Role, contents: Contents) -> (Panel, Fixture) {
     send.send(Event::Loaded(Snapshot {
         scope: s,
         contents,
-        bytes: 4000,
+        floor: 4,
+        published: false,
+        transition: None,
     }))
     .unwrap();
     click(&mut p, Check);
@@ -97,7 +95,7 @@ fn first_setup_rechecks_owner_before_provisioning() {
         let host = Fixture::default();
         let expected = scope(Role::Sender);
         p.connect(Box::new(host.clone()));
-        p.act(Op::Open, Some(expected.route.sender_tls), || None);
+        p.act(Op::Open, Some(expected.route.desktop), || None);
         click(&mut p, Setup);
         let (i, send, _) = host.take();
         assert!(matches!(i, Intent::Inspect { setup: true, .. }));
@@ -128,7 +126,9 @@ fn ack_recovery_needs_separate_approval_for_the_same_saved_head() {
     send.send(Event::Loaded(Snapshot {
         scope: scope(Role::Recipient),
         contents: Contents::Inbox(records(2), Receive::AckPending(2)),
-        bytes: 4000,
+        floor: 2,
+        published: false,
+        transition: None,
     }))
     .unwrap();
     click(&mut p, Check);
@@ -152,7 +152,9 @@ fn local_queue_requires_preview_and_pending_is_never_retryable() {
     send.send(Event::Loaded(Snapshot {
         scope: scope(Role::Sender),
         contents: Contents::Send(Some((7, Outgoing::Queued))),
-        bytes: 900,
+        floor: 7,
+        published: false,
+        transition: None,
     }))
     .unwrap();
     click(&mut p, Check);
@@ -164,7 +166,9 @@ fn local_queue_requires_preview_and_pending_is_never_retryable() {
     send.send(Event::Loaded(Snapshot {
         scope: scope(Role::Sender),
         contents: Contents::Send(Some((7, Outgoing::Pending))),
-        bytes: 900,
+        floor: 7,
+        published: false,
+        transition: None,
     }))
     .unwrap();
     click(&mut p, Check);
@@ -210,17 +214,12 @@ fn removal_requires_exact_prefix_and_keeps_latest() {
         let Intent::PrepareRemoval(scope, 2) = i else {
             panic!()
         };
-        let (approval, rx) = mpsc::sync_channel(1);
         let mut selected = records(2);
         if changed {
             selected[1].body.push('!');
         }
-        send.send(Event::Reviewed(Review {
-            scope,
-            selected,
-            approval,
-        }))
-        .unwrap();
+        send.send(Event::Reviewed(Review { scope, selected }))
+            .unwrap();
         click(&mut p, Check);
         if changed {
             assert!(p.choices() == [Resume]);
@@ -228,7 +227,7 @@ fn removal_requires_exact_prefix_and_keeps_latest() {
             assert!(p.choices().contains(&Remove));
             click(&mut p, Back);
         }
-        assert!(rx.recv().is_err());
+        assert!(host.0.borrow().is_empty());
     }
 }
 
@@ -238,16 +237,21 @@ fn interrupted_receive_blocks_removal_and_route_substitution() {
         Role::Recipient,
         Contents::Inbox(records(2), Receive::Interrupted(3)),
     );
-    assert!(p.choices() == [Resume, Plan(Call::RecoverHead(3))]);
-    click(&mut p, Plan(Call::RecoverHead(3)));
-    click(&mut p, Run);
+    assert!(p.choices() == [Resume]);
+    click(&mut p, Resume);
+    let (_, send, _) = host.take();
+    send.send(Event::Candidate(scope(Role::Recipient))).unwrap();
+    click(&mut p, Check);
+    click(&mut p, Verify);
     let (_, send, _) = host.take();
     let mut other = scope(Role::Recipient);
     other.route.sender_mls = [8; 32];
     send.send(Event::Loaded(Snapshot {
         scope: other,
         contents: Contents::Inbox(records(2), Receive::Ready),
-        bytes: 1000,
+        floor: 2,
+        published: false,
+        transition: None,
     }))
     .unwrap();
     click(&mut p, Check);

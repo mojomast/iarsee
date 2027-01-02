@@ -1,11 +1,12 @@
 //! Optional directed mailbox. Opening the panel performs no I/O.
-use super::{Action, Context, Div, Iarsee, Rooms, Stage, Window, keys};
+use super::{Action, Context, Iarsee, Rooms, Stage, Window, keys};
 use adapter::*;
 
 pub(super) mod adapter;
 #[cfg(test)]
 mod tests;
 mod view;
+pub(super) mod worker;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::ui) enum Op {
@@ -22,6 +23,9 @@ pub(in crate::ui) enum Choice {
     Stop,
     Paste,
     Queue,
+    Publish,
+    ReviewChange,
+    ConfirmChange,
     Plan(Call),
     Run,
     Older(usize),
@@ -39,6 +43,7 @@ enum Screen {
     Manage,
     Draft(Text),
     Network(Call),
+    Transition(Evidence),
     Removal(Review),
     Recover,
 }
@@ -68,6 +73,11 @@ impl Panel {
     }
 
     pub(super) fn close(&mut self) {
+        if self.visible()
+            && let Some(host) = self.host.as_mut()
+        {
+            host.reset();
+        }
         self.owner = None;
         self.snapshot = None;
         self.screen = Screen::Closed;
@@ -87,6 +97,7 @@ impl Panel {
             Screen::Compare(..) => vec![Back, Verify],
             Screen::Draft(_) => vec![Back, Queue],
             Screen::Network(_) => vec![Back, Run],
+            Screen::Transition(_) => vec![Back, ConfirmChange],
             Screen::Removal(_) => vec![Back, Remove],
             Screen::Recover => vec![Resume],
             Screen::Manage => {
@@ -94,6 +105,11 @@ impl Panel {
                     return vec![];
                 };
                 let mut choices = vec![Resume];
+                if s.transition.is_some()
+                    && !matches!(s.contents, Contents::Inbox(_, Receive::AckPending(_)))
+                {
+                    choices.push(ReviewChange);
+                }
                 match &s.contents {
                     Contents::Send(None) => choices.push(Paste),
                     Contents::Send(Some((id, Outgoing::Queued))) => {
@@ -103,19 +119,22 @@ impl Panel {
                         choices.push(Plan(Call::RetrySameWire(*id)))
                     }
                     Contents::Send(Some((_, Outgoing::Pending))) => {}
-                    Contents::Inbox(rows, state) => match *state {
-                        Receive::Ready => {
-                            if rows.len() < ITEMS && s.bytes < BYTES {
-                                choices.push(Plan(Call::PeekAndAccept));
-                            }
-                            choices.extend((1..rows.len()).map(Older));
+                    Contents::Inbox(_, Receive::AckPending(id)) => {
+                        choices.push(Plan(Call::SendAck(*id)));
+                    }
+                    Contents::Inbox(_, Receive::Interrupted(_)) => {}
+                    Contents::Inbox(rows, state) => {
+                        if s.published || *state == Receive::Unpublished {
+                            choices.push(Publish);
                         }
-                        Receive::Interrupted(id) | Receive::AckUncertain(id) => {
-                            choices.push(Plan(Call::RecoverHead(id)))
+                        if s.published && rows.len() < ITEMS {
+                            choices.push(Plan(Call::PeekAndAccept));
                         }
-                        Receive::AckPending(id) => choices.push(Plan(Call::SendAck(id))),
-                        Receive::NeedsNewSession => {}
-                    },
+                        if let Some(latest) = rows.last() {
+                            choices.push(Plan(Call::RecoverHead(latest.id)));
+                        }
+                        choices.extend((1..rows.len()).map(Older));
+                    }
                 }
                 choices
             }
@@ -167,6 +186,8 @@ impl Panel {
             Some(Event::Changed) => self.fail("Identity or store changed. Compare the route again."),
             Some(Event::Full) => self.fail("Capacity reached. Reopen to review older local receipts."),
             Some(Event::Uncertain) => self.fail(UNSURE),
+            Some(Event::MissingInput) => self.fail("Fresh invitation or reviewed package unavailable. Reopen after local provisioning."),
+            Some(Event::Reconcile) => self.fail("Storage outcome uncertain. The host must reconcile the independent revision before reuse. Never roll it back."),
         }
     }
 
@@ -218,6 +239,23 @@ impl Panel {
                 None => self.notice = Some("Paste nonblank message text up to 4,096 UTF-8 bytes."),
             },
             Plan(call) => self.screen = Screen::Network(call),
+            Publish => {
+                if let Some(s) = &self.snapshot {
+                    self.start(Intent::Publish(s.scope));
+                }
+            }
+            ReviewChange => {
+                if let Some(e) = self.snapshot.as_ref().and_then(|s| s.transition) {
+                    self.screen = Screen::Transition(e);
+                }
+            }
+            ConfirmChange => {
+                if let (Screen::Transition(e), Some(s)) = (&self.screen, &self.snapshot)
+                    && Some(*e) == s.transition
+                {
+                    self.start(Intent::Transition(s.scope, *e));
+                }
+            }
             Older(count) => {
                 if let Some(s) = &self.snapshot {
                     self.start(Intent::PrepareRemoval(s.scope, count));
