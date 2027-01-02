@@ -6,6 +6,12 @@ stopwatch and a private test LAN you control. Read the
 [room walkthrough](../GUIDE.md#private-lan-rooms) first. Allow time for ten
 pairings, an invitation expiry, interruptions and two OS reboots.
 
+Choose one pair from the [platform matrix](platform-qualification.md).
+Obtain both users' consent before changing connectivity, saving credentials,
+interrupting transfers or rebooting. If permission, equipment or isolation
+is unavailable, block the run in the separate manifest. Leave the third
+device disconnected. Start a new worksheet for each pair and build.
+
 Record **pass** only for observed behavior, **fail** for a wrong result, and
 **skip** for anything unobserved or inconclusive. A later success cannot erase
 a failure. Use only these marks and whole seconds on the worksheet. Keep
@@ -20,8 +26,9 @@ directly between the two operators.
   for the protected-storage steps: they write persistent OS vault entries.
   Have a private offline way to transfer cards and codes, such as dedicated
   removable media. Disable clipboard sync and history.
-- [ ] `matching_builds` — compare build hashes locally and use the same
-  development build with the normal desktop and native storage backends.
+- [ ] `matching_builds` — use the same source revision and feature set with
+  the normal desktop and native storage backends. Verify each package against
+  its own platform's expected hash; identical packages must match each other.
   Exclude loopback, mock vaults, automation and fault-injection builds.
 - [ ] `internet_blocked` — connect only A and B to an isolated switch with
   **no uplink**. Use distinct private IPv4 addresses on one subnet, no gateway
@@ -226,3 +233,8 @@ within the 90 s lab cutoff, reconnect measured within 600 s and the ten-setup
 target met. **INCOMPLETE** (exit 1) includes misses, skipped work
 and practice. Invalid input exits 2. The tool cannot independently verify
 isolation, the source declaration or any observation.
+
+Keep the record and summary together under the run ID in the
+[evidence manifest](platform-qualification.md#evidence-manifest). Keep that
+ID outside the JSON. Never pool attempts across pairs or count loopback,
+native vault probes or three-device exercises toward this result.
