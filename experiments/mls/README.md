@@ -24,6 +24,22 @@ The fetch step populates Cargo's dependency cache. Tests pass serialized MLS Key
 - **Lost creator:** Bob removes Alice. Carol admits a freshly paired device with the same label and a new key. The replacement cannot read the intervening message. The lost device cannot read a fresh reply. A stale sender pin, a delayed prior-epoch frame and a duplicate application ciphertext are rejected.
 - **Sender validation:** OpenMLS processes messages before the fixture checks the authenticated sender against the current leaf and expected pin. The fixture only accepts current-epoch private application messages. A valid signature alone cannot authorize a changed signing key or a Commit from a superseded sender.
 
+## Returning creator and missing chat
+
+Run `cargo test --offline --locked -j1 --manifest-path experiments/mls/Cargo.toml --test group journey::catch_up::`.
+[Two integration tests](tests/group/catch_up.rs) feed real MLS ciphertext
+through the [room coordinator](../../crates/room-core/src/catch_up.rs).
+Alice learns about a gap from a dependent message. After a timeout an
+authorized peer supplies Bob's missing ciphertext. The receiver verifies
+the original author and position and applies reversed replies in sequence.
+Revocation discards buffered work. A wrong author or position stops the
+session. The restored transcript rejects replay.
+
+The fixture supplies pins, current authorization, history sources, timing
+and the target. A successful scheduler commit here means in-memory
+acceptance. A subsequent clean checkpoint tests restoration separately.
+There is no atomic transaction covering the live ratchet and scheduler.
+
 ## Native restart experiment
 
 `tests/group/restart.rs` simulates a clean device restart inside one test process. Alice saves a checkpoint and drops her group, signing key and provider before Bob and Carol change membership. She reopens the database, loads a fresh provider, replays the two Commits and restarts again before sending. A separate same-epoch test verifies that a consumed ciphertext stays consumed and the next send succeeds at a peer that saw the previous send.

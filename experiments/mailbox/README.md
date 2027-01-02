@@ -74,6 +74,21 @@ database and independent random test key for one ordered pair of device
 pins. Version 3 is the inbox payload format. The queue format stays at
 version 1. Store revisions count commits independently in each database.
 
+### Request and reply with two lost acknowledgements
+
+Run `cargo test --offline --locked -j1 --manifest-path experiments/mailbox/Cargo.toml bidirectional_delivery`.
+The [round trip](round_trip.rs) has two directed routes and four separately
+keyed stores. Both messages use the same numeric ID. Crossed keys, routes
+and acknowledgements fail. Fresh queue and inbox processes exercise
+restart. After a lost acknowledgement in each direction, both queues
+drain and each inbox retains exactly one authenticated record.
+
+Each idle device retains its MLS provider and private KeyPackage material
+until its turn. The parent supplies keys through stdin, sessions, expected
+ciphertexts, pins and simulated time. Both devices are dropped before
+acknowledgement recovery. The fixture does not persist a complete client
+identity or provide a broker listener.
+
 ### Version 3 receive lifecycle
 
 For the first delivery into a new inbox, each numbered step is one
