@@ -70,6 +70,48 @@ evidence directories under `target/` in the same order:
 - `iarsee-qa-e16800523ac24f12b5bb76673b17f4ef`
 - `iarsee-qa-632a8182d10e4191b2a57f1b99283aa1`
 
+## Paired Windows loopback · fixture 4364c7f
+
+The instrumented fixture used source `d9a2a8c`, private desktops and a
+synthetic vault. Three fresh pairs ran sequentially. The parent timestamped
+Enter dispatch and complete event lines from the child pipes with a monotonic
+clock. The intervals include automation, UI polling and scheduling. The
+endpoint is a UI state change; visible rendering and human action were
+outside the measurement. No physical LAN was involved.
+
+| Interval, milliseconds | Trial 1 | Trial 2 | Trial 3 | Median |
+| --- | ---: | ---: | ---: | ---: |
+| Host confirmation to both connected | 896.6 | 1078.5 | 791.5 | 896.6 |
+| Guest confirmation to both connected | 351.8 | 440.5 | 305.5 | 351.8 |
+| Host send to guest transcript | 65.9 | 52.1 | 56.4 | 56.4 |
+| Host send to device receipt | 85.1 | 69.1 | 84.4 | 84.4 |
+| Guest send to host transcript | 64.7 | 66.4 | 51.7 | 64.7 |
+| Guest send to device receipt | 84.2 | 80.2 | 73.3 | 80.2 |
+| First board edit to guest snapshot | 41.9 | 26.0 | 51.3 | 41.9 |
+
+Host confirmation includes invitation creation, automated transfer and
+guest review. The coordinator recomputed all 21 intervals from `timing.json`
+in `target/team-pair/target/` under `pair-timing-i54e39ve`,
+`pair-timing-bn7m3uh6` and `pair-timing-76igp11q`. The initial incomplete
+trial `pair-timing-x125xks8` was excluded.
+
+## Offline creator workflow · ff0746c
+
+The Studio worker used release CLI `5dc992c` on Windows, integrated at
+`ff0746c`. Each of five runs used two fresh working directories and scripted
+answers. The first creator built a synthetic meeting poll with a CC0 claim.
+The second inspected it, reviewed both source claims, changed the poll from
+Mon/Tue to Fri/Sat, moved it, set the counter step to three and added a note.
+The first creator compared both files and approved a local simulation.
+Each run preserved attribution, issued fresh project IDs and produced one
+vote per option and a counter value of three after approval.
+
+Measured wall times in milliseconds: 66.43, 49.04, 51.55, 68.27 and 64.82
+(median **64.82**). These include five process launches, two file copies,
+validation, synced saves and simulation. Compilation, profile creation,
+post-run assertions, human reading and typing were excluded. These figures
+cannot establish how quickly a new creator can learn the tools.
+
 ## Repeatable procedure
 
 Use Windows with Python 3.11+ and an interactive desktop, preferably a disposable
