@@ -258,14 +258,13 @@ impl Pending {
     }
 
     pub fn check(&mut self, owner: Pin, current: Option<&Snapshot>) -> Option<Event> {
-        if let (Some(stop), Step::Load(scope)) = (&self.supervised, self.step) {
-            if *stop.borrow()
+        if let (Some(stop), Step::Load(scope)) = (&self.supervised, self.step)
+            && (*stop.borrow()
                 || !scope.route.valid(owner)
-                || current.is_some_and(|s| s.scope != scope)
-            {
-                stop.send_replace(true);
-                return Some(Event::Changed);
-            }
+                || current.is_some_and(|s| s.scope != scope))
+        {
+            stop.send_replace(true);
+            return Some(Event::Changed);
         }
         let event = match self.events.try_recv() {
             Ok(event) => event,

@@ -234,7 +234,9 @@ impl Session {
         assert!(!self.panel.choices().contains(&Run));
         self.input(PasteInvite, invite);
         assert!(self.panel.choices().contains(&Run));
-        click(&mut self.panel, Run);
+        let supervised = self.panel.runtime.is_some() && call == Call::PeekAndAccept;
+        assert_eq!(self.panel.choices().contains(&Supervise), supervised);
+        click(&mut self.panel, if supervised { Supervise } else { Run });
         assert!(self.panel.invitation.is_none());
         tokio::time::timeout(LIMIT, listener.serve())
             .await
@@ -294,6 +296,9 @@ async fn reviewed_loopback_delivery_restart_and_second_receipt() {
             a.contact(&mut op, Call::RetrySameWire(id)).await;
             a.outgoing(id, Outgoing::Pending);
             assert_eq!(op.health().unwrap().pending, 1);
+        }
+        if id == 2 {
+            b.panel.runtime = Some(tokio::runtime::Handle::current());
         }
         b.contact(&mut op, Call::PeekAndAccept).await;
         expected.push((id, body));
