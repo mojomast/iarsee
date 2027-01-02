@@ -13,6 +13,38 @@ fn read_entry(bytes: &[u8]) -> Result<Entry, IdentityError> {
     Ok(entry)
 }
 
+#[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
+fn require_mailbox(profile: &Profile) -> Result<(), IdentityError> {
+    if profile.service != "com.mojomast.iarsee.native-mailbox.v1"
+        || profile.account.is_empty()
+        || profile.account.contains('\0')
+    {
+        return Err(IdentityError::Vault);
+    }
+    Ok(())
+}
+
+// Caller holds with_profile across lookup, update and verification. The OS APIs
+// do not provide compare-and-swap against writers outside that lock. A failed
+// read-back leaves the outcome uncertain: never roll back or retry here.
+#[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
+fn checked_update(
+    current: Result<Entry, IdentityError>,
+    expected: &Entry,
+    next: &Entry,
+    update: impl FnOnce(&Entry) -> Result<(), IdentityError>,
+    reload: impl FnOnce() -> Result<Entry, IdentityError>,
+) -> Result<(), IdentityError> {
+    if &current? != expected {
+        return Err(IdentityError::Exists);
+    }
+    update(next)?;
+    if &reload().map_err(|_| IdentityError::Vault)? != next {
+        return Err(IdentityError::Vault);
+    }
+    Ok(())
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 impl Native {
     pub(super) fn with_profile<T>(
@@ -107,6 +139,17 @@ mod platform {
             }
             Ok(Self(credential))
         }
+
+        fn entry(&self) -> Result<Entry, IdentityError> {
+            // The CredReadW allocation owns the blob until this guard drops.
+            unsafe {
+                let c = &*self.0;
+                if c.CredentialBlobSize as usize != ENTRY_LEN || c.CredentialBlob.is_null() {
+                    return Err(IdentityError::Invalid);
+                }
+                read_entry(slice::from_raw_parts(c.CredentialBlob, ENTRY_LEN))
+            }
+        }
     }
 
     impl Drop for Credential {
@@ -154,14 +197,35 @@ mod platform {
         }
 
         fn load(&self, profile: &Profile) -> Result<Entry, IdentityError> {
+            Credential::find(&target(profile))?.entry()
+        }
+
+        fn replace(
+            &self,
+            profile: &Profile,
+            expected: &Entry,
+            next: &Entry,
+        ) -> Result<(), IdentityError> {
+            require_mailbox(profile)?;
             let credential = Credential::find(&target(profile))?;
-            unsafe {
-                let c = &*credential.0;
-                if c.CredentialBlobSize as usize != ENTRY_LEN || c.CredentialBlob.is_null() {
-                    return Err(IdentityError::Invalid);
-                }
-                read_entry(slice::from_raw_parts(c.CredentialBlob, ENTRY_LEN))
-            }
+            checked_update(
+                credential.entry(),
+                expected,
+                next,
+                |bytes| {
+                    // CredWriteW is an upsert. Only write the exact target just read
+                    // under VaultLock. Keep its metadata and the original guard intact.
+                    let mut updated = unsafe { *credential.0 };
+                    updated.CredentialBlob = bytes.as_ptr().cast_mut();
+                    updated.CredentialBlobSize = bytes.len() as u32;
+                    // All borrowed fields remain live for the synchronous copy.
+                    if unsafe { CredWriteW(&updated, 0) } == 0 {
+                        return Err(IdentityError::Vault);
+                    }
+                    Ok(())
+                },
+                || self.load(profile),
+            )
         }
 
         fn forget(&self, profile: &Profile) -> Result<(), IdentityError> {
@@ -218,6 +282,11 @@ mod platform {
         }
     }
 
+    fn entry(item: &Item<'_>) -> Result<Entry, IdentityError> {
+        let bytes = Zeroizing::new(item.get_secret().map_err(|_| IdentityError::Vault)?);
+        read_entry(&bytes)
+    }
+
     impl Vault for Native {
         fn save_new(&self, profile: &Profile, entry: &Entry) -> Result<(), IdentityError> {
             let service = connect()?;
@@ -254,8 +323,28 @@ mod platform {
         fn load(&self, profile: &Profile) -> Result<Entry, IdentityError> {
             let service = connect()?;
             let item = find(&service, profile)?;
-            let bytes = Zeroizing::new(item.get_secret().map_err(|_| IdentityError::Vault)?);
-            read_entry(&bytes)
+            entry(&item)
+        }
+
+        fn replace(
+            &self,
+            profile: &Profile,
+            expected: &Entry,
+            next: &Entry,
+        ) -> Result<(), IdentityError> {
+            require_mailbox(profile)?;
+            let service = connect()?;
+            let item = find(&service, profile)?;
+            checked_update(
+                entry(&item),
+                expected,
+                next,
+                |bytes| {
+                    item.set_secret(&bytes[..], "application/octet-stream")
+                        .map_err(|_| IdentityError::Vault)
+                },
+                || self.load(profile),
+            )
         }
 
         fn forget(&self, profile: &Profile) -> Result<(), IdentityError> {
@@ -298,6 +387,12 @@ mod platform {
             password: *mut *mut c_void,
             item: *mut *mut c_void,
         ) -> i32;
+        fn SecKeychainItemModifyAttributesAndData(
+            item: *mut c_void,
+            attributes: *const c_void,
+            len: u32,
+            data: *const c_void,
+        ) -> i32;
         fn SecKeychainItemDelete(item: *mut c_void) -> i32;
         fn SecKeychainItemFreeContent(attributes: *mut c_void, data: *mut c_void) -> i32;
     }
@@ -336,6 +431,40 @@ mod platform {
         })
     }
 
+    struct Item(*mut c_void);
+
+    impl Drop for Item {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // A successful lookup transfers a retained item reference.
+                unsafe { CFRelease(self.0) };
+            }
+        }
+    }
+
+    fn password(profile: &Profile, item: Option<&mut Item>) -> Result<Entry, IdentityError> {
+        let mut len = 0;
+        let mut data = ptr::null_mut();
+        let out = item.map_or(ptr::null_mut(), |item| &mut item.0 as *mut _);
+        find(profile, &mut len, &mut data, out)?;
+        if data.is_null() {
+            return Err(IdentityError::Invalid);
+        }
+        // Keychain returns len bytes and requires SecKeychainItemFreeContent.
+        unsafe {
+            let result = if len as usize == ENTRY_LEN {
+                let bytes = slice::from_raw_parts_mut(data.cast(), ENTRY_LEN);
+                let result = read_entry(bytes);
+                bytes.zeroize();
+                result
+            } else {
+                Err(IdentityError::Invalid)
+            };
+            SecKeychainItemFreeContent(ptr::null_mut(), data);
+            result
+        }
+    }
+
     impl Vault for Native {
         fn save_new(&self, profile: &Profile, entry: &Entry) -> Result<(), IdentityError> {
             let mut item = ptr::null_mut();
@@ -364,24 +493,39 @@ mod platform {
         }
 
         fn load(&self, profile: &Profile) -> Result<Entry, IdentityError> {
-            let mut len = 0;
-            let mut data = ptr::null_mut();
-            find(profile, &mut len, &mut data, ptr::null_mut())?;
-            if data.is_null() {
-                return Err(IdentityError::Invalid);
-            }
-            unsafe {
-                let result = if len as usize == ENTRY_LEN {
-                    let bytes = slice::from_raw_parts_mut(data.cast(), ENTRY_LEN);
-                    let result = read_entry(bytes);
-                    bytes.zeroize();
-                    result
-                } else {
-                    Err(IdentityError::Invalid)
-                };
-                SecKeychainItemFreeContent(ptr::null_mut(), data);
-                result
-            }
+            password(profile, None)
+        }
+
+        fn replace(
+            &self,
+            profile: &Profile,
+            expected: &Entry,
+            next: &Entry,
+        ) -> Result<(), IdentityError> {
+            require_mailbox(profile)?;
+            let mut item = Item(ptr::null_mut());
+            let current = password(profile, Some(&mut item));
+            checked_update(
+                current,
+                expected,
+                next,
+                |bytes| {
+                    if item.0.is_null() {
+                        return Err(IdentityError::Vault);
+                    }
+                    // Modify only the password of the same retained item whose
+                    // contents were compared. Null attributes preserve its metadata.
+                    status(unsafe {
+                        SecKeychainItemModifyAttributesAndData(
+                            item.0,
+                            ptr::null(),
+                            bytes.len() as u32,
+                            bytes.as_ptr().cast(),
+                        )
+                    })
+                },
+                || self.load(profile),
+            )
         }
 
         fn forget(&self, profile: &Profile) -> Result<(), IdentityError> {
@@ -422,5 +566,99 @@ impl Vault for Native {
 
     fn forget(&self, _: &Profile) -> Result<(), IdentityError> {
         Err(IdentityError::Vault)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn only_the_mailbox_service_is_eligible() {
+        let mut profile = Profile {
+            directory: Default::default(),
+            account: "mock".into(),
+            service: "com.mojomast.iarsee.native-mailbox.v1",
+            #[cfg(target_os = "linux")]
+            label: "mock",
+        };
+        assert_eq!(require_mailbox(&profile), Ok(()));
+        for service in [
+            "com.mojomast.iarsee.tailcat.v1",
+            "com.mojomast.iarsee.native-rooms.v1",
+            "com.mojomast.iarsee.native-mailbox.v1.extra",
+            "com.mojomast.iarsee.native-mailbox.v1\0",
+        ] {
+            profile.service = service;
+            assert_eq!(require_mailbox(&profile), Err(IdentityError::Vault));
+        }
+    }
+
+    #[test]
+    fn missing_malformed_and_conflicting_records_never_reach_update() {
+        let expected = Zeroizing::new([8; ENTRY_LEN]);
+        let next = Zeroizing::new([9; ENTRY_LEN]);
+        let attempt = |current| {
+            checked_update(
+                current,
+                &expected,
+                &next,
+                |_| panic!("unexpected write"),
+                || panic!("unexpected reload"),
+            )
+        };
+        for error in [IdentityError::Missing, IdentityError::Vault] {
+            assert_eq!(attempt(Err(error)), Err(error));
+        }
+        for len in [ENTRY_LEN - 1, ENTRY_LEN + 1] {
+            assert_eq!(
+                attempt(read_entry(&vec![8; len])),
+                Err(IdentityError::Invalid)
+            );
+        }
+        for index in 0..ENTRY_LEN {
+            let mut prior = expected.clone();
+            prior[index] ^= 1;
+            assert_eq!(attempt(Ok(prior)), Err(IdentityError::Exists));
+        }
+    }
+
+    #[test]
+    fn success_requires_a_fresh_matching_read_after_one_write() {
+        let prior = Zeroizing::new([3; ENTRY_LEN]);
+        let next = Zeroizing::new([4; ENTRY_LEN]);
+        for (read_back, result) in [
+            (Ok(next.clone()), Ok(())),
+            (Ok(prior.clone()), Err(IdentityError::Vault)),
+            (Err(IdentityError::Missing), Err(IdentityError::Vault)),
+        ] {
+            let wrote = Cell::new(false);
+            let outcome = checked_update(
+                Ok(prior.clone()),
+                &prior,
+                &next,
+                |value| {
+                    assert!(value == &next);
+                    assert!(!wrote.replace(true));
+                    Ok(())
+                },
+                || {
+                    assert!(wrote.get());
+                    read_back
+                },
+            );
+            assert_eq!(outcome, result);
+        }
+        assert_eq!(
+            checked_update(
+                Ok(prior.clone()),
+                &prior,
+                &next,
+                |_| Err(IdentityError::Vault),
+                || panic!("write failed")
+            ),
+            Err(IdentityError::Vault)
+        );
     }
 }
