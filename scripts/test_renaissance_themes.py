@@ -67,6 +67,35 @@ def contrast(a, b):
     return (high + 0.05) / (low + 0.05)
 
 
+def palette_pairs(p):
+    for base in BACKGROUNDS:
+        bg = resolve(p, p[base])
+        for key in FOREGROUNDS:
+            yield f"{key}/{base}", (resolve(p, p[key]), bg, 7 if key == "text" else 4.5)
+        yield f"border/{base}", (resolve(p, p["border"]), bg, 3)
+        for i, nick in enumerate(p["nicks"]):
+            yield f"nick[{i}]/{base}", (resolve(p, nick), bg)
+
+
+def display_pairs(p):
+    c = {key: resolve(p, p[key]) for key in COLORS}
+    accent, secondary = c["accent"], c["secondary"]
+    # channel.rs primary controls; shell.rs mentions and sidebar rows.
+    yield "primary / mention", (c["bg"], accent)
+    yield "primary hover", (c["bg"], secondary)
+    yield "secondary panel and channel hover", (c["text"], c["surface"])
+    selected = tint(accent, c["surface"], 26)
+    yield "selected channel", (accent, selected)
+    for state, base in (("surface", c["surface"]), ("raised", c["raised"]), ("selected", selected)):
+        yield f"unread badge/{state}", (secondary, tint(secondary, base, 24))
+    # timeline.rs and chat_window.rs highlight messages with dim(accent, 20).
+    highlight = tint(accent, c["bg"], 20)
+    for key in FOREGROUNDS:
+        yield f"{key}/highlight", (c[key], highlight)
+    for i, nick in enumerate(p["nicks"]):
+        yield f"nick[{i}]/highlight", (resolve(p, nick), highlight)
+
+
 class RenaissanceThemes(unittest.TestCase):
     def test_files_and_names(self):
         files = {p.name: p for p in THEMES.iterdir() if p.is_file() and p.suffix.lower() == ".json"}
@@ -103,42 +132,43 @@ class RenaissanceThemes(unittest.TestCase):
                     resolve(p, nick)
 
     def check_pair(self, label, foreground, background, minimum=4.5):
-        with self.subTest(pair=label):
-            ratio = contrast(foreground, background)
-            self.assertGreaterEqual(ratio, minimum, f"{label}: {ratio:.4f}:1 requires {minimum}:1")
+        ratio = contrast(foreground, background)
+        self.assertGreaterEqual(ratio, minimum, f"{label}: {ratio:.4f}:1 requires {minimum}:1")
+
+    def check_themes(self, pairs):
+        for filename in PACKS:
+            with self.subTest(filename=filename):
+                for label, pair in pairs(load(THEMES / filename)):
+                    with self.subTest(pair=label):
+                        self.check_pair(label, *pair)
 
     def test_palette_contrast(self):
-        for filename in PACKS:
-            with self.subTest(filename=filename):
-                p = load(THEMES / filename)
-                for base in BACKGROUNDS:
-                    bg = resolve(p, p[base])
-                    for key in FOREGROUNDS:
-                        self.check_pair(f"{key}/{base}", resolve(p, p[key]), bg, 7 if key == "text" else 4.5)
-                    self.check_pair(f"border/{base}", resolve(p, p["border"]), bg, 3)
-                    for i, nick in enumerate(p["nicks"]):
-                        self.check_pair(f"nick[{i}]/{base}", resolve(p, nick), bg)
+        self.check_themes(palette_pairs)
 
     def test_display_contrast(self):
+        self.check_themes(display_pairs)
+
+    def test_reject_low_contrast_mutations(self):
         for filename in PACKS:
-            with self.subTest(filename=filename):
-                p = load(THEMES / filename)
-                c = {key: resolve(p, p[key]) for key in COLORS}
-                accent, secondary = c["accent"], c["secondary"]
-                # channel.rs primary controls; shell.rs mentions and sidebar rows.
-                self.check_pair("primary / mention", c["bg"], accent)
-                self.check_pair("primary hover", c["bg"], secondary)
-                self.check_pair("secondary panel and channel hover", c["text"], c["surface"])
-                selected = tint(accent, c["surface"], 26)
-                self.check_pair("selected channel", accent, selected)
-                for state, base in (("surface", c["surface"]), ("raised", c["raised"]), ("selected", selected)):
-                    self.check_pair(f"unread badge/{state}", secondary, tint(secondary, base, 24))
-                # timeline.rs and chat_window.rs highlight messages with dim(accent, 20).
-                highlight = tint(accent, c["bg"], 20)
-                for key in FOREGROUNDS:
-                    self.check_pair(f"{key}/highlight", c[key], highlight)
-                for i, nick in enumerate(p["nicks"]):
-                    self.check_pair(f"nick[{i}]/highlight", resolve(p, nick), highlight)
+            p = load(THEMES / filename)
+            bad_nicks = ["$bg", *p["nicks"][1:]]
+            for pairs, label, changes in (
+                (palette_pairs, "text/bg", {"text": "$bg"}),
+                (palette_pairs, "nick[0]/bg", {"nicks": bad_nicks}),
+                (display_pairs, "text/highlight", {"text": "$bg"}),
+                (display_pairs, "nick[0]/highlight", {"nicks": bad_nicks}),
+                (display_pairs, "primary / mention", {"accent": "$bg"}),
+                (display_pairs, "primary hover", {"secondary": "$bg"}),
+                (display_pairs, "secondary panel and channel hover", {"text": "$surface"}),
+                (display_pairs, "unread badge/surface", {"secondary": "$surface"}),
+                (display_pairs, "unread badge/raised", {"secondary": "$raised"}),
+                (display_pairs, "unread badge/selected", {"secondary": "$surface"}),
+            ):
+                with self.subTest(filename=filename, pair=label):
+                    # Resolve before asserting so invalid tokens or missing pairs fail the test.
+                    pair = dict(pairs({**p, **changes}))[label]
+                    with self.assertRaisesRegex(AssertionError, re.escape(label) + ":"):
+                        self.check_pair(label, *pair)
 
 
 if __name__ == "__main__":
