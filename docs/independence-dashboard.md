@@ -21,14 +21,30 @@ only to its scenario. No initiative is release ready.
   exits before the other two members exchange messages, advance the epoch
   and exchange messages again. Both survivors share a process. Ordering is
   supplied by the fixture. The absent creator remains a member.
+- `1e7a2c5` · `independent_peers_after_creator_exit`: Alice, Bob and
+  Charlie run in three processes. Both survivors join before Alice exits.
+  Bob waits for a successful exit before sending, then the survivors
+  exchange messages on either side of a self-update. Trust and ordering
+  still come from the fixture. No restart, physical LAN or removal claim.
 - `6a3d61e` · `nonoverlapping_clients_deliver_one_prekey_message`: three
   sequential children publish, deposit and receive. The parent holds storage
   wrapping keys and orchestrates exits. A disposable one-use prepublication
   checkpoint, supplied pins and direct access to protected stores isolate
   this test from the service transport. No production rollback guarantee.
+- `2aa7eac` · separate missing-checkpoint, wrong-key and mismatched-pin
+  runs left the ciphertext queued without creating an inbox. The pin
+  mismatch consumed the disposable checkpoint.
+- `beb2345` · after a lost ACK, a fresh recipient process reads its
+  protected receipt and confirms the exact pending envelope. Reopening
+  finds one accepted record and an empty queue. The fixture broker keeps
+  its authenticated session; the original MLS device is dropped.
 - `interrupted_stop_prevents_one_sided_recovery`: an accepted Stop followed
   by worker cancellation before transmission prevents recovery on both
   devices. The chat can still accept a new offer.
+- `637e017` · Stop can overtake an approval. Its completion cannot release
+  the pending approval or allow another Share while that decision is queued.
+  If only one peer completes a reconnect before the next interruption,
+  the two clients may need to pair afresh.
 
 ## Flagship journey
 
