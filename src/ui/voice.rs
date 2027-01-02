@@ -192,7 +192,7 @@ impl Render for VoicePanel {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Command, VoicePanel};
 
     #[test]
     fn repeated_demo_steps_and_resume() {
