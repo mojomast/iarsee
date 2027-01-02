@@ -31,6 +31,10 @@ directly between the two operators.
   and link restoration. Keep both offline from the internet throughout;
   no public connectivity test is needed. Stop if isolation is uncertain.
 
+Compare both system clocks against the same offline time reference before
+pairing and after the reboots. Correct any drift while offline. A clock
+difference can make a fresh invitation appear invalid or expired.
+
 Use `/rooms` without signing into IRC. Stop on an unexpected peer, disclosure,
 unexplained data loss or a grant that survives revocation. Mark affected checks
 `fail`, leave unrun checks `skip` and perform cleanup even if the run stops.
@@ -45,13 +49,17 @@ later negative tests from these timings.
 
 1. **Start** when the first person selects **Create room** or **Join room**.
    Transfer a fresh guest card. The host checks the full guest fingerprint
-   against the guest screen. Transfer a new invitation privately. The guest
-   checks the destination against the host's actual LAN listener and compares
-   the complete host fingerprint with the host screen. Include both human
-   checks in the time. Cancel on any discrepancy.
+   against the guest screen. Transfer a new invitation privately. The host's
+   waiting screen shows the listening IPv4 address, port and full host
+   fingerprint. Compare all three with the guest's invitation preview.
+   Check that the address belongs to the host. Include these checks in the
+   time. Cancel if the listener is unclear or any detail differs.
 2. **Stop** when both screens show the connected chat. Send one distinct
    test message each way. Confirm each appears once and each sender obtains
-   a delivery receipt. Leave the room before starting the next attempt.
+   a delivery receipt. Choose **Leave room** on one device. Once the other
+   shows **Disconnected**, choose **Discard live chat & draft** there.
+   Repeat this sequence when a step says to leave and discard. **Hide room** keeps
+   the room and prevents a fresh setup.
 3. Round elapsed seconds **up** to the next whole second (minimum 1). Enter
    `fail` for a failed attempt, expiration, aborted pairing or failed message
    check, and `skip` for an unmeasured attempt. Never substitute a faster
@@ -72,9 +80,10 @@ later negative tests from these timings.
   the stale card. This check covers human review only.
 - [ ] `invitation_expiry` — create a separate invitation, wait beyond its
   120-second lifetime and verify it cannot open chat. Start afresh.
-- [ ] `single_use` — complete a pairing and leave promptly. Within its original
-  lifetime, try the consumed invitation again with the same devices. No second
-  chat may open. If it already expired, this check remains unobserved.
+- [ ] `single_use` — complete a pairing, leave and discard promptly. Without
+  restarting either client, have the same guest try the consumed invitation
+  again within its original lifetime. No second chat may open. If it already
+  expired, this check remains unobserved.
 - [ ] `delivery_states` — check both directions. Queued is local, sent is a
   stream submission, and delivered requires the peer client's receipt.
   A receipt makes no claim about a human reading the message.
@@ -92,7 +101,9 @@ Pair afresh. Keep both clients running for this section.
   sharing stops, the old state clears and chat still works. Require fresh
   bilateral consent and a blank board. Repeat with B revoking. Regrant and
   draw once more before cutting the link.
-- [ ] `partition` — retain an unsent draft on A. Disconnect B's test cable
+- [ ] `partition` — switch both devices to **Chat**. Send a distinct message
+  each way and confirm **Delivered to device** on both senders before the
+  cut. Leave an unsent draft on A. Disconnect B's test cable
   without leaving. Start one stopwatch at the cut. Have B try sending one
   new live message if the composer is still available. Record separate
   elapsed seconds to each disconnected screen (`disconnect_a_s`,
@@ -106,12 +117,16 @@ Pair afresh. Keep both clients running for this section.
   and time the first **Host again** or **Join again** selection until both
   chats reopen (`reconnect_s`). Use the same two devices, a new invitation
   and full checks. Each has five attempts; record a failed first attempt
-  even if a later retry succeeds. **Previous chat** and the draft must be
-  read-only, the new composer empty, and old text and receipts unchanged.
-  Verify fresh two-way messages without replay.
+  even if a later retry succeeds. On both devices, open **Previous chat**
+  and verify all retained text and receipts are unchanged, including the
+  two pre-cut messages and each sender's delivery label. The chat and A's
+  draft must be read-only. Choose **Back to current chat** and verify both
+  new composers are empty. Send fresh two-way messages and check that no
+  old text is replayed.
 - [ ] `fresh_grants` — neither side can edit the shared board on reconnect
   until both explicitly approve again. Check for blank state and no delayed
-  edits from the previous session. Leave.
+  edits from the previous session. Leave and discard so both devices show
+  the room chooser before saving identities.
 
 ## 5. Restart both devices and interrupt a protected exchange
 
@@ -122,13 +137,16 @@ Ordinary live chat cannot provide this evidence.
 - [ ] `protected_queue` — **Save identity** on each machine and privately
   retain the verification details for restore. Pair and set up one shared
   outbox. Compare the code's outbox ID and both fingerprints independently
-  before either confirmation. Leave. Queue one distinct message on each
-  side. Wait for each pending count to reach one. Close both clients.
+  before either confirmation. Wait for both devices to confirm creation,
+  then leave and discard. Select **Open protected outbox** in the chooser on
+  each device and queue one distinct message per side. Wait for each pending
+  count to reach one. Close both clients.
 - [ ] `offline_restarts` — disconnect both cables and reboot both **operating
-  systems**. Verify isolation again. Launch offline; expect no automatic
-  session or grant. Manually **Restore identity**, verify the original
-  fingerprints and review the same outbox on each. Check the original
-  pending items and counts. Reconnect only the isolated LAN. Recheck
+  systems**. Recheck isolation and both clocks before launching offline.
+  Expect no automatic session or grant. Choose **Restore identity** on both
+  devices, verify the original fingerprints and open the same outbox on
+  each. Check the original pending items and counts. Reconnect only the
+  isolated LAN. Recheck
   isolation and compare the destination, both pins and intended outgoing
   text before each exchange. Use a fresh card exchange and invitation.
 - [ ] `lost_ack` — note B's baseline incoming count. Choose **Include first

@@ -8,7 +8,9 @@ cargo test --locked --offline --bin iarsee peers::identity::rooms::outbox::tests
 
 These tests cover interrupted setup, missing or incorrect keys, stale review,
 exclusive access, missing or damaged lock markers and denial of key removal
-after a successful read. They need no OS credentials.
+after a successful read. They also simulate removal that succeeds but reports
+failure. The remaining ciphertext blocks replacement, while the device and
+both independent copies stay readable. These tests need no OS credentials.
 
 ## Optional native vault probe
 
@@ -27,14 +29,15 @@ requires no network connection.
 | [Linux](../LINUX.md) | Local Unix D-Bus session with Secret Service and an unlocked, persistent default collection distinct from the session collection. |
 
 The integration candidate workflow opts in only on a disposable GitHub-hosted
-Windows runner. It requires one successful test and does not print target
-identifiers. This verifies the backend in that runner environment only. The
+Windows runner. It rejects inherited child configuration, requires one passing
+test and checks a parent-only completion marker. Disposable identifiers stay
+out of the step summary. This verifies the backend in that runner environment only. The
 regular suite on developer machines leaves this probe ignored. To include
 other ignored tests without opting in, use `-- --include-ignored --skip native_vault::disposable_outbox`.
 
 The probe is ignored by default and checks for explicit consent before
-accessing the vault. Leave `IARSEE_OUTBOX_CHILD` and `IARSEE_OUTBOX_DIR_NAME`
-unset; the parent supplies them to its children. No application data directory
+accessing the vault. Leave `IARSEE_OUTBOX_CHILD`, `IARSEE_OUTBOX_DIR_NAME`
+and `IARSEE_OUTBOX_PROBE_REVISION` unset; the parent supplies them to its children. No application data directory
 override is needed.
 
 PowerShell in the disposable login:
@@ -55,7 +58,8 @@ macOS or Linux:
 IARSEE_TEST_OUTBOX_VAULT=disposable cargo test --locked --offline --bin iarsee -- --ignored --exact peers::identity::rooms::outbox::native_vault::disposable_outbox --nocapture
 ```
 
-Require **one passed test**. Zero selected tests provide no evidence. Record
+Require **one passed test** and `IARSEE_OUTBOX_PROBE_COMPLETE_V1`.
+Zero selected tests provide no evidence. Record
 the commit, OS, backend and result. Keep the printed target identifiers local
 until cleanup is confirmed.
 
@@ -71,7 +75,9 @@ until cleanup is confirmed.
 - A fresh test process retrieves the keys from the OS, verifies the binding,
   sequence, attempt ID and body, and reads both copies. After reviewed outbox
   deletion another process confirms its absence and recovers the draft and
-  transcript, including the sender label.
+  transcript, including the sender label. A final process checks that all
+  three credentials are absent. The parent verifies directory removal before
+  reporting success.
 
 The probe uses the outbox storage code and the encrypted draft and transcript
 formats directly. It bypasses application profile lookup and the copy UI.
@@ -86,7 +92,7 @@ appended. Windows displays `service/account`. The Linux item label is
 `iarsee disposable outbox test`. An occupied or inaccessible target stops
 setup. Cleanup checks the exact attempted value before deletion, verifies
 absence on success and retries outstanding entries on error or panic unwind.
-The temporary directory is removed separately on a best-effort basis.
+Failure paths attempt temporary directory removal on a best-effort basis.
 
 Forced termination, a locked vault or denied access can leave entries behind.
 Check the three printed targets in the disposable login's credential manager.

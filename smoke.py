@@ -11,6 +11,7 @@ from zipfile import ZipFile
 import win32con as wc
 import win32gui as gui
 import win32process
+import win32service
 import win32ui
 from PIL import Image, ImageChops
 
@@ -39,6 +40,8 @@ def capture(hwnd, dest):
 
 
 def main():
+    if not __debug__:
+        raise RuntimeError("Run smoke checks without Python optimization")
     ctypes.windll.user32.SetProcessDPIAware()
     args = sys.argv[1:]
     if args[:1] == ["--portable"]:
@@ -50,9 +53,10 @@ def main():
             if "--check-scroll" in extra:
                 # Always use a fresh profile, even when the caller has an override.
                 os.environ["IARSEE_DATA_DIR"] = str(Path(folder) / "scroll-profile")
+                evidence = Path(extra[extra.index("--evidence") + 1]) if "--evidence" in extra else Path("target")
                 run(exe, ["--behind", "SIZE:840:560", "ESC", "/settings", "WHEEL:-5",
                           "PAGEUP", "PAGEDOWN", "WHEEL:5", "ESC", "/plugin",
-                          "WHEEL:-4", "PAGEDOWN", "WHEEL:50"], exe.parent, check_scroll=True)
+                          "WHEEL:-4", "PAGEDOWN", "WHEEL:50"], exe.parent, check_scroll=True, evidence=evidence)
             else:
                 run(exe, extra, exe.parent)
             return
@@ -63,7 +67,7 @@ def main():
     run(exe, args)
 
 
-def run(exe, args, cwd=None, check_scroll=False):
+def run(exe, args, cwd=None, check_scroll=False, evidence=Path("target")):
     launch = [exe]
     behind = "--behind" in args
     if behind:
@@ -83,18 +87,36 @@ def run(exe, args, cwd=None, check_scroll=False):
     process = subprocess.Popen(launch, cwd=cwd, startupinfo=startup)
     hwnd = main_window = None
     try:
-        try:
-            code = process.wait(timeout=2.5)
-            raise RuntimeError(f"iarsee exited during launch: {code}")
-        except subprocess.TimeoutExpired:
-            pass
+        def desktop(thread):
+            return win32service.GetUserObjectInformation(
+                win32service.GetThreadDesktop(thread), win32service.UOI_NAME)
+
+        expected_desktop = desktop(ctypes.windll.kernel32.GetCurrentThreadId())
+
+        def owned(handle):
+            thread, pid = win32process.GetWindowThreadProcessId(handle)
+            return pid == process.pid and desktop(thread) == expected_desktop
+
         windows = []
         def collect(handle, _):
-            if gui.IsWindowVisible(handle) and win32process.GetWindowThreadProcessId(handle)[1] == process.pid:
+            if gui.IsWindowVisible(handle) and owned(handle):
                 windows.append(handle)
             return True
-        gui.EnumWindows(collect, None)
-        hwnd = next(h for h in windows if "iarsee" in gui.GetWindowText(h))
+        deadline = time.monotonic() + 30
+        while not hwnd:
+            if process.poll() is not None:
+                raise RuntimeError(f"iarsee exited during launch: {process.returncode}")
+            if time.monotonic() >= deadline:
+                raise TimeoutError("No iarsee window on the expected desktop")
+            windows.clear()
+            gui.EnumWindows(collect, None)
+            hwnd = next((h for h in windows if "iarsee" in gui.GetWindowText(h)), None)
+            if not hwnd:
+                time.sleep(.1)
+        # Let GPUI finish the first paint before testing caption hit targets.
+        time.sleep(.8)
+        if not owned(hwnd):
+            raise RuntimeError("Window ownership changed before capture")
         main_window = hwnd
         if behind:
             gui.SetWindowPos(hwnd, wc.HWND_BOTTOM, 0, 0, 0, 0,
@@ -114,7 +136,7 @@ def run(exe, args, cwd=None, check_scroll=False):
             assert code == expected, (name, code, expected)
         gui.SendMessage(hwnd, wc.WM_MOUSEMOVE, 0, width // 2 | (round(17 * scale) << 16))
         time.sleep(.15)
-        prefix = "target/dialog-scroll" if check_scroll else "target/preview"
+        prefix = evidence / ("dialog-scroll" if check_scroll else "preview")
         capture(hwnd, f"{prefix}.png")
         keys = {"F1": wc.VK_F1, "F10": wc.VK_F10, "ESC": wc.VK_ESCAPE, "RIGHT": wc.VK_RIGHT,
                 "DOWN": wc.VK_DOWN, "ENTER": wc.VK_RETURN, "UP": wc.VK_UP,
@@ -122,6 +144,8 @@ def run(exe, args, cwd=None, check_scroll=False):
                 "PAGEUP": wc.VK_PRIOR, "PAGEDOWN": wc.VK_NEXT}
         keys.update({f"F{n}": wc.VK_F1 + n - 1 for n in range(2, 10)})
         for i, command in enumerate(args):
+            if not owned(hwnd):
+                raise RuntimeError("Window ownership changed during smoke checks")
             if command in ("POPOUT", "DETACHED"):
                 windows.clear()
                 gui.EnumWindows(collect, None)
@@ -195,7 +219,7 @@ def run(exe, args, cwd=None, check_scroll=False):
                     if (changed > body.width * body.height * .01) != expected:
                         raise AssertionError(f"Unexpected scroll position after {command} at step {i}")
     finally:
-        if main_window and gui.IsWindow(main_window):
+        if main_window and gui.IsWindow(main_window) and owned(main_window):
             gui.PostMessage(main_window, wc.WM_CLOSE, 0, 0)
         try:
             process.wait(timeout=3)

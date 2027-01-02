@@ -108,7 +108,8 @@ def measure(archive, seconds, timeout, mode):
         startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
         startup.wShowWindow = 4  # SW_SHOWNOACTIVATE
         started = time.perf_counter()
-        process = subprocess.Popen([str(exe)], cwd=profile, env=env, startupinfo=startup)
+        # Resolve the bundled themes and plugins just like a portable launch.
+        process = subprocess.Popen([str(exe)], cwd=exe.parent, env=env, startupinfo=startup)
         try:
             while True:
                 if process.poll() is not None:

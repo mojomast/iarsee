@@ -4,16 +4,19 @@
 
 Use the **0.2.0 Independence development build** on both devices.
 Start with `/rooms` or **Chat → Private LAN rooms**. On the welcome
-screen, **Device & saved messages** opens the same controls. Use the
-arrow keys and Enter to select a choice, or type `/start` to return.
+screen, **Device & saved messages** opens the same controls. If you already
+have a room, choose **Return to room** or **Review disconnected room**.
+Use Tab, Shift+Tab or the arrow keys and Enter. Type `/start` to return.
 Opening this panel does not read saved credentials. No IRC connection,
 account, public relay or internet service is required. The devices must
-be reachable over IPv4. A firewall or guest Wi-Fi isolation can prevent
-this. To try two separate profiles on one machine, enter `127.0.0.1`.
+be reachable over IPv4. Hosts enter a private, link-local or loopback
+address without a port. Check that the clocks agree. A firewall or guest
+Wi-Fi isolation can prevent pairing. For two profiles on one machine, use `127.0.0.1`.
 
 1. Each launch starts with a new device. From `/rooms`, **Save identity**
    stores it in an encrypted profile with a dedicated key in the OS vault.
-   **Restore identity** is manual after restart. If the vault is unavailable,
+   Saving cannot overwrite a saved device. After restart, choose **Restore
+   identity** before pairing to reuse it. If the vault is unavailable,
    you can continue with a temporary device. Keep an independent record
    of verified fingerprints. Contacts keys and IRC names have no authority here.
 2. The guest opens **Join room**, copies the public device card and shares
@@ -28,7 +31,8 @@ this. To try two separate profiles on one machine, enter `127.0.0.1`.
    Clipboard history and other apps may retain copied setup information.
 4. Chat uses direct mutually authenticated TLS 1.3. Network observers see
    endpoints, timing and traffic sizes. Both members can copy what they
-   receive. Slash commands in this composer are literal messages. Queued
+   receive. Names allow 64 UTF-8 bytes and messages 4,096, without control
+   characters. Slash commands in this composer are literal messages. Queued
    means local, sent means submitted to the stream, and delivered means
    acknowledged by the peer's client. There are no human read receipts.
 5. **Creative Studio** starts on Pixel Board. **Friends** starts in
@@ -36,18 +40,28 @@ this. To try two separate profiles on one machine, enter `127.0.0.1`.
    Open Pixel Board or Checklist. Both people must allow the same app.
    Choose **Open read-only window** to keep either or both apps visible
    while you switch tabs. Edit in Rooms. Esc closes the extra window
-   and leaves sharing active. Hiding Rooms closes both extra windows.
-   Each can revoke it. A new grant starts with blank state. Rooms retain
-   up to 128 chat lines in memory. The device save excludes chats, drafts
+   and leaves sharing active. Scroll a detached checklist with the arrow
+   keys, Page Up/Down or Home/End. Hiding Rooms closes both extra windows.
+   Reopening one manually during this launch reuses its last normal position
+   and size, adjusted to fit a connected display.
+   Either person can revoke sharing. A new grant starts with blank state.
+   Rooms retain up to 128 chat lines in memory. Unconfirmed outgoing lines
+   take priority over older incoming and delivered messages. At 64 unconfirmed
+   messages, sending pauses and your draft stays in place until you try again.
+   The device save excludes chats, drafts
    and shared app data. Live sessions and their queues end on exit.
    The [protected outbox](#queue-text-for-delivery-after-restart) is separate.
    Each direction allows 16,384 events and 64 unacknowledged events.
 6. **Hide room** keeps the session and any sharing active. Use `/rooms` to
-    return. **Unread** marks new text until the current chat is visible.
-    The indicator hides names and message contents.
-    **Leave room** clears the live transcript and composer. A disconnect
-   clears app state and leaves the last 128 chat lines and unsent draft
-   until you discard them. After an interruption, **Review unconfirmed messages**
+   return. **Show unread** clears the local marker and opens a read-only
+   snapshot at the latest incoming message. **Review chat** opens the same
+   view for live or disconnected chat. Use ← for newer pages, → for older
+   pages and Page Up/Down to scroll. Go back for new messages and receipts.
+   The indicator hides names and message contents. **Leave room** clears
+   the live transcript and composer. A disconnect
+   clears app state and leaves the retained lines and unsent draft in memory.
+   Choose **Discard live chat & draft** before pairing afresh.
+   After an interruption, **Review unconfirmed messages**
    shows retained outgoing messages without a receipt. “Submission unconfirmed”
    means the client did not observe a completed write. “Sent · Delivery
    unconfirmed” means it observed a write but no acknowledgement. In either
@@ -62,7 +76,7 @@ this. To try two separate profiles on one machine, enter `127.0.0.1`.
    The text opens read-only. Copying it may leave it in clipboard history.
    **Delete saved copy…** requires confirmation before another draft can be saved.
    Closing the view ignores pending results; writes and deletions may still finish.
-9. **Save encrypted chat copy** keeps the last 128 chat lines from both sides
+9. **Save encrypted chat copy** keeps the retained chat lines from both sides
    in a separate local slot, with delivery labels as observed when you clicked.
    You can do this in chat or after disconnection. Later messages and receipts
    leave the copy unchanged. The copy excludes your composer and shared apps.
@@ -83,13 +97,14 @@ attempts across both roles. Cancelling setup leaves the interrupted chat
 and draft available. Starting a listener or joining consumes an attempt,
 even if you then cancel. Always exchange a new invitation.
 
-After reconnecting, **Previous chat** shows the interrupted messages and
-unsent draft read-only. The new composer starts empty. Nothing is resent,
+After reconnecting, **Previous chat** appears if there were messages or a
+draft. It opens read-only. The new chat starts in Classic with an empty composer. Nothing is resent,
 and apps need fresh permission from both people. Only the most recent
 interrupted chat is kept this way. Another successful reconnect replaces
 it; leaving, discarding or exiting clears it. Save a protected copy before
 reconnecting if you want to keep it. After a deliberate Leave or a restart,
-create a new room instead.
+create a new room instead. If either device hit a session limit or lacks
+the reconnect controls, both people must pair afresh.
 
 ### Queue text for delivery after restart
 
@@ -103,8 +118,9 @@ may belong to a different conversation. Close the view to return to chat.
 After a manual comparison, **Remember for this launch** lets you reopen that
 one outbox without comparing it again. Anyone using the open client can then
 reveal saved text. Use **Forget comparison** before handing over your device.
-The choice expires on restart. A mismatch blocks the open and clears the
-choice. It never starts a connection or approves a send.
+The choice expires on restart. A different chat partner requires a fresh
+comparison. If the stored outbox ID or either fingerprint changes, the
+remembered open fails. This option never connects or approves a send.
 
 1. Save or restore both devices before starting a live LAN room. In Chat,
    both choose **Set up protected outbox**. One person generates and copies
@@ -119,21 +135,31 @@ choice. It never starts a connection or approves a send.
    then open offline. Type a message and choose **Queue locally**. Check
    the pending count before closing. Unqueued text is discarded. After
    restarting, restore the same device and open the outbox again. If a
-   local save is uncertain, use **Retry local save** to check or complete the
-   same write. Closing that view discards the unsaved text.
+   local save is uncertain or you stop waiting, reopen the same outbox
+   outside chat during this launch. **Retry local save** checks the original
+   request and can complete it if the queue is unchanged. The recovery
+   copy stays in memory until confirmation, **Forget unsaved copy**, a
+   device change, or exit. A changed queue blocks a conflicting retry and
+   opens read-only. A different outbox cannot display the retained text.
+   Forgetting cannot undo a completed save.
+   After restarting, check the queue before typing the message again.
 4. Both people open their outboxes. By default each only receives. To send,
-   choose **Include first message**. One person hosts an exchange and the
-   other joins. Exchange a device card and a fresh invitation, review the
-   address, fingerprints and outgoing text, then confirm on each device.
+   choose **Include first message**. Queue or clear unsaved text first.
+   The guest shares a device card. The host reviews and confirms to create
+   a fresh invitation, then the guest reviews and confirms. Check the host
+   address and port, both fingerprints and any outgoing text. Cancelling
+   cannot recall submitted text.
    Both devices must be reachable at the same time.
 5. Reopen to review the result. Each direction exchanges at most one
    message. An acknowledgement means the peer device committed the message.
    It does not indicate that a person read it. After an interruption a
    pending message may already have arrived. Retry the original pending
-   item; typing it again creates a separate message.
+   item; typing it again creates a separate message. If the histories disagree,
+   stop retrying. Compare saved messages and receipt counts with your peer.
 
 Up to 64 outgoing messages of 4,096 UTF-8 bytes each can wait locally.
-Acknowledged text leaves the queue. Only the last 64 incoming messages are
+Text leaves the queue when the sender saves the matching receipt. If saving
+fails, the original item may still be pending. Only the last 64 incoming messages are
 kept. Deleting the outbox removes the local queue, received messages and
 key after confirmation. Your peer and backups may retain copies. Replacing
 one side with an old backup can disrupt delivery. Start a fresh outbox on
@@ -146,7 +172,8 @@ screen, and Developer opens Checklist. This is a local starting view.
 Your choice grants no permissions and leaves the other device's layout
 alone. Use Tab or Shift+Tab to move between controls, the arrow keys
 within the palette and board, and Enter or Space to activate a button.
-The checklist reserves 16 additions per device. Either person can
+The first board swatch erases. Checklist allows 16 reusable slots per
+device, each up to 64 UTF-8 bytes. Either person can
 complete or remove a row. Concurrent changes to one cell or row resolve
 to a single value. Use matching development builds on both ends.
 

@@ -54,10 +54,28 @@ app review, replays history under current fixture permissions and compares
 all 256 pixels. Divergence or missing approval for historical edits fails
 the combined restore. The operator holds the verified pins, actor mapping,
 scope, test keys and one-use witness outside the snapshot.
-The test supplies missed ciphertext in order; there is no automatic gap
-repair, production group UI, crash recovery or separate OS profile. It uses
+The fixture supplies missed ciphertext. There is no automatic retrieval,
+production group UI, crash recovery or separate OS profile. It uses
 no account, IRC, discovery or external service. The contention test separately
 exercises a losing invitation and a winning removal with a trusted sequencer.
+
+`journey::transcript` tests concurrent chat under one fixed, verified
+three-member roster. Each line records the author's observed message counts.
+Only lines with complete dependencies appear. Concurrent ties use the roster
+order. A receiver gets the second line first, suspends, resumes with composition
+paused and obtains the first line through another member. All devices then
+show the same transcript. Recovery checks progress against history; the
+checkpoint still relies on the operator's freshness witness.
+
+The fixture reserves space for missing predecessors within both the 128-line
+chat limit and the 256-entry combined history. Restoration rejects a checkpoint
+that cannot accommodate the missing lines. A missing or inconsistent
+dependency can block further chat. Conflicting versions of a sender's line
+are rejected locally; there is no reconciliation of differing first arrivals.
+The test assumes consistent sender histories and does not cover roster changes
+while lines are held. Application rejection after MLS processing can consume
+a message without adding it to history. Resending identical ciphertext may
+fail. The fixture has no repair path for content discarded at this boundary.
 
 `journey::poll` connects the public `iarsee_sdk::shared` poll to the same
 authenticated transport in a separate test. A trusted fixture orders three

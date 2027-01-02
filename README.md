@@ -189,7 +189,7 @@ The source checkout includes seven Wasm examples and the optional Maple package.
 | [0.1.2 · Supernintendo Chalmers](https://github.com/mojomast/iarsee/releases/tag/v0.1.2-windows.1) | Channel management, opt-in logins, layout restoration, scoped app automation and separate app windows. |
 | [0.1.3 · Vermont](https://github.com/mojomast/iarsee/releases/tag/v0.1.3-windows.1) | Local catalog, scripting, detached chats, trusted contacts, seasonal artwork and desktop ports. |
 | [0.1.4 · Ritz](https://github.com/mojomast/iarsee/releases/tag/v0.1.4) | Windows, Linux and macOS downloads, channel browser, Script Studio, marketplace, friends, group chat, desktop customization and unread navigation. |
-| **0.2.0 · Independence (in development)** | Private LAN messaging, manual reconnect, protected outbox and shared apps. Two-machine LAN and system vault validation pending. |
+| **0.2.0 · Independence (in development)** | Private LAN messaging, manual reconnect, protected outbox and shared apps. Windows Credential Manager passed a hosted restart probe. Physical LAN and macOS/Linux vault checks remain open. |
 | **Next** | Broader server and bouncer testing, keyboard access, versioned SDK tooling and scripting compatibility tests. |
 | **Validation** | Multi-monitor focus and scaling, real-device peer transfers, native packaging and signing. |
 

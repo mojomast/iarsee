@@ -49,11 +49,18 @@ jobs:
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           $probe = 'peers::identity::rooms::outbox::native_vault::disposable_outbox'
-          $result = cargo test --offline --locked --bin iarsee -- --ignored --exact $probe 2>&1
-          if ($LASTEXITCODE -ne 0 -or !($result -match 'test result: ok\. 1 passed;')) {
-            throw 'Native vault probe failed or was not selected.'
+          if ((Test-Path Env:IARSEE_OUTBOX_CHILD) -or (Test-Path Env:IARSEE_OUTBOX_DIR_NAME) -or
+              (Test-Path Env:IARSEE_OUTBOX_PROBE_REVISION)) {
+            throw 'Unexpected child configuration on the disposable runner.'
           }
-          Write-Output 'One native vault probe passed, including restart and cleanup.'
+          $result = cargo test --offline --locked --bin iarsee -- --ignored --exact $probe --show-output 2>&1
+          $exitCode = $LASTEXITCODE
+          $lines = @($result | ForEach-Object { "$_".Trim() })
+          if ($exitCode -ne 0 -or !($lines -match '^test result: ok\. 1 passed;') -or
+              @($lines -ceq 'IARSEE_OUTBOX_PROBE_COMPLETE_V1').Count -ne 1) {
+            throw 'Native vault probe did not confirm every phase and cleanup.'
+          }
+          "Windows Credential Manager on ${env:GITHUB_SHA}: one parent test passed; checked contention, restart, independent copies and cleanup." >> $env:GITHUB_STEP_SUMMARY
       - name: Build and collect notices
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
