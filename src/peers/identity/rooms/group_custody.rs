@@ -204,12 +204,14 @@ impl Slot {
 
     fn lock(&self, create: bool) -> Result<File, Failure> {
         if create {
-            let mut builder = fs::DirBuilder::new();
+            let builder = fs::DirBuilder::new();
             #[cfg(unix)]
-            {
+            let builder = {
                 use std::os::unix::fs::DirBuilderExt;
+                let mut builder = builder;
                 builder.mode(0o700);
-            }
+                builder
+            };
             builder
                 .create(&self.directory)
                 .map_err(|e| match e.kind() {
