@@ -335,7 +335,7 @@ async fn terminal(supervisor: &ReceiveSync, changes: &mut Changes) -> Phase {
 
 impl ReceiveSync {
     pub(super) async fn finish(
-        self,
+        mut self,
         reply: oneshot::Sender<Completion>,
         completion: Completion,
         stop: &mut watch::Receiver<bool>,
@@ -343,14 +343,20 @@ impl ReceiveSync {
     ) -> bool {
         let mut changes = self.subscribe();
         if *stop.borrow() || reply.send(completion).is_err() {
+            self.pause();
             return false;
         }
-        tokio::select! {
+        let finished = tokio::select! {
             biased;
             _ = stop.changed() => false,
             _ = tokio::time::sleep_until(deadline) => false,
             phase = terminal(&self, &mut changes) => phase == Phase::Finished,
+        };
+        if !finished {
+            self.revalidate(None);
         }
+        let _ = tokio::time::timeout_at(deadline, self.shutdown()).await;
+        finished
     }
 }
 
