@@ -24,8 +24,11 @@ only to its scenario. No initiative is release ready.
 - `1e7a2c5` · `independent_peers_after_creator_exit`: Alice, Bob and
   Charlie run in three processes. Both survivors join before Alice exits.
   Bob waits for a successful exit before sending, then the survivors
-  exchange messages on either side of a self-update. Trust and ordering
-  still come from the fixture. No restart, physical LAN or removal claim.
+  exchange messages on either side of a self-update. `9fd4900` adds a
+  second update removing the offline creator. Both survivors check the
+  two-member roster and exchange another authenticated request and reply.
+  Alice remains offline, so this run cannot demonstrate a failed decryption
+  by a removed member. Trust and ordering still come from the fixture.
 - `6a3d61e` · `nonoverlapping_clients_deliver_one_prekey_message`: three
   sequential children publish, deposit and receive. The parent holds storage
   wrapping keys and orchestrates exits. A disposable one-use prepublication
