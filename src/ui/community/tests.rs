@@ -41,8 +41,10 @@ fn policy(role: Role, generation: u64) -> Arc<Policy> {
     })
 }
 
+type StoredDirectory = (u64, Vec<u8>);
+
 #[derive(Default, Clone)]
-struct Memory(Rc<RefCell<Option<(u64, Vec<u8>)>>>);
+struct Memory(Rc<RefCell<Option<StoredDirectory>>>);
 
 impl Slot for Memory {
     type Bytes = Vec<u8>;
