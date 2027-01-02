@@ -10,6 +10,7 @@ use iarsee_room_core::{
 use std::sync::Arc;
 use zeroize::Zeroizing;
 
+pub(super) mod authority;
 mod flow;
 #[cfg(test)]
 mod tests;
