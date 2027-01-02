@@ -52,17 +52,18 @@ exit. Earlier successful commands commit individually.
    child with the temporary path in its environment. The parent pipes the
    store key, ordered public pins, time and expected revision over stdin.
    The child uses `checkpoint::Writer` to reopen, validate and commit at
-   second 10, then exits. It receives no device private state.
+   second 10, then exits. It receives no device private state. The parent
+   allows 20 seconds for the pipe handoff and process exit, then kills a
+   stalled child and allows up to two seconds to reap it.
 3. The parent verifies revision 2 and the exact checkpoint bytes, fills the
    remaining slots, commits revision 3 and drops both devices. Operator
    commands run in this same parent process. They have no fetch, decrypt,
    enqueue or ACK operation. `restart` exercises storage reopening; the
    parent survives with its temporary key and expected state.
 
-The checkpoint writer and queue fields are private to test modules. The
-exercise mirrors the version 1 snapshot wrapper, uses the existing serialized
-`Mailbox` and reads an occupancy projection. It compares every authenticated
-read with the expected revision and exact bytes retained for this run. This
+The writer and operator share the test-only `Mailbox` checkpoint codec,
+validation and aggregate metrics. The operator also checks the independent
+ordered pins, expected revision and exact bytes retained for this run. This
 assumes one trusted writer. The temporary key and reference buffers are
 cleared on drop; normal teardown removes the directory. An abrupt exit may
 leave encrypted files. Expiry preserves route and replay metadata and gives
@@ -71,8 +72,8 @@ observable. There is no recovery across independent invocations.
 
 ## Review required before self-hosting
 
-- **Service boundary:** extract the validated checkpoint API and redacted
-  metrics into shared code. Establish a dedicated service account, private
+- **Service boundary:** review the test-only checkpoint API and redacted
+  metrics for service use. Establish a dedicated service account, private
   local storage, reviewed vault provisioning, key separation, rotation,
   recovery and destruction. Keep endpoint MLS state and inbox keys on clients.
 - **Authentication and abuse:** the current caller handle trusts in-process

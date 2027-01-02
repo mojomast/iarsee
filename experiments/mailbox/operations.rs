@@ -1,86 +1,24 @@
 //! Disposable offline operator exercise. Only setup has MLS devices.
 use crate::{
-    mls::{Device, Envelope, Pin},
+    mls::{Device, Pin},
     queue::{MAX_BYTES, MAX_ITEM_BYTES, MAX_ITEMS, Mailbox, Status, TTL_SECONDS},
 };
 use iarsee_private_store::Store;
 use ring::rand::{SecureRandom, SystemRandom};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::{
-    io::Write,
-    path::{Path, PathBuf},
-    process::{Command, Stdio},
-};
+use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
-// checkpoint::Writer is private. Use its v1 shape and exercise the real
-// checkpoint reader/writer in a fresh process before handing off to operations.
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Snapshot<T = Mailbox> {
-    version: u8,
-    mailbox: T,
-}
-
-fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<Snapshot<T>, &'static str> {
-    let snapshot: Snapshot<T> = serde_json::from_slice(bytes).map_err(|_| "invalid checkpoint")?;
-    if snapshot.version != 1 {
-        return Err("unsupported checkpoint");
-    }
-    Ok(snapshot)
-}
-
-impl Snapshot {
-    fn encode(&self) -> Zeroizing<Vec<u8>> {
-        let bytes = Zeroizing::new(serde_json::to_vec(self).unwrap());
-        assert!(bytes.len() <= MAX_BYTES * 4 + 4096);
-        bytes
-    }
-}
-
-// Read-only projection of Mailbox's private fields for aggregate reporting.
-#[derive(Deserialize)]
-struct Occupancy {
-    now: u64,
-    pending: Vec<Pending>,
-}
-
-#[derive(Deserialize)]
-struct Pending {
-    envelope: Envelope,
-    expires: u64,
-}
-
-impl Occupancy {
-    fn report(&self, action: &'static str, expired: usize) -> String {
-        let count = self.pending.len();
-        let bytes: usize = self.pending.iter().map(|p| p.envelope.size()).sum();
-        let next = self
-            .pending
-            .first()
-            .map_or_else(|| "none".to_owned(), |p| (p.expires - self.now).to_string());
-        format!(
-            "action={action} health=ok pending={count}/{MAX_ITEMS} wire_bytes={bytes}/{MAX_BYTES} \
-             max_item_bytes={MAX_ITEM_BYTES} ttl_s={TTL_SECONDS} now_s={} \
-             next_expiry_in_s={next} expired={expired}",
-            self.now
-        )
-    }
-}
-
-fn checkpoint_restart(path: &Path, key: &[u8; 32], sender: &Pin, recipient: &Pin) {
-    let mut child = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "queue::checkpoint::queue_process_restart"])
-        .env("IARSEE_MAILBOX_TEST_REOPEN", path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let mut pipe = child.stdin.take().unwrap();
-    pipe.write_all(key).unwrap();
-    serde_json::to_writer(pipe, &(sender, recipient, 10_u64, 1_u64)).unwrap();
-    assert!(child.wait().unwrap().success(), "checkpoint restart failed");
+fn report(queue: &Mailbox, action: &'static str, expired: usize) -> String {
+    let metrics = queue.metrics();
+    let next = metrics
+        .next_expiry_in
+        .map_or_else(|| "none".to_owned(), |s| s.to_string());
+    format!(
+        "action={action} health=ok pending={}/{MAX_ITEMS} wire_bytes={}/{MAX_BYTES} \
+         max_item_bytes={MAX_ITEM_BYTES} ttl_s={TTL_SECONDS} now_s={} \
+         next_expiry_in_s={next} expired={expired}",
+        metrics.pending, metrics.wire_bytes, metrics.now
+    )
 }
 
 // The harness keeps an exact reference for this one run. Never accept an
@@ -88,6 +26,8 @@ fn checkpoint_restart(path: &Path, key: &[u8; 32], sender: &Pin, recipient: &Pin
 struct Service {
     path: PathBuf,
     key: Zeroizing<[u8; 32]>,
+    sender: Pin,
+    recipient: Pin,
     revision: u64,
     expected: Zeroizing<Vec<u8>>,
     store: Option<Store>,
@@ -99,10 +39,7 @@ impl Service {
         SystemRandom::new().fill(&mut *key).unwrap();
         let sender = Device::new("fixture sender");
         let recipient = Device::new("fixture recipient");
-        let mut snapshot = Snapshot {
-            version: 1,
-            mailbox: Mailbox::new(sender.pin(), recipient.pin()),
-        };
+        let mut queue = Mailbox::new(sender.pin(), recipient.pin());
         let enqueue = |queue: &mut Mailbox, id| {
             let package = recipient.publish().unwrap();
             let item = sender
@@ -110,26 +47,28 @@ impl Service {
                 .unwrap();
             assert_eq!(queue.put(sender.caller(), &item), Ok(Status::Stored));
         };
-        enqueue(&mut snapshot.mailbox, 1);
+        enqueue(&mut queue, 1);
         let mut store = Store::open(&path, *key).unwrap();
-        assert_eq!(store.commit(0, &snapshot.encode()).unwrap(), 1);
+        assert_eq!(queue.commit_checkpoint(&mut store, 0).unwrap().0, 1);
         drop(store);
-        checkpoint_restart(&path, &key, &sender.pin(), &recipient.pin());
-        snapshot.mailbox.advance(10).unwrap();
+        Mailbox::restart_checkpoint(&path, &key, &sender.pin(), &recipient.pin(), 10, 1);
+        queue.advance(10).unwrap();
         let mut service = Self {
             store: None,
             path,
             key,
+            sender: sender.pin(),
+            recipient: recipient.pin(),
             revision: 2,
-            expected: snapshot.encode(),
+            expected: queue.encode_checkpoint().unwrap(),
         };
         service.restart().unwrap();
-        let mut restored: Snapshot = decode(&service.read().unwrap()).unwrap();
+        let mut restored = service.read().unwrap();
         for id in 2..=MAX_ITEMS as u64 {
             if id > 2 {
-                restored.mailbox.advance(10).unwrap();
+                restored.advance(10).unwrap();
             }
-            enqueue(&mut restored.mailbox, id);
+            enqueue(&mut restored, id);
         }
         service.commit(&restored).unwrap();
         service
@@ -142,51 +81,39 @@ impl Service {
         Ok(())
     }
 
-    fn read(&self) -> Result<Zeroizing<Vec<u8>>, &'static str> {
-        let (revision, bytes) = self
-            .store
-            .as_ref()
-            .ok_or("store closed")?
-            .read()
-            .map_err(|_| "store unavailable")?
-            .ok_or("checkpoint absent")?;
-        let bytes = Zeroizing::new(bytes);
-        if revision != self.revision || bytes != self.expected {
-            return Err("unexpected checkpoint");
-        }
-        Ok(bytes)
+    fn read(&self) -> Result<Mailbox, &'static str> {
+        let (_, queue) = Mailbox::read_checkpoint(
+            self.store.as_ref().ok_or("store closed")?,
+            &self.sender,
+            &self.recipient,
+            Some((self.revision, &self.expected)),
+        )
+        .map_err(|_| "unexpected checkpoint")?;
+        Ok(queue)
     }
 
-    fn commit(&mut self, snapshot: &Snapshot) -> Result<(), &'static str> {
-        let bytes = snapshot.encode();
-        self.revision = self
-            .store
-            .as_mut()
-            .ok_or("store closed")?
-            .commit(self.revision, &bytes)
+    fn commit(&mut self, queue: &Mailbox) -> Result<(), &'static str> {
+        let store = self.store.as_mut().ok_or("store closed")?;
+        (self.revision, self.expected) = queue
+            .commit_checkpoint(store, self.revision)
             .map_err(|_| "commit uncertain; stop")?;
-        self.expected = bytes;
         Ok(())
     }
 
     fn expire(&mut self, now: u64) -> Result<String, &'static str> {
-        let bytes = self.read()?;
-        let before = decode::<Occupancy>(&bytes)?.mailbox;
-        let mut snapshot: Snapshot = decode(&bytes)?;
+        let mut queue = self.read()?;
+        let before = queue.metrics();
         let elapsed = now.checked_sub(before.now).ok_or("clock moved backward")?;
-        snapshot
-            .mailbox
-            .advance(elapsed)
-            .map_err(|_| "clock error")?;
-        let expired = before.pending.iter().filter(|p| p.expires <= now).count();
         if elapsed != 0 {
-            self.commit(&snapshot)?;
+            queue.advance(elapsed).map_err(|_| "clock error")?;
+            self.commit(&queue)?;
         }
-        let after = decode::<Occupancy>(&self.read()?)?.mailbox;
-        if after.now != now || after.pending.len() + expired != before.pending.len() {
+        let restored = self.read()?;
+        let after = restored.metrics();
+        if after.now != now || after.pending > before.pending {
             return Err("unexpected retention");
         }
-        Ok(after.report("expire", expired))
+        Ok(report(&restored, "expire", before.pending - after.pending))
     }
 
     fn run(&mut self, command: &str) -> Result<String, &'static str> {
@@ -205,8 +132,7 @@ impl Service {
                 return self.expire(now);
             }
         };
-        let occupancy = decode::<Occupancy>(&self.read()?)?.mailbox;
-        Ok(occupancy.report(action, 0))
+        Ok(report(&self.read()?, action, 0))
     }
 }
 
@@ -233,19 +159,13 @@ fn operator_retention_and_reopen() {
     let dir = scratch();
     let mut service = Service::start(dir.path().join("mailbox.sqlite"));
     let initial = service.run("health").unwrap();
-    let bytes = decode::<Occupancy>(&service.expected)
-        .unwrap()
-        .mailbox
-        .pending
-        .iter()
-        .map(|p| p.envelope.size())
-        .sum::<usize>();
+    let bytes = service.read().unwrap().metrics().wire_bytes;
     assert!(bytes > 0);
     assert_eq!(
         initial,
         format!(
             "action=health health=ok pending=4/4 wire_bytes={bytes}/16384 max_item_bytes=8192 \
-         ttl_s=300 now_s=30 next_expiry_in_s=270 expired=0"
+             ttl_s=300 now_s=30 next_expiry_in_s=270 expired=0"
         )
     );
     assert_eq!(
@@ -299,4 +219,33 @@ fn operator_retention_and_reopen() {
     assert_eq!(service.run("restart"), Err("restart failed"));
     assert_eq!(service.run("health"), Err("store closed"));
     assert!(!service.path.exists());
+}
+
+#[test]
+fn operator_checks_route_revision_and_exact_bytes_independently() {
+    let dir = scratch();
+    let mut service = Service::start(dir.path().join("mailbox.sqlite"));
+    let rejected = Err("unexpected checkpoint");
+    std::mem::swap(&mut service.sender, &mut service.recipient);
+    assert_eq!(service.run("health"), rejected);
+    std::mem::swap(&mut service.sender, &mut service.recipient);
+
+    service.revision -= 1;
+    assert_eq!(service.run("restart"), rejected);
+    service.revision += 1;
+
+    service.expected[0] ^= 1;
+    assert_eq!(service.run("expire=330"), rejected);
+    service.expected[0] ^= 1;
+    assert!(service.run("health").unwrap().contains("pending=4/4"));
+
+    // Even a matching reference cannot bypass the shared decoder.
+    service.expected = Zeroizing::new(b"{}".to_vec());
+    service.revision = service
+        .store
+        .as_mut()
+        .unwrap()
+        .commit(service.revision, &service.expected)
+        .unwrap();
+    assert_eq!(service.run("health"), rejected);
 }
