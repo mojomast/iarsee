@@ -31,7 +31,9 @@ REQUIRED = {
     *(f"catalog/maple/{leaf}" for leaf in ("maple.wat", "plugin.toml", "package.toml")),
     *(f"demos/ready-board/{demo}.json" for demo in ("gravity", "ready", "switches", "pixel")),
     *(f"themes/{theme}.json" for theme in
-      ("aurora", "ember", "graphite", "orbit", "paper", "vermont", "ritz")),
+      ("aurora", "ember", "graphite", "orbit", "paper", "vermont", "ritz",
+       "after-hours", "arcade", "candy", "electric-dreams", "green-machine",
+       "mainframe", "millennium", "personal-space", "treehouse", "workbench")),
     *(f"sdk/{name}" for name in sdk.FILES),
 }
 RESERVED = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"} | {
