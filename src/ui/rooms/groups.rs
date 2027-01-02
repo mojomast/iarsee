@@ -15,6 +15,7 @@ pub(super) mod recovery;
 pub(in crate::ui) use model::Op;
 use model::{
     Backend, Change, Click, Control, Direction, Entry, Fingerprint, Form, Model, Page, Projection,
+    setup::{self, Field, Step},
 };
 
 #[derive(Default)]
@@ -27,6 +28,12 @@ pub(super) struct Panel {
 }
 
 impl Panel {
+    /// Poll first. Only a fresh, explicit provisioner review may consume this
+    /// local plan. Recheck its generation on every asynchronous completion.
+    pub(super) fn staged(&self, device: Option<Fingerprint>) -> Option<(u64, &setup::Plan)> {
+        self.state.staged(device)
+    }
+
     pub(super) fn poll(&mut self) -> bool {
         let Some(worker) = &mut self.worker else {
             return false;
@@ -97,20 +104,36 @@ impl Rooms {
         } else {
             None
         };
-        if let Some(text) = panel.state.act(
+        let input = Zeroizing::new(input.unwrap_or_default());
+        if panel.state.setup.is_some() || matches!(op, Op::Act(_, Click::Setup(_))) {
+            panel
+                .state
+                .setup_action(op, input, self.service.device_pin());
+        } else if let Some(text) = panel.state.act(
             op,
-            Zeroizing::new(input.unwrap_or_default()),
+            input,
             panel.worker.as_mut().map(|w| w as &mut dyn Backend),
         ) {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
         }
-        let Page::Form(form) = panel.state.page else {
+        let (masked, value) = if let Some((field, value)) =
+            panel.state.setup.as_ref().and_then(setup::Draft::editor)
+        {
+            (field == Field::Card, value)
+        } else if let Page::Form(form) = panel.state.page {
+            (matches!(form, Form::Join | Form::Invite), "")
+        } else {
             panel.editor = None;
             return;
         };
         if panel.editor.is_none() {
-            let masked = matches!(form, Form::Join | Form::Invite);
-            let editor = cx.new(|cx| InputState::new(window, cx).masked(masked));
+            let editor = cx.new(|cx| {
+                let mut state = InputState::new(window, cx).masked(masked);
+                if !value.is_empty() {
+                    state.set_value(value.to_owned(), window, cx);
+                }
+                state
+            });
             cx.subscribe_in(&editor, window, |this, input, event, _, cx| {
                 match event {
                     InputEvent::Focus
@@ -147,6 +170,46 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 impl Iarsee {
+    fn group_setup(&self, draft: &setup::Draft, body: Div, buttons: Div) -> Div {
+        let panel = &self.rooms.groups;
+        let plan = &draft.plan;
+        let note = |s: &'static str| self.panel_note(s);
+        let body = body.child(note(
+            "Local draft only · Closing discards it. No group or invitations have been created.",
+        ));
+        match &draft.step {
+            Step::Edit(field) => return body
+                .children(panel.editor.as_ref().map(|input| self.panel_field(field.label(), None, input)))
+                .child(note("Choose Edit field to type, then Tab to the action."))
+                .child(buttons),
+            Step::Compare(peer) => return body
+                .child(self.group_fingerprint("PARTICIPANT · DIRECT DEVICE", peer.direct_pin))
+                .child(note("Compare the entire fingerprint with the participant over a separate trusted channel. Reject any mismatch. MLS verification is still required."))
+                .child(buttons),
+            _ => {}
+        }
+        let title = if panel.staged(self.rooms.service.device_pin()).is_some() {
+            "Approved locally · MLS setup still required"
+        } else if matches!(draft.step, Step::Review) {
+            "Review private group"
+        } else {
+            "Plan a private group"
+        };
+        body.child(self.display(title.to_owned(), self.ws.theme.accent, 17.))
+            .child(self.panel_note(format!("Name: {}", if plan.name.is_empty() { "Choose a name" } else { plan.name.as_str() })))
+            .child(self.panel_note(format!("Description: {}", if plan.description.is_empty() { "None" } else { plan.description.as_str() })))
+            .child(note(plan.privacy.label()))
+            .child(self.panel_note(format!("Workspace: {} · Your proposed role: {}", plan.workspace.name(), plan.creator_role.label())))
+            .child(note("Recovery unconfirmed · MLS keys, membership and recovery must be checked before use."))
+            .children(plan.local_direct.map(|pin| self.group_fingerprint("YOUR DIRECT DEVICE", pin)))
+            .children(plan.local_mls.map(|pin| self.group_fingerprint("YOUR MLS SIGNING KEY", pin)))
+            .when(plan.participants.is_empty(), |body| body.child(note("Add at least one participant using their direct device card. Up to eight devices.")))
+            .children(plan.participants.iter().enumerate().map(|(i,p)| col().flex_none()
+                .child(self.panel_note(format!("Participant {} · Proposed {}", i+1, p.role.label())))
+                .child(self.group_fingerprint("DIRECT DEVICE · COMPARED", p.direct_pin))))
+            .child(buttons)
+    }
+
     fn group_fingerprint(&self, title: &'static str, id: Fingerprint) -> Div {
         col()
             .flex_none()
@@ -192,6 +255,9 @@ impl Iarsee {
             return body.child(note(
                 "Waiting for the group service. Closing this panel won’t undo a submitted request.",
             ));
+        }
+        if let Some(draft) = &state.setup {
+            return self.group_setup(draft, body, buttons);
         }
         if let (Page::Form(form), Some(input)) = (state.page, &panel.editor) {
             let hint = match form {

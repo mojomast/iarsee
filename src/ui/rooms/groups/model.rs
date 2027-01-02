@@ -5,6 +5,9 @@
 use iarsee_room_core::group_status::{GroupStatus, RecoveryAction};
 use zeroize::Zeroizing;
 
+#[path = "setup.rs"]
+pub mod setup;
+
 pub type Fingerprint = [u8; 32];
 pub type Private = Zeroizing<String>;
 
@@ -275,6 +278,7 @@ pub enum Page {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Click {
+    Setup(setup::Action),
     Load,
     Saved(usize),
     Resume,
@@ -355,12 +359,14 @@ impl Expected {
 
 #[derive(Default)]
 pub struct Model {
+    pub setup: Option<setup::Draft>,
     pub projection: Option<Projection>,
     pub page: Page,
     pub saved: usize,
     pub notice: Option<&'static str>,
     generation: u64,
     pending: Option<(Ticket, Expected)>,
+    requires_reload: bool,
     open: bool,
 }
 
@@ -385,6 +391,16 @@ impl Model {
             return buttons;
         }
         let mut add = |label, click| buttons.push(Control(label, Op::Act(self.generation, click)));
+        if let Some(draft) = &self.setup {
+            draft.controls(&mut add);
+            return buttons;
+        }
+        if matches!(self.projection, None | Some(Projection::Index { .. }))
+            && self.page == Page::Main
+            && !self.requires_reload
+        {
+            add("Set up private group", Setup(setup::Action::Start));
+        }
         match (&self.projection, self.page) {
             (None, _) => add("Retry group service", Load),
             (_, Page::Form(form)) => {
@@ -552,6 +568,7 @@ impl Model {
     fn refuse(&mut self, reason: Refusal) {
         self.close();
         self.open = true;
+        self.requires_reload = matches!(reason, Refusal::UnknownOutcome);
         self.notice = Some(reason.message());
     }
 
