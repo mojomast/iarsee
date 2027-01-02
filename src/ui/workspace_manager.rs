@@ -2,7 +2,7 @@
 use super::*;
 use iarsee_workspaces::{
     AppReview, Application, BundledTemplate, Launcher, Panel, Permission, PermissionRequest,
-    Resource, SharedSuggestions, Template, Theme as SuggestedTheme, Widget,
+    PersonalPreferences, Resource, SharedSuggestions, Template, Theme as SuggestedTheme, Widget,
 };
 use std::sync::Arc;
 
@@ -16,6 +16,13 @@ const THEMES: [SuggestedTheme; 3] = [
     SuggestedTheme::Classic,
     SuggestedTheme::Studio,
     SuggestedTheme::Terminal,
+];
+const PANELS: [Panel; 5] = [
+    Panel::Chat,
+    Panel::Widget(Widget::ChannelList),
+    Panel::Widget(Widget::MemberList),
+    Panel::Application(Application::PixelBoard),
+    Panel::Application(Application::Checklist),
 ];
 const HELP_TOPICS: [Resource; 3] = [
     Resource::ChatHelp,
@@ -178,6 +185,13 @@ impl Manager {
                 "This launch already has 16 local workspaces. Export the templates you want to keep.",
             );
         }
+        if self
+            .copies
+            .iter()
+            .any(|copy| copy.launcher.manifest().id() == launcher.manifest().id())
+        {
+            return Err("Could not allocate a separate workspace identity. Try again.");
+        }
         self.copies.push(Local {
             source,
             display_name: None,
@@ -190,6 +204,9 @@ impl Manager {
     }
 
     fn copy_selected(&mut self) -> Feedback {
+        if self.reviewing() {
+            return Err("Finish reviewing the template first.");
+        }
         let (source, result) = match self.selected {
             Selection::Preset(preset) => (preset.name(), Launcher::new(&preset.template())),
             Selection::Local(i) => {
@@ -227,6 +244,33 @@ impl Manager {
         let launcher =
             Launcher::new(reviewed).map_err(|_| "Could not create a fresh workspace.")?;
         self.add("Imported", launcher)
+    }
+
+    // Only the confirmed, device-bound storage review can supply preferences.
+    // File, clipboard and room suggestions all use apply_import instead.
+    pub(super) fn restore_protected(
+        &mut self,
+        template: &Template,
+        preferences: PersonalPreferences,
+    ) -> Result<(), &'static str> {
+        if self.reviewing() {
+            return Err("Finish reviewing the template first.");
+        }
+        let mut launcher =
+            Launcher::new(template).map_err(|_| "Could not restore this workspace.")?;
+        *launcher.preferences_mut() = preferences;
+        let message = self.add("Restored", launcher)?;
+        self.feedback = Ok(message);
+        Ok(())
+    }
+
+    fn personalize(&mut self, change: impl FnOnce(&mut PersonalPreferences)) -> Feedback {
+        let launcher = self
+            .selected_launcher_mut()
+            .ok_or("Select a local copy first.")?;
+        change(launcher.preferences_mut());
+        self.invalidate();
+        Ok("Local view changed. Save a protected copy to keep it across launches.")
     }
 
     fn decline_import(&mut self) -> Feedback {
@@ -274,6 +318,24 @@ impl Manager {
 
     fn toggle_request(&mut self, app: Application) -> Feedback {
         self.edit(|draft| toggle(&mut draft.permission_requests, edit_request(app)))
+    }
+
+    fn set_panel(&mut self, panel: Panel, primary: Option<bool>) -> Feedback {
+        self.edit(|draft| {
+            let layout = &mut draft.layout;
+            layout.primary.retain(|&p| p != panel);
+            layout.secondary.retain(|&p| p != panel);
+            match primary {
+                Some(true) => layout.primary.push(panel),
+                Some(false) => layout.secondary.push(panel),
+                None => {
+                    draft.resources.retain(|&topic| help_panel(topic) != panel);
+                    draft
+                        .permission_requests
+                        .retain(|r| Panel::Application(r.application) != panel);
+                }
+            }
+        })
     }
 
     // Swap neighboring slots, including across the boundary between the two regions.
@@ -326,11 +388,23 @@ fn theme_name(theme: SuggestedTheme) -> &'static str {
 }
 
 impl Iarsee {
+    pub(super) fn workspace_view(&self) -> (bool, u32) {
+        let Some(launcher) = self.workspace_manager.selected_launcher() else {
+            return (false, self.ws.theme.accent);
+        };
+        let accent = match launcher.effective_theme() {
+            SuggestedTheme::Classic => self.ws.theme.accent,
+            SuggestedTheme::Studio => self.ws.theme.secondary,
+            SuggestedTheme::Terminal => 0x59bf83,
+        };
+        (launcher.preferences().compact, accent)
+    }
+
     pub(super) fn workspace_action_current(&self, generation: &Arc<()>) -> bool {
         self.workspace_manager.accepts(
             generation,
             self.overlay,
-            self.creator_storage.blocking() || self.ws.results.is_some(),
+            self.creator_storage.blocking() || self.file_pending() || self.ws.results.is_some(),
         )
     }
 
@@ -367,7 +441,11 @@ impl Iarsee {
                 }
                 window.focus(&this.panel_focus, cx);
                 let manager = &mut this.workspace_manager;
+                let reviewing = manager.reviewing();
                 manager.feedback = click(manager, cx);
+                if reviewing != manager.reviewing() {
+                    this.dialog_scroll.set_offset(point(px(0.), px(0.)));
+                }
                 if let Some(launcher) = manager.selected_launcher() {
                     this.workspace_apps.reconcile(launcher);
                 }
@@ -462,6 +540,7 @@ impl Iarsee {
             .child(theme)
             .child(self.panel_note("Suggestions leave your desktop theme unchanged."));
         let layout = &shared.layout;
+        let (compact, accent) = self.workspace_view();
         let count = layout.panels().count();
         for (i, &panel) in layout.panels().enumerate() {
             let primary = i < layout.primary.len();
@@ -471,6 +550,8 @@ impl Iarsee {
                 .px_2()
                 .py_1()
                 .bg(rgb(t.surface))
+                .when(editable && compact, |s| s.py(px(0.)).gap_1())
+                .when(editable, |s| s.border_l_2().border_color(rgb(accent)))
                 .child(tag(if primary { "Primary" } else { "Secondary" }, t.muted))
                 .child(tag(panel_name(panel), t.text))
                 .child(div().flex_1());
@@ -642,7 +723,66 @@ impl Iarsee {
             requests = requests
                 .child(self.panel_note("This layout has no apps that can request permission."));
         }
-        section.child(requests)
+        section = section.child(requests)
+            .child(tag("Panels", t.text))
+            .child(self.panel_note("Keep one or more primary panels. Removing a panel drops its help and request. Local app contents stay in this copy until exit."));
+        for (i, panel) in PANELS.into_iter().enumerate() {
+            let primary = shared.layout.primary.contains(&panel);
+            let secondary = shared.layout.secondary.contains(&panel);
+            let movable = !primary || shared.layout.primary.len() > 1;
+            let mut line = row()
+                .flex_wrap()
+                .gap_1()
+                .child(tag(panel_name(panel), t.text));
+            for (id, label, destination, available) in [
+                ("panel-primary", "To primary", Some(true), !primary),
+                (
+                    "panel-secondary",
+                    "To secondary",
+                    Some(false),
+                    !secondary && movable,
+                ),
+                (
+                    "panel-remove",
+                    "Remove",
+                    None,
+                    (primary || secondary) && movable,
+                ),
+            ] {
+                if available {
+                    line = line.child(self.workspace_option(self.workspace_button(
+                        cx,
+                        (id, i),
+                        label,
+                        false,
+                        move |m, _| m.set_panel(panel, destination),
+                    )));
+                }
+            }
+            section = section.child(line);
+        }
+        section
+    }
+
+    fn workspace_preferences(&self, launcher: &Launcher, cx: &Context<Self>) -> Div {
+        let preferences = launcher.preferences();
+        let mut choices = row().flex_wrap().gap_1();
+        for (i, choice) in std::iter::once(None).chain(THEMES.map(Some)).enumerate() {
+            choices = choices.child(self.workspace_option(self.workspace_button(
+                cx,
+                ("workspace-personal-theme", i),
+                choice.map(theme_name).unwrap_or("Follow suggestion"),
+                preferences.theme_override == choice,
+                move |m, _| m.personalize(|p| p.theme_override = choice),
+            )));
+        }
+        col().flex_none().gap_1()
+            .child(tag("LOCAL VIEW · NEVER EXPORTED", self.ws.theme.accent))
+            .child(self.panel_note("Style the panel list and offline apps for this copy. Protected saving remembers these choices."))
+            .child(choices.child(self.workspace_option(self.workspace_button(
+                cx, "workspace-compact", "Compact spacing", preferences.compact,
+                |m, _| m.personalize(|p| p.compact = !p.compact),
+            ))))
     }
 
     fn workspace_name_field(
@@ -797,7 +937,11 @@ impl Iarsee {
                 }
             }
         }
-        panel = panel.child(actions).child(self.workspace_preview(
+        panel = panel.child(actions);
+        if self.rooms.definition_owner().is_some() && !self.file_pending() {
+            panel = panel.child(self.protected_copy_controls(cx));
+        }
+        panel = panel.child(self.workspace_preview(
             template.shared(),
             manager.selected_launcher().is_some(),
             cx,
@@ -809,8 +953,10 @@ impl Iarsee {
                 .child(self.workspace_decisions(launcher, cx))
                 .child(self.workspace_apps_panel(cx));
         }
-        if manager.selected_launcher().is_some() {
-            panel = panel.child(self.workspace_options(template.shared(), cx));
+        if let Some(launcher) = manager.selected_launcher() {
+            panel = panel
+                .child(self.workspace_preferences(launcher, cx))
+                .child(self.workspace_options(template.shared(), cx));
         }
         panel = panel.child(tag("TEMPLATE JSON", t.muted))
             .child(self.panel_note("Only suggestions and permission requests are exported. Clipboard history may keep a copy."))
@@ -1151,6 +1297,120 @@ mod tests {
         manager.revert().unwrap();
         assert_eq!(manager.selected_template(), preset.template());
         assert_eq!(manager.selected_launcher().unwrap().manifest().id(), id);
+    }
+
+    #[test]
+    fn custom_panels_remove_dependent_suggestions_and_require_new_decisions() {
+        let mut manager = Manager::new();
+        manager.copy_selected().unwrap();
+        let classic = manager.selected_template();
+        assert!(manager.set_panel(Panel::Chat, None).is_err());
+        assert_eq!(classic, manager.selected_template());
+        let app = Application::Checklist;
+        let panel = Panel::Application(app);
+        manager.set_panel(panel, Some(true)).unwrap();
+        manager.toggle_help(Resource::ChecklistHelp).unwrap();
+        manager.toggle_request(app).unwrap();
+        manager.decide(app, AppReview::Enabled).unwrap();
+        manager.set_panel(panel, Some(false)).unwrap();
+        assert_eq!(reviews(&manager), [AppReview::Pending]);
+        assert_eq!(
+            manager
+                .selected_template()
+                .shared()
+                .permission_requests
+                .len(),
+            1
+        );
+        manager.set_panel(panel, None).unwrap();
+        assert_eq!(manager.selected_template(), classic);
+        manager.set_panel(panel, Some(true)).unwrap();
+        assert_eq!(reviews(&manager), [AppReview::Pending]);
+    }
+
+    #[test]
+    fn fresh_profile_and_protected_relaunch_get_separate_empty_launchers() {
+        let app = Application::Checklist;
+        let panel = Panel::Application(app);
+        let mut creator = Manager::new();
+        creator.select(Selection::Preset(BundledTemplate::CreativeStudio));
+        creator.copy_selected().unwrap();
+        creator.swap(0).unwrap();
+        creator.toggle_request(app).unwrap();
+        creator.rename("Private label").unwrap();
+        creator.decide(app, AppReview::Enabled).unwrap();
+        creator
+            .decide(Application::PixelBoard, AppReview::Declined)
+            .unwrap();
+        let Surface::Checklist(list) = creator
+            .selected_launcher_mut()
+            .unwrap()
+            .launch(panel)
+            .unwrap()
+        else {
+            panic!()
+        };
+        list.set_item(0, "Private task", true).unwrap();
+        let template = creator.selected_template();
+        let id = creator.selected_launcher().unwrap().manifest().id();
+        let approvals = reviews(&creator);
+        let generation = creator.generation();
+        creator
+            .personalize(|p| {
+                p.compact = true;
+                p.theme_override = Some(SuggestedTheme::Terminal);
+            })
+            .unwrap();
+        assert!(!creator.accepts(&generation, Some(Overlay::Workspaces), false));
+        assert_eq!(reviews(&creator), approvals);
+        let preferences = creator.selected_launcher().unwrap().preferences().clone();
+        let json = creator.export().unwrap();
+        assert_eq!(json.as_bytes(), template.export_json().unwrap());
+
+        let mut recipient = Manager::new();
+        recipient.review_json(json.as_bytes()).unwrap();
+        assert!(recipient.selected_launcher().is_none());
+        assert!(
+            recipient
+                .restore_protected(&template, preferences.clone())
+                .is_err()
+        );
+        recipient.apply_import().unwrap();
+        let imported = recipient.selected_launcher().unwrap();
+        assert_eq!(
+            imported.preferences(),
+            &super::PersonalPreferences::default()
+        );
+        let imported_id = imported.manifest().id();
+
+        let mut restarted = Manager::new();
+        restarted
+            .restore_protected(&template, preferences.clone())
+            .unwrap();
+        let restored = restarted.selected_launcher().unwrap();
+        assert_eq!(restored.preferences(), &preferences);
+        assert_eq!(restored.effective_theme(), SuggestedTheme::Terminal);
+        assert_ne!(restored.manifest().id(), imported_id);
+        for manager in [&mut recipient, &mut restarted] {
+            assert_ne!(manager.selected_launcher().unwrap().manifest().id(), id);
+            assert_eq!(manager.copies[0].display_name, None);
+            assert_eq!(manager.export().unwrap(), json);
+            assert_eq!(reviews(manager), [AppReview::Pending; 2]);
+            assert!(matches!(
+                manager.selected_launcher_mut().unwrap().launch(panel),
+                Err(LaunchError::ReviewRequired)
+            ));
+            manager.decide(app, AppReview::Enabled).unwrap();
+            let Surface::Checklist(list) = manager
+                .selected_launcher_mut()
+                .unwrap()
+                .launch(panel)
+                .unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(list.item(0), None);
+        }
     }
 
     #[test]

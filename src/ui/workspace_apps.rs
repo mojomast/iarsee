@@ -311,20 +311,18 @@ impl Iarsee {
         let Some(launcher) = self.workspace_manager.selected_launcher() else {
             return div();
         };
-        let mut controls = row()
-            .flex_wrap()
-            .gap_1()
-            .child(tag("OFFLINE", self.ws.theme.muted));
+        let (compact, accent) = self.workspace_view();
+        let mut controls = row().flex_wrap().gap_1().child(tag("OFFLINE", accent));
         let mut content = None;
         let mut available = false;
-        for (app, show, hide) in [
-            (Application::Checklist, "Open Checklist", "Hide Checklist"),
-            (
-                Application::PixelBoard,
-                "Open Pixel Board",
-                "Hide Pixel Board",
-            ),
-        ] {
+        for entry in launcher.entries() {
+            let Panel::Application(app) = entry.panel else {
+                continue;
+            };
+            let (show, hide) = match app {
+                Application::Checklist => ("Open Checklist", "Hide Checklist"),
+                Application::PixelBoard => ("Open Pixel Board", "Hide Pixel Board"),
+            };
             let Some(target) = Target::enabled(launcher, app) else {
                 continue;
             };
@@ -354,7 +352,14 @@ impl Iarsee {
         if !available {
             return div();
         }
-        col().flex_none().gap_1().child(controls).children(content)
+        col()
+            .flex_none()
+            .gap_1()
+            .child(controls)
+            .children(content)
+            .when(!compact, |s| s.p_2().gap_2())
+            .border_l_2()
+            .border_color(rgb(accent))
     }
 
     fn local_checklist(
@@ -434,7 +439,7 @@ impl Iarsee {
         cx: &Context<Self>,
     ) -> Div {
         let t = &self.ws.theme;
-        let hover = t.accent;
+        let (compact, hover) = self.workspace_view();
         let palette = col()
             .flex_none()
             .gap_1()
@@ -485,7 +490,7 @@ impl Iarsee {
                             Control::Paint(x, y),
                             cx,
                         )
-                        .size(px(11.))
+                        .size(px(if compact { 9. } else { 11. }))
                         .bg(rgb(COLORS
                             .get(usize::from(color))
                             .copied()

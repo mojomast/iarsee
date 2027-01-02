@@ -1,9 +1,70 @@
 //! One reviewed definition per tool and saved device. No startup vault access.
 use super::*;
-use crate::peers::identity::definitions::{self, Definition, Kind};
+use crate::peers::identity::definitions::{
+    self, Kind,
+    workspace_copy::{self, Copy as WorkspaceCopy},
+};
 use iarsee_studio::{Project, review};
 use iarsee_workspaces::{Application, Panel, Permission, Resource, Template, Widget};
 use std::sync::Arc;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Definition {
+    Studio(Project),
+    Workspace(WorkspaceCopy),
+}
+
+type Write = (u64, Option<Definition>, Option<Definition>);
+
+fn transact(
+    owner: [u8; 32],
+    kind: Kind,
+    write: Option<Write>,
+) -> Result<(u64, Option<Definition>), String> {
+    const WRONG: &str = "The reviewed definition belongs to a different tool.";
+    match kind {
+        Kind::Workspace => {
+            let extract = |value| match value {
+                None => Ok(None),
+                Some(Definition::Workspace(c)) => Ok(Some(c)),
+                _ => Err(WRONG),
+            };
+            let request = match write {
+                None => None,
+                Some((revision, previous, value)) => {
+                    Some(((revision, extract(previous)?), extract(value)?))
+                }
+            };
+            let (revision, copy) = workspace_copy::run(owner, request)?;
+            Ok((revision, copy.map(Definition::Workspace)))
+        }
+        Kind::Studio => {
+            let extract = |value| match value {
+                None => Ok(None),
+                Some(Definition::Studio(p)) => Ok(Some(definitions::Definition::Studio(p))),
+                _ => Err(WRONG),
+            };
+            if let Some((revision, previous, value)) = write {
+                return definitions::save(
+                    owner,
+                    kind,
+                    revision,
+                    extract(previous)?,
+                    extract(value)?,
+                )
+                .map(|revision| (revision, None));
+            }
+            let (revision, value) = definitions::load(owner, kind)?;
+            match value {
+                None => Ok((revision, None)),
+                Some(definitions::Definition::Studio(p)) => {
+                    Ok((revision, Some(Definition::Studio(p))))
+                }
+                _ => Err(WRONG.into()),
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Op {
@@ -85,6 +146,23 @@ fn studio_details(
     Ok(format!("{heading}\n{report}"))
 }
 
+impl Review {
+    fn studio_report(&self, canvas: Option<&Project>) -> Result<Option<String>, String> {
+        let candidate = match &self.candidate {
+            Some(Definition::Studio(p)) => Some(p),
+            _ => None,
+        };
+        match (&self.stored, candidate) {
+            (Some(Definition::Studio(stored)), current) => {
+                // A read-only canvas can be compared but cannot become a save candidate.
+                studio_details(stored, current.or(canvas), self.confirm).map(Some)
+            }
+            (None, Some(p)) => Ok(Some(format!("Current project\n{}", review::inspect(p)?))),
+            _ => Ok(None),
+        }
+    }
+}
+
 fn workspace_details(template: &Template) -> String {
     // Validated templates bound each region to eight panels, help to three
     // topics and permission requests to two. Preserve the order of each list.
@@ -144,7 +222,21 @@ fn describe(value: Option<&Definition>) -> String {
             p.controls.len(),
             p.revision
         ),
-        Some(Definition::Workspace(t)) => workspace_details(t),
+        Some(Definition::Workspace(copy)) => {
+            let theme = copy
+                .preferences
+                .theme_override
+                .map_or_else(|| "Follow suggestion".to_owned(), |t| format!("{t:?}"));
+            let spacing = if copy.preferences.compact {
+                "Compact"
+            } else {
+                "Standard"
+            };
+            format!(
+                "{}\nLocal view: {theme} · {spacing} spacing",
+                workspace_details(&copy.template)
+            )
+        }
     }
 }
 
@@ -157,15 +249,31 @@ impl Iarsee {
             )),
             Overlay::Workspaces if !self.workspace_manager.reviewing() => Some((
                 Kind::Workspace,
-                Some(Definition::Workspace(
-                    self.workspace_manager.selected_template(),
-                )),
+                Some(Definition::Workspace(WorkspaceCopy {
+                    template: self.workspace_manager.selected_template(),
+                    preferences: self
+                        .workspace_manager
+                        .selected_launcher()
+                        .map(|launcher| launcher.preferences().clone())
+                        .unwrap_or_default(),
+                })),
             )),
             _ => None,
         }
     }
 
     pub(super) fn definition_controls(&self, cx: &Context<Self>) -> Div {
+        // The manager places this beside the selected copy when a device is available.
+        if self.overlay == Some(Overlay::Workspaces)
+            && !self.creator_storage.blocking()
+            && self.rooms.definition_owner().is_some()
+        {
+            return col();
+        }
+        self.protected_copy_controls(cx)
+    }
+
+    pub(super) fn protected_copy_controls(&self, cx: &Context<Self>) -> Div {
         let state = &self.creator_storage;
         let Some((kind, _)) = self.definition_candidate() else {
             return col();
@@ -185,6 +293,7 @@ impl Iarsee {
                 .child(label)
                 .on_click(cx.listener(move |this, _, window, cx| {
                     if this.file_pending()
+                        || this.ws.results.is_some()
                         || !Arc::ptr_eq(&token, &this.creator_storage.token)
                         || !Arc::ptr_eq(&workspace, &this.workspace_manager.generation())
                         || !std::rc::Rc::ptr_eq(&studio, &this.app_studio.click_token)
@@ -214,13 +323,20 @@ impl Iarsee {
             ));
         }
         let Some(owner) = self.rooms.definition_owner() else {
+            if state.review.is_some() {
+                return panel.child(button("Device unavailable · Back", Op::Cancel));
+            }
             return panel.child(self.panel_note(
                 "For encrypted local saving, first save or restore your device in LAN rooms.",
             ));
         };
         let Some(review) = &state.review else {
             return panel.child(row().child(button("Review protected copy…", Op::Read)))
-                .child(self.panel_note("One definition per tool on this saved device. No votes, app contents or permissions."));
+                .child(self.panel_note(if kind == Kind::Workspace {
+                    "One encrypted template and local view. Restore your device after relaunch, then review here. Names, app data and approvals stay in this session."
+                } else {
+                    "One definition per tool on this saved device. No votes, app contents or permissions."
+                }));
         };
         if owner != review.owner || kind != review.kind {
             return panel.child(button("Device changed · Back", Op::Cancel));
@@ -238,18 +354,19 @@ impl Iarsee {
             .flex_wrap()
             .gap_2()
             .child(button("Cancel", Op::Cancel));
-        if let Some(Definition::Studio(stored)) = &review.stored {
-            // Include a read-only project in the comparison without making it savable.
-            let current = self.app_studio.current_project();
-            let Ok(report) = studio_details(stored, current, review.confirm) else {
+        match review.studio_report(self.app_studio.current_project()) {
+            Ok(Some(report)) => panel = panel.child(Label::new(report).selectable(true)),
+            Ok(None) => {}
+            Err(_) => {
                 return panel
                     .child(self.panel_note("Could not verify the project details. Review again."))
                     .child(row);
-            };
-            panel = panel.child(Label::new(report).selectable(true));
+            }
         }
         if let Some(operation) = review.confirm {
             return panel.child(self.panel_note(match operation {
+                Op::Open if kind == Kind::Workspace => "Restore the stored template and local view as a new copy? Apps start empty and pending. Existing copies stay intact.",
+                Op::Replace if kind == Kind::Workspace => "Replace the protected slot with the current template and local view? No name, app contents or approvals will be saved.",
                 Op::Open=>"Replace the active Studio project with the saved definition? Unsaved changes and preview state will be lost.",
                 Op::Clear=>"Clear this protected copy? The key and empty record remain. Files and open work are unchanged.",
                 _=>"Save the current definition in this slot? Any previous protected copy will be replaced.",
@@ -261,7 +378,7 @@ impl Iarsee {
                     if kind == Kind::Studio {
                         "Resume project…"
                     } else {
-                        "Review template"
+                        "Restore as new copy…"
                     },
                     Op::Open,
                 ))
@@ -301,7 +418,6 @@ impl Iarsee {
                 .filter(|r| r.kind == kind && r.owner == owner && r.candidate == candidate)
                 .ok_or("Selection changed. Review again.")?;
             let action = match (op, review.confirm) {
-                (Op::Open, None) if kind == Kind::Workspace => Op::Open,
                 (Op::Open | Op::Clear, None) if review.stored.is_some() => {
                     review.confirm = Some(op);
                     return Ok(());
@@ -320,7 +436,9 @@ impl Iarsee {
                         self.project_source = project_source::Source::new(window, cx);
                         self.simulation_lab = Default::default();
                     }
-                    Definition::Workspace(t) => self.workspace_manager.review_file(t),
+                    Definition::Workspace(copy) => self
+                        .workspace_manager
+                        .restore_protected(&copy.template, copy.preferences)?,
                 }
                 *state = Default::default();
                 return Ok(());
@@ -340,12 +458,7 @@ impl Iarsee {
         let worker = self.runtime.spawn_blocking(move || {
             gate.blocking_recv()
                 .map_err(|_| "Storage request cancelled.".to_string())?;
-            if let Some((revision, previous, value)) = write {
-                definitions::save(owner, kind, revision, previous, value)
-                    .map(|revision| (revision, None))
-            } else {
-                definitions::load(owner, kind)
-            }
+            transact(owner, kind, write)
         });
         self.rooms
             .reserve_definition_job(owner, worker.abort_handle())?;
@@ -381,17 +494,24 @@ impl Iarsee {
 
 #[cfg(test)]
 mod tests {
-    use super::{Definition, Kind, Op, Storage, describe, studio_details};
+    use super::{Definition, Kind, Op, Storage, WorkspaceCopy, describe, studio_details};
     use iarsee_studio::{Control, bundled_project};
     use iarsee_workspaces::{
         Application, BundledTemplate, Permission, PermissionRequest, Template,
     };
 
+    fn workspace(template: Template) -> Definition {
+        Definition::Workspace(WorkspaceCopy {
+            template,
+            preferences: Default::default(),
+        })
+    }
+
     #[test]
     fn read_completion_keeps_the_exact_owner_revision_and_definitions_for_review() {
         let owner = [7; 32];
-        let stored = Some(Definition::Workspace(BundledTemplate::Classic.template()));
-        let current = Some(Definition::Workspace(BundledTemplate::Friends.template()));
+        let stored = Some(workspace(BundledTemplate::Classic.template()));
+        let current = Some(workspace(BundledTemplate::Friends.template()));
         let state = Storage::completed(
             owner,
             Kind::Workspace,
@@ -418,6 +538,41 @@ mod tests {
         let saved = finish(Ok((12, None)));
         assert!(saved.notice().unwrap().contains("revision 12"));
         assert!(!saved.blocking());
+    }
+
+    #[test]
+    fn empty_and_cleared_slots_inspect_the_exact_draft_through_confirmation() {
+        let mut draft = bundled_project();
+        let Control::Poll { options, .. } = &mut draft.controls[2] else {
+            panic!()
+        };
+        options[0] = "History".into();
+        for revision in [0, 4] {
+            let mut review = Storage::completed(
+                [7; 32],
+                Kind::Studio,
+                Some(Definition::Studio(draft.clone())),
+                false,
+                Ok((revision, None)),
+            )
+            .review
+            .unwrap();
+            let report = review.studio_report(None).unwrap().unwrap();
+            assert!(report.contains("option 1: \"History\""));
+            assert!(report.contains("author: \"iarsee Studio contributors\""));
+            assert!(report.contains("license: \"CC0-1.0\""));
+            assert!(report.contains("source: \"bundled:community-poll-v1\""));
+            review.confirm = Some(Op::Replace);
+            assert_eq!(
+                review
+                    .studio_report(Some(&bundled_project()))
+                    .unwrap()
+                    .unwrap(),
+                report
+            );
+            review.candidate = None;
+            assert_eq!(review.studio_report(Some(&draft)).unwrap(), None);
+        }
     }
 
     #[test]
@@ -448,7 +603,7 @@ mod tests {
             application: Application::Checklist,
             permission: Permission::EditSharedContent,
         });
-        let details = |s| describe(Some(&Definition::Workspace(Template::new(s).unwrap())));
+        let details = |s| describe(Some(&workspace(Template::new(s).unwrap())));
         let stored = details(shared.clone());
         shared.layout.primary.reverse();
         shared.resources.reverse();
@@ -461,6 +616,6 @@ mod tests {
         assert!(current.contains("Bundled help: Checklist, Pixel Board, Chat"));
         assert!(stored.contains("Permission requests: Checklist: edit shared content"));
         assert!(current.contains("Permission requests: Pixel Board: edit shared content"));
-        assert_eq!(current.lines().count(), 5);
+        assert!(current.contains("Local view: Follow suggestion · Standard spacing"));
     }
 }
