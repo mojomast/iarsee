@@ -11,6 +11,7 @@
 mod journey;
 #[path = "group/restart.rs"]
 mod restart;
+include!("group/contention.rs");
 
 use openmls::prelude::tls_codec::Deserialize as _;
 use openmls::prelude::*;
