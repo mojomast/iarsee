@@ -205,6 +205,7 @@ async fn restored_devices_retry_only_the_reviewed_front_after_a_lost_receipt() {
 async fn exchange_with_blocked_journal(
     sender: &Peer,
     receiver: &Peer,
+    receiver_sends: bool,
     blocked: &Peer,
 ) -> (String, Result<Report, String>, Result<Report, String>) {
     use std::os::windows::fs::OpenOptionsExt;
@@ -218,7 +219,7 @@ async fn exchange_with_blocked_journal(
         .share_mode(1) // FILE_SHARE_READ
         .open(&journal)
         .unwrap();
-    let result = exchange(sender, true, receiver, false).await;
+    let result = exchange(sender, true, receiver, receiver_sends).await;
     drop(blocker);
     std::fs::remove_file(journal).unwrap();
     result
@@ -231,7 +232,7 @@ async fn receiver_write_failure_withholds_ack_until_restart_and_retry() {
     a.queue("first");
     a.queue("later");
     let before = b.state().revision;
-    let (invite, sender, receiver) = exchange_with_blocked_journal(&a, &b, &b).await;
+    let (invite, sender, receiver) = exchange_with_blocked_journal(&a, &b, false, &b).await;
     assert_eq!(
         receiver.unwrap_err(),
         "Could not read or update protected delivery."
@@ -275,7 +276,7 @@ async fn sender_receipt_write_failure_retries_without_a_second_delivery() {
     );
     let submitted = a.state();
     let before = b.state().revision;
-    let (invite, sender, receiver) = exchange_with_blocked_journal(&a, &b, &a).await;
+    let (invite, sender, receiver) = exchange_with_blocked_journal(&a, &b, false, &a).await;
     let report = receiver.unwrap();
     assert!(report.received && !report.duplicate && !report.sent);
     assert!(
@@ -309,6 +310,39 @@ async fn sender_receipt_write_failure_retries_without_a_second_delivery() {
     assert_eq!(a.state().revision, submitted.revision + 1);
     a.assert_state(1, &["later"], &[]);
     b.assert_state(0, &[], &["first"]);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn receipt_write_failure_preserves_confirmed_incoming_duplicate() {
+    let (a, b) = peers([test_id(); 2]);
+    a.queue("first");
+    b.queue("reply");
+    // Retry both directions. A can recognize and ACK B's retained text
+    // without a write, but cannot commit the receipt for its own message.
+    a.open().mark_submitted(1).unwrap();
+    b.open().mark_submitted(1).unwrap();
+    assert_eq!(
+        a.open().receive(1, b"reply").unwrap(),
+        InboundStatus::Accepted
+    );
+    let before = a.state().revision;
+
+    let (_, left, right) = exchange_with_blocked_journal(&a, &b, true, &a).await;
+    let error = left.unwrap_err();
+    assert!(error.contains("saving the receipt was not confirmed"));
+    assert!(error.contains("Incoming message already received"));
+    assert!(!error.contains("Incoming message saved"));
+    let report = right.unwrap();
+    assert!(report.sent && report.received && !report.duplicate);
+    b.assert_state(1, &[], &["first"]);
+
+    let state = a.state();
+    assert_eq!(state.revision, before);
+    assert_eq!(state.acknowledged_through, 0);
+    assert_eq!(state.pending[0].body.as_bytes(), b"first");
+    assert_eq!(state.inbound_replay.len(), 1);
+    assert_eq!(state.inbound_replay[0].body.as_bytes(), b"reply");
 }
 
 #[tokio::test]

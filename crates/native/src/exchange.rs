@@ -50,7 +50,7 @@ pub struct Report {
 #[derive(Default)]
 struct Progress {
     offered: bool,
-    incoming_saved: bool,
+    incoming: Option<InboundStatus>,
     matching_receipt: bool,
 }
 
@@ -61,8 +61,12 @@ impl Progress {
         } else if self.offered {
             reason.push_str(" Outgoing delivery is unconfirmed. The message may have arrived.");
         }
-        if self.incoming_saved {
-            reason.push_str(" Incoming message saved.");
+        match self.incoming {
+            Some(InboundStatus::Accepted) => reason.push_str(" Incoming message saved."),
+            Some(InboundStatus::Duplicate) => {
+                reason.push_str(" Incoming message already received. No new copy was saved.");
+            }
+            None => {}
         }
         reason
     }
@@ -314,14 +318,13 @@ async fn transfer(
     offer(&mut io, item).await?;
 
     let incoming = frame(&mut io, HEADER + MAX_TEXT).await?;
-    let mut status = None;
     if incoming.as_slice() != b"-" {
         if incoming.len() <= HEADER || incoming[0] != b'T' {
             return Err(INVALID.into());
         }
         let sequence = u64::from_be_bytes(incoming[1..HEADER].try_into().map_err(|_| INVALID)?);
         check_text(&incoming[HEADER..])?;
-        (store, status) = store
+        (store, progress.incoming) = store
             .apply(move |db| {
                 db.receive(sequence, &incoming[HEADER..])
                     .map(Some)
@@ -334,7 +337,6 @@ async fn transfer(
                     })
             })
             .await?;
-        progress.incoming_saved = true;
         write(&mut io, &ack(sequence))
             .await
             .map_err(|_| "Could not send a receipt.")?;
@@ -350,8 +352,8 @@ async fn transfer(
     }
     Ok(Report {
         sent: review.front.is_some(),
-        received: status == Some(InboundStatus::Accepted),
-        duplicate: status == Some(InboundStatus::Duplicate),
+        received: progress.incoming == Some(InboundStatus::Accepted),
+        duplicate: progress.incoming == Some(InboundStatus::Duplicate),
     })
 }
 
@@ -402,11 +404,18 @@ mod tests {
                 .failure(STOPPED.into())
                 .contains("may have arrived")
         );
-        progress.incoming_saved = true;
         progress.matching_receipt = true;
-        let error = progress.failure(STOPPED.into());
-        assert!(error.contains(RECEIPT) && error.contains("Incoming message saved"));
-        assert!(!error.contains("may have arrived"));
+        assert_eq!(progress.failure(STOPPED.into()), RECEIPT);
+        progress.incoming = Some(InboundStatus::Accepted);
+        assert_eq!(
+            progress.failure(STOPPED.into()),
+            format!("{RECEIPT} Incoming message saved.")
+        );
+        progress.incoming = Some(InboundStatus::Duplicate);
+        assert_eq!(
+            progress.failure(STOPPED.into()),
+            format!("{RECEIPT} Incoming message already received. No new copy was saved.")
+        );
     }
 
     fn text(seq: u64, body: &[u8]) -> Vec<u8> {
@@ -473,6 +482,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_receipt_send_distinguishes_a_new_save_from_a_replay() {
+        let dir = tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let before = open(&dir).delivery.checkpoint().unwrap().revision;
+        for outcome in [
+            "Incoming message saved.",
+            "Incoming message already received. No new copy was saved.",
+        ] {
+            let (task, mut peer) = start(open(&dir), false);
+            confirm(&mut peer, false, BINDING.room).await.unwrap();
+            assert_eq!(frame(&mut peer, 1).await.unwrap().as_slice(), b"-");
+            write(&mut peer, &text(1, b"incoming")).await.unwrap();
+            drop(peer);
+            assert_eq!(
+                task.await.unwrap().unwrap_err(),
+                format!("Could not send a receipt. {outcome}")
+            );
+            let state = open(&dir).delivery.checkpoint().unwrap();
+            assert_eq!(state.revision, before + 1);
+            assert_eq!(state.inbound_replay.len(), 1);
+        }
+    }
+
+    #[tokio::test]
     async fn lost_or_wrong_ack_keeps_original_submission_for_explicit_retry() {
         let dir = tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut store = open(&dir);
@@ -500,9 +532,10 @@ mod tests {
                 assert_eq!(state.pending[0].sequence, 2);
             } else {
                 let error = result.unwrap_err();
-                assert!(
-                    error.contains("Incoming message saved") && error.contains("may have arrived")
-                );
+                assert!(error.contains("may have arrived"));
+                // Only the first exchange committed the inbound message.
+                assert_eq!(error.contains("Incoming message saved"), reply.is_none());
+                assert_eq!(error.contains("already received"), reply.is_some());
                 assert_eq!(state.acknowledged_through, 0);
                 assert_eq!(state.pending[0].attempt, [5; 16]);
             }
