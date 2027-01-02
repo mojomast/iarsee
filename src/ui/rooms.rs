@@ -1108,7 +1108,7 @@ impl Iarsee {
             rooms.keyboard = None;
             changed = true;
         }
-        if rooms.groups.poll() {
+        if rooms.groups.poll(rooms.service.device_pin()) {
             rooms.keyboard = None;
             self.dialog_scroll = ScrollHandle::default();
             changed = true;
