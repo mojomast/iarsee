@@ -174,7 +174,8 @@ distribution.
 ## Ledger and verdict
 
 `iarsee-connectivity-1` accepts one ASCII JSON object through EOF, at most
-256 KiB and 256 runs. Use only the fields produced by `template` and `row`.
+256 KiB and 256 runs. Use only the fields produced by `template` and `row`
+plus the optional package fields below.
 No names, addresses, pins, invitation text, service locations, device IDs,
 keys, message contents, screenshots, recordings, paths, raw logs or comments.
 
@@ -200,3 +201,79 @@ keys, message contents, screenshots, recordings, paths, raw logs or comments.
   states and gaps. Keep the original sanitized ledger with the summary.
   The validator cannot authenticate a declaration, prove hardware independence
   or establish that operators submitted every attempt.
+
+## Optional native package provenance
+
+**Initial package status: INCOMPLETE, 0/15.** `validate` retains the existing
+25-cell behavior verdict and adds a separate `package_status` report. The
+15 single-device native cells are a subset of those 25. Never add the two
+counts. An older ledger can pass the behavioral checks with zero package
+credit. Conversely, package identity alone cannot establish UI behavior.
+Use `validate-packages` with the same revision and ledger to gate package
+status separately (0 all 15 qualified, 1 incomplete, 2 invalid).
+
+```powershell
+Get-Content -Raw target/connectivity-empty.json |
+  python -I -S -B scripts/check_connectivity.py validate-packages $rev
+```
+
+### Offline fixture exercise
+
+Use two distinct, inert local test files only. Set `$archiveFixture` and
+`$executableFixture` to their respective paths. The synthetic test suite
+creates its own temporary pair automatically.
+
+```powershell
+python -I -S -B scripts/check_connectivity.py hash-fixture $rev W $archiveFixture $executableFixture
+python -I -S -B scripts/test_connectivity.py
+```
+
+`hash-fixture` reads only the two explicitly named files, in order. It
+accepts stationary, nonempty regular files up to 16 MiB each, rejects links,
+UNC paths and equal digests, and prints a `provenance` object without paths.
+Use a trusted local directory, never a network mount or mapped drive. No
+archive enumeration, extraction, executable launch or device detection
+occurs. Target and revision come from the arguments. Exit 0 only indicates
+successful hashing. Output always has `source: "fixture"` and
+`clean_setup: false`. Keep both unchanged. Fixture hashes cannot qualify
+a package. For practice use a synthetic row with the corresponding archive
+digest in `packages`. Do not use this command for real packages.
+
+### Recording a separately authorized native observation
+
+Only after an actual operator run, attach these optional fields to the
+private ledger. The validators never read a path from JSON.
+
+1. At ledger level, `reviewed_packages` maps each reviewed target code to
+   exactly `archive_sha256` and `executable_sha256`. Obtain these expected
+   digests independently for the ledger revision and target from the reviewed
+   release inventory. Never populate them from the observation itself.
+2. On the corresponding `source: "native"` run add `provenance` with exactly
+   the following fields. Pair and trio rows cannot carry it.
+
+   | Field | Required value |
+   | --- | --- |
+   | `source` | `genuine_native` only when the operator actually used the genuine reviewed package on that native machine |
+   | `target` | Exact cell target code |
+   | `platform`, `architecture` | W: `windows`, `x86_64`; LX/LW: `linux`, `x86_64`; MI: `macos`, `x86_64`; MA: `macos`, `aarch64` |
+   | `revision` | Same full lowercase 40-hex source commit as the ledger and validator argument |
+   | `archive_sha256` | Observed original archive digest, identical to the row's `packages` value for this target |
+   | `executable_sha256` | Observed digest of the exact extracted desktop executable used for the run |
+   | `clean_setup` | Boolean true only for a fresh installation or extraction, disposable user and clean profile without inherited state |
+
+   Both digests must be distinct, nonzero lowercase 64-hex SHA-256 values.
+   For a universal macOS executable, record the full binary digest and the
+   actual native architecture of the run. Keep the two architecture cells
+   separate.
+3. All prerequisites and cleanup must be confirmed. `MISSING` means no
+   qualifying observation or missing provenance, `PRACTICE` identifies a
+   fixture attached to a native row, `UNREVIEWED` means absent reference
+   digests, `MISMATCH` means disagreement with a reference, and `INCOMPLETE`
+   means a setup or prerequisite gap. A repeated native attempt cannot hide
+   earlier gaps. Practice runs earn no credit. The report counts each cell
+   once and prints fixed identifiers and verdicts only.
+
+The tool compares supplied evidence. It cannot authenticate an operator,
+verify the independence of the inventory, establish an executable's origin
+inside an archive, or confirm a clean installation. Keep package status open
+whenever that supporting evidence is unavailable.
