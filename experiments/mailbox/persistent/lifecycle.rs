@@ -23,6 +23,11 @@ pub(super) struct History {
     // surviving prefix after pruning.
     pub(super) floor: u64,
     pub(super) retired: Vec<[u8; 32]>,
+    // The newest sender ID is always `floor`. Earlier v2 snapshots retained
+    // only that ID, so these IDs cover a suffix of the preceding references.
+    // Never guess missing IDs: a sender can skip arbitrary sequence numbers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    prior_ids: Vec<u64>,
     pub(super) records: Vec<Record>,
 }
 
@@ -36,6 +41,10 @@ impl History {
             let count = self.retired.len();
             if !self.records.is_empty()
                 || !(1..=MAX_RETIRED).contains(&count)
+                || self.prior_ids.len() >= count
+                || self.prior_ids.first() == Some(&0)
+                || self.prior_ids.windows(2).any(|pair| pair[0] >= pair[1])
+                || self.prior_ids.last().is_some_and(|id| *id >= self.floor)
                 || self
                     .retired
                     .iter()
@@ -57,7 +66,11 @@ impl History {
                 _ => Err(Failure::Invalid),
             };
         }
-        if revision < 4 || !self.retired.is_empty() || self.records.len() >= MAX_RECEIPTS {
+        if revision < 4
+            || !self.retired.is_empty()
+            || !self.prior_ids.is_empty()
+            || self.records.len() >= MAX_RECEIPTS
+        {
             return Err(Failure::Invalid);
         }
         let mut previous = 0;
@@ -184,11 +197,11 @@ impl Transition<'_> {
         let next = match &ep.snapshot.phase {
             Phase::Sealed(wire) => {
                 let reference = wire.package_reference().map_err(|_| Failure::Invalid)?;
-                ep.snapshot
-                    .history
-                    .get_or_insert_with(History::default)
-                    .retired
-                    .push(reference);
+                let history = ep.snapshot.history.get_or_insert_with(History::default);
+                if !history.retired.is_empty() {
+                    history.prior_ids.push(history.floor);
+                }
+                history.retired.push(reference);
                 Phase::Ready
             }
             Phase::Accepted(..) | Phase::Opening(..) => {
@@ -208,6 +221,35 @@ impl Transition<'_> {
 }
 
 impl Endpoint {
+    /// Recover reviewed sender retirements, oldest first, for an independently
+    /// verified recipient and service. The last pair survives even on legacy
+    /// v2 profiles where earlier IDs were never recorded. Retain known pairs
+    /// with the bounded spent list; a later seal is not proof of replacement.
+    ///
+    /// These public references prove neither delivery nor consent. Separately
+    /// verify the selected pair with the recipient before reviewing withdrawal.
+    pub fn retired_publications(
+        &self,
+        peer: &Binding,
+        service: &str,
+    ) -> Result<Vec<(u64, [u8; 32])>, Failure> {
+        let route = self.route(Role::Sender)?;
+        if &route.peer != peer || route.service != service {
+            return Err(Failure::Route);
+        }
+        let Some(history) = &self.snapshot.history else {
+            return Ok(Vec::new());
+        };
+        let start = history.retired.len() - history.prior_ids.len() - 1;
+        Ok(history
+            .prior_ids
+            .iter()
+            .copied()
+            .chain(std::iter::once(history.floor))
+            .zip(history.retired[start..].iter().copied())
+            .collect())
+    }
+
     /// A review holds the endpoint exclusively. Dropping it cancels the action.
     pub fn review_transition(&mut self, action: Action) -> Result<Transition<'_>, Failure> {
         self.current()?;
@@ -265,7 +307,7 @@ impl Endpoint {
     }
 
     /// Only for a sender-confirmed sealed delivery that never arrived.
-    /// Obtain `used` from the sender's retirement review, independently of
+    /// Obtain `used` from the sender's review or `retired_publications`, independently of
     /// any service status. An interrupted Opening cannot use this path.
     pub fn review_withdrawal(&mut self, used: (u64, [u8; 32])) -> Result<Withdrawal<'_>, Failure> {
         self.route(Role::Recipient)?;
