@@ -1,5 +1,5 @@
 //! Only the mailbox restarts. The parent retains both direct identities, MLS
-//! signers/providers (including the recipient's private KeyPackage state), the
+//! signers/providers (including private KeyPackage state), and each route's
 //! expected envelope, service card and two storage keys. No endpoint recovery
 //! or durable recipient inbox is simulated here.
 use crate::{
@@ -142,17 +142,15 @@ impl Drop for Process {
 }
 
 struct Endpoint {
-    role: &'static str,
     direct: Device,
     mls: mls::Device,
 }
 
 impl Endpoint {
-    fn new(role: &'static str) -> Self {
+    fn new(label: &str) -> Self {
         Self {
-            role,
             direct: Device::generate().unwrap(),
-            mls: mls::Device::new(role),
+            mls: mls::Device::new(label),
         }
     }
 
@@ -183,6 +181,7 @@ struct Service {
     dir: tempfile::TempDir,
     keys: Zeroizing<[u8; 64]>,
     card: String,
+    sender: [u8; 32],
 }
 
 impl Service {
@@ -197,7 +196,12 @@ impl Service {
         let card = init.read().expect("missing service card");
         init.finish();
         fingerprint(&card).expect("invalid service card");
-        Self { dir, keys, card }
+        Self {
+            dir,
+            keys,
+            card,
+            sender: sender.direct.fingerprint(),
+        }
     }
 
     fn check_health(&self, pending: usize, bytes: usize) {
@@ -225,7 +229,12 @@ impl Service {
     }
 
     async fn request(&self, peer: &Endpoint, request: Request) -> Reply {
-        let service = Process::start(self.dir.path(), peer.role, &self.keys[..], Vec::new());
+        let role = if peer.direct.fingerprint() == self.sender {
+            "sender"
+        } else {
+            "recipient"
+        };
+        let service = Process::start(self.dir.path(), role, &self.keys[..], Vec::new());
         let invitation = service.read().expect("missing invitation");
         let (addr, host, guest) = inspect(&invitation).unwrap();
         assert!(addr.ip().is_loopback());
@@ -284,6 +293,68 @@ async fn delivery_across_one_shot_service_restarts() {
     ));
     assert!(matches!(send(Request::Put(wire)).await, Reply::Rejected));
     assert!(matches!(receive(Request::Peek).await, Reply::Head(None)));
+}
+
+#[tokio::test]
+async fn reversed_one_way_services_ack_independently_across_restarts() {
+    let alice = Endpoint::new("Alice");
+    let bob = Endpoint::new("Bob");
+    let outbound = Service::init(&alice, &bob);
+    let inbound = Service::init(&bob, &alice);
+    assert!(fingerprint(&outbound.card).unwrap() != fingerprint(&inbound.card).unwrap());
+
+    // Both queues have a live ID 1 before either recipient acknowledges it.
+    let question = b"Meet at noon?";
+    let answer = b"See you then";
+    let forward = alice.seal(&bob, question);
+    let reverse = bob.seal(&alice, answer);
+    assert_eq!(forward.id, reverse.id);
+    let routes = [
+        (&outbound, &alice, &bob, &forward, &question[..]),
+        (&inbound, &bob, &alice, &reverse, &answer[..]),
+    ];
+    for (service, sender, recipient, wire, _) in routes {
+        assert!(matches!(
+            service.request(recipient, Request::Put(wire.clone())).await,
+            Reply::Rejected
+        ));
+        assert!(matches!(
+            service.request(sender, Request::Put(wire.clone())).await,
+            Reply::Stored
+        ));
+        assert!(matches!(
+            service.request(sender, Request::Peek).await,
+            Reply::Rejected
+        ));
+        assert!(matches!(
+            service.request(sender, Request::Ack(wire.id)).await,
+            Reply::Rejected
+        ));
+        service.check_health(1, wire.size());
+    }
+
+    for (service, sender, recipient, wire, body) in routes {
+        let Reply::Head(Some(head)) = service.request(recipient, Request::Peek).await else {
+            panic!("missing pending envelope on independent route");
+        };
+        assert!(&head == wire);
+        assert!(recipient.mls.open(&sender.mls.pin(), &head).unwrap() == body);
+        assert!(matches!(
+            service.request(recipient, Request::Ack(head.id)).await,
+            Reply::Acknowledged
+        ));
+        // Each check starts a fresh process. A cleared head alone would not
+        // establish that the acknowledged ID remains retired.
+        service.check_health(0, 0);
+        assert!(matches!(
+            service.request(sender, Request::Put(wire.clone())).await,
+            Reply::Rejected
+        ));
+        assert!(matches!(
+            service.request(recipient, Request::Peek).await,
+            Reply::Head(None)
+        ));
+    }
 }
 
 #[tokio::test]
