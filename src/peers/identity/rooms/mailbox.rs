@@ -56,12 +56,14 @@ fn profile(root: &Path) -> Result<Profile, String> {
 fn lock(p: &Profile, create: bool) -> Result<(PathBuf, File), String> {
     let dir = p.directory.join("native-mailbox");
     if create {
-        let mut builder = fs::DirBuilder::new();
+        let builder = fs::DirBuilder::new();
         #[cfg(unix)]
-        {
+        let builder = {
             use std::os::unix::fs::DirBuilderExt;
+            let mut builder = builder;
             builder.mode(0o700);
-        }
+            builder
+        };
         builder.create(&dir).map_err(|_| OCCUPIED)?;
     }
     if !fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
@@ -264,7 +266,9 @@ impl Lease {
             {
                 return Err(INVALID.into());
             }
-            self.endpoint(1)?
+            // Validate pairing without advancing the endpoint until the user confirms.
+            let _ = self
+                .endpoint(1)?
                 .review(binding.clone(), &service)
                 .map_err(|_| INVALID)?;
             self.record.route = Some((binding, service));
