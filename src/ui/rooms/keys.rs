@@ -299,6 +299,7 @@ impl Rooms {
                     if self.identity.saved(&self.service) {
                         order.extend([Button(Recover(Slot::Draft)), Button(Recover(Slot::Chat))]);
                         order.push(Button(Outbox(outbox::Op::Open)));
+                        self.inline_controls.append(&mut order);
                     }
                     order
                 }
@@ -397,6 +398,7 @@ impl Rooms {
                 if self.can_review_chat() {
                     order.push(Button(ReviewChat));
                 }
+                self.inline_controls.append(&mut order);
                 order.push(Button(Discard));
                 order
             }

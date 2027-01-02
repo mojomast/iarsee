@@ -205,6 +205,7 @@ impl Iarsee {
                         .child(note("Review your saved starting view and read-only window positions on this device."))
                         .child(button("Personal layout", Action::Layout(personal::Op::Open), false))
                         .when(rooms.preferred_view.is_some(), |p| p.child(button("Reset this launch only", Action::Layout(personal::Op::Reset), false)))
+                        .child(self.studio_history_panel(cx))
                 ))
                 .when(rooms.can_forget_copy(), |p| p
                     .child(note("Save unconfirmed. Reopen the original outbox to check the message before typing it again."))
@@ -297,7 +298,7 @@ impl Iarsee {
                         None => "Live Studio",
                     }, Action::LiveStudio, rooms.studio_open))
                     .child(button(if rooms.suggestion.is_some() { "Workspace · Review" } else { "Workspace" }, Action::WorkspaceOptions, rooms.workspace_open)))
-                .when(rooms.studio_open, |panel| panel.child(self.room_studio_panel(cx)))
+                .when(rooms.studio_open, |panel| panel.child(self.room_studio_panel(cx)).child(self.studio_history_panel(cx)))
                 .when(rooms.workspace_open, |panel| panel.child(self.custom_workspace_panel(cx)))
                 .child(match rooms.apps.tab {
                     Some(app) => self.room_app(app, cx),
@@ -331,6 +332,7 @@ impl Iarsee {
                     .when(matches!(reason, EndReason::Interrupted) && !rooms.can_retry(), |panel| panel
                         .child(note("Reconnect is no longer available. Save any copies you need before discarding this chat and pairing again.")))
                     .child(self.room_messages(peer, true))
+                    .child(self.studio_history_panel(cx))
                     .when(rooms.identity.saved(&rooms.service), |panel| panel
                         .child(self.copy_buttons(cx))
                         .child(self.review_outbox_button(cx))
