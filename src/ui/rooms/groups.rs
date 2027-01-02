@@ -1,0 +1,280 @@
+//! Group Rooms are independent of the two-device LAN service.
+//!
+//! Host integration (from `rooms`): install `groups.attach(Box<dyn
+//! groups::model::Backend>)` before opening. Route completions to
+//! `groups.receive(event)` on the window thread and notify on true. On
+//! unsolicited roster/device/session changes call `groups.invalidate()` and
+//! notify before handling more input. Close on dismissal or identity switch.
+//! Do not replay pending intents after restart: Load -> Resume -> fresh facts.
+use super::*;
+pub(super) mod model;
+pub(in crate::ui) use model::Op;
+use model::{
+    Backend, Change, Click, Control, Direction, Entry, Fingerprint, Form, Model, Page, Projection,
+    Source,
+};
+
+#[derive(Default)]
+pub(super) struct Panel {
+    state: Model,
+    backend: Option<Box<dyn Backend>>,
+    editor: Option<Entity<InputState>>,
+}
+
+impl Panel {
+    pub(super) fn attach(&mut self, backend: Box<dyn Backend>) {
+        self.close();
+        self.backend = Some(backend);
+    }
+
+    pub(super) fn receive(&mut self, event: model::Event) -> bool {
+        self.state.receive(event)
+    }
+
+    pub(super) fn invalidate(&mut self) {
+        self.state.invalidate();
+        self.editor = None;
+    }
+
+    pub(super) fn visible(&self) -> bool {
+        self.state.visible()
+    }
+
+    pub(super) fn close(&mut self) {
+        self.state.close();
+        self.editor = None;
+    }
+
+    pub(super) fn order(&self) -> Vec<keys::Target> {
+        self.state
+            .controls()
+            .into_iter()
+            .map(|c| keys::Target::Button(Action::Groups(c.1)))
+            .chain([keys::Target::Button(Action::Cancel)])
+            .collect()
+    }
+}
+
+impl Rooms {
+    pub(super) fn group_action(&mut self, op: Op, window: &mut Window, cx: &mut Context<Iarsee>) {
+        if !matches!(self.stage, Stage::Home) || !self.groups.state.allows(op) {
+            return;
+        }
+        let panel = &mut self.groups;
+        if let Op::Act(_, Click::Focus) = op {
+            if let Some(input) = &panel.editor {
+                self.keyboard = None;
+                input.update(cx, |state, cx| state.focus(window, cx));
+            }
+            return;
+        }
+        let input = if matches!(op, Op::Act(_, Click::Submit)) {
+            panel
+                .editor
+                .as_ref()
+                .map(|e| e.read(cx).value().to_string())
+        } else {
+            None
+        };
+        if let Some(text) = panel.state.act(
+            op,
+            Zeroizing::new(input.unwrap_or_default()),
+            panel.backend.as_deref_mut(),
+        ) {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+        let Page::Form(form) = panel.state.page else {
+            panel.editor = None;
+            return;
+        };
+        if panel.editor.is_none() {
+            let masked = matches!(form, Form::Join | Form::Invite);
+            let editor = cx.new(|cx| InputState::new(window, cx).masked(masked));
+            cx.subscribe_in(&editor, window, |this, input, event, _, cx| {
+                match event {
+                    InputEvent::Focus
+                        if this.room_visible()
+                            && this
+                                .rooms
+                                .groups
+                                .editor
+                                .as_ref()
+                                .is_some_and(|e| e.entity_id() == input.entity_id()) =>
+                    {
+                        this.rooms.keyboard = None;
+                        this.focused_field = Some(input.entity_id());
+                    }
+                    InputEvent::Blur if this.focused_field == Some(input.entity_id()) => {
+                        this.focused_field = None;
+                    }
+                    _ => return,
+                }
+                cx.notify();
+            })
+            .detach();
+            panel.editor = Some(editor);
+        }
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes
+        .chunks(2)
+        .map(|part| format!("{:02X}{:02X}", part[0], part[1]))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+impl Iarsee {
+    fn group_fingerprint(&self, title: &'static str, id: Fingerprint) -> Div {
+        col()
+            .flex_none()
+            .child(tag(title, self.ws.theme.secondary))
+            .children(id.chunks(16).map(|line| div().child(hex(line))))
+    }
+
+    fn group_heading(&self, entry: &Entry) -> Div {
+        col()
+            .gap_1()
+            .flex_none()
+            .child(self.display(entry.name.clone(), self.ws.theme.accent, 17.))
+            .child(self.panel_note(format!(
+                "Epoch {} · Revision {}",
+                entry.pin.epoch, entry.pin.revision
+            )))
+            .child(self.group_fingerprint("GROUP ID", entry.pin.group))
+    }
+
+    pub(super) fn group_panel(&self, cx: &Context<Self>) -> Div {
+        let panel = &self.rooms.groups;
+        let state = &panel.state;
+        let t = &self.ws.theme;
+        let note = |s: &'static str| self.panel_note(s);
+        let warning = |s: &'static str| note(s).text_color(rgb(t.warning));
+        let buttons = row()
+            .flex_wrap()
+            .gap_2()
+            .children(state.controls().into_iter().map(|Control(label, op)| {
+                self.room_button(
+                    label,
+                    Action::Groups(op),
+                    matches!(op, Op::Act(_, Click::Refresh | Click::CatchUp)),
+                    cx,
+                )
+            }));
+        let body = col()
+            .flex_none()
+            .gap_2()
+            .child(tag("GROUP ROOMS", t.accent))
+            .children(state.notice.map(warning));
+        if state.waiting() {
+            return body.child(note(
+                "Waiting for the group service. Closing this panel won’t undo a submitted request.",
+            ));
+        }
+        if let (Page::Form(form), Some(input)) = (state.page, &panel.editor) {
+            let hint = match form {
+                Form::Create => "Choose a group name · up to 80 bytes.",
+                Form::Join => {
+                    "Paste the invitation for this device · up to 64 KiB. Review before joining."
+                }
+                Form::Invite => {
+                    "Paste the recipient’s card · up to 64 KiB. Review before issuing an invitation."
+                }
+                Form::Compose => {
+                    "Up to 4 KiB. Submitting clears this draft. Check history before repeating a send."
+                }
+            };
+            return body
+                .when_some(state.projection.as_ref(), |body, view| match view {
+                    Projection::Room(room) => body.child(self.group_heading(&room.entry)),
+                    _ => body,
+                })
+                .child(note(hint))
+                .child(self.panel_field(form.label(), None, input))
+                .child(note("Choose Edit field to type, then Tab to the action. Closing discards unsent text."))
+                .child(buttons);
+        }
+        match &state.projection {
+            None => body.child(buttons),
+            Some(Projection::Index { local, saved, .. }) => {
+                let body = body
+                    .child(self.group_fingerprint("YOUR GROUP DEVICE", *local))
+                    .child(note("Share your card privately with an administrator. Clipboard history may retain copies."))
+                    .child(buttons);
+                if let Some(entry) = saved.get(state.saved) {
+                    body.child(self.panel_note(format!("Saved group {} of {} · membership needs a fresh check", state.saved+1, saved.len())))
+                        .child(self.group_heading(entry))
+                } else { body.child(note("No groups saved on this device.")) }
+            }
+            Some(Projection::Review(r)) => body
+                .child(self.group_heading(&r.entry))
+                .child(self.group_fingerprint("YOUR DEVICE", r.entry.pin.local))
+                .child(self.panel_note(format!("{} · Offered role: {}", r.peer.name, r.offered.label())))
+                .child(self.group_fingerprint(match r.direction {
+                    Direction::Join => "INVITER DEVICE",
+                    Direction::Invite => "RECIPIENT DEVICE",
+                }, r.peer.device))
+                .child(warning("Compare the full device fingerprints and group ID over a separate trusted channel. Reject any mismatch. Names alone cannot verify a device."))
+                .child(buttons),
+            Some(Projection::Invitation { entry, recipient, .. }) => body
+                .child(self.group_heading(entry))
+                .child(self.group_fingerprint("INTENDED RECIPIENT", *recipient))
+                .child(warning("Share this invitation privately. Clipboard history may retain a copy. Check the roster later for membership."))
+                .child(buttons),
+            Some(Projection::Removed(entry) | Projection::Departed(entry)) => body
+                .child(self.group_heading(entry))
+                .child(warning(if matches!(state.projection, Some(Projection::Removed(_))) {
+                    "This device was removed. Ask for a new invitation and verify the devices again."
+                } else {
+                    "You left this group. Other members may retain earlier messages. A new invitation is required to rejoin."
+                }))
+                .child(buttons),
+            Some(Projection::Room(room)) => {
+                let body = body.child(self.group_heading(&room.entry));
+                match state.page {
+                    Page::Members(i) => {
+                        let m = &room.members[i];
+                        body.child(self.panel_note(format!("Device {} of {} · {} · {}", i+1, room.members.len(), m.name, m.role.label())))
+                            .child(self.group_fingerprint(if m.device == room.entry.pin.local { "YOUR DEVICE" } else { "MEMBER DEVICE" }, m.device))
+                            .child(note(room.status.message()))
+                            .child(note("Compare fingerprints independently. Role and removal controls require current permissions."))
+                            .child(buttons)
+                    }
+                    Page::Confirm(change) => {
+                        let (device, detail) = match change {
+                            Change::SetRole(id, model::Role::Admin) => (id, "Grant this device administrator permissions?"),
+                            Change::SetRole(id, _) => (id, "Revoke this device’s administrator permissions?"),
+                            Change::Remove(id) => (id, "Remove this device from the group? It may retain earlier messages."),
+                            Change::Leave => (room.entry.pin.local, "Leave this group? You’ll need a new invitation to rejoin. Earlier messages may remain on other devices."),
+                        };
+                        body.child(self.group_fingerprint("AFFECTED DEVICE", device))
+                            .child(warning(detail))
+                            .child(buttons)
+                    }
+                    _ => {
+                        let page = if let Page::History(i) = state.page { i } else { 0 };
+                        let body = body.child(note(room.status.message()))
+                            .children(room.members.iter().find(|m| m.device == room.entry.pin.local)
+                                .map(|m| self.panel_note(format!("Your role: {} · {} devices", m.role.label(), room.members.len()))))
+                            .child(buttons);
+                        if !room.status.can_send() { return body; }
+                        body.child(note(if room.recent.is_empty() { "No recent messages." } else { "Recent messages · newest first" }))
+                            .children(room.recent.iter().skip(page*model::PAGE).take(model::PAGE).map(|line| {
+                                let source = match line.source {
+                                    Source::Live => "Live",
+                                    Source::Recovered => "Recovered",
+                                    Source::LocalUnconfirmed => "Delivery unconfirmed",
+                                };
+                                col().flex_none().bg(rgb(t.bg)).p_2()
+                                    .child(self.panel_note(format!("{} · {}", line.name, source)))
+                                    .child(self.group_fingerprint("AUTHOR DEVICE", line.sender))
+                                    .child(Label::new(line.body.to_string()).selectable(true))
+                            }))
+                            .when(room.truncated, |body| body.child(note("Earlier history is outside this view.")))
+                    }
+                }
+            }
+        }
+    }
+}
