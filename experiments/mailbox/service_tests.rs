@@ -10,7 +10,7 @@ use iarsee_direct::{Device, fingerprint, inspect};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::json;
 use std::{
-    env,
+    env, fs,
     io::{BufRead, BufReader, Read, Write},
     path::Path,
     process::{Child, Command, ExitStatus, Stdio},
@@ -22,6 +22,8 @@ use zeroize::Zeroizing;
 
 const ROLE: &str = "IARSEE_MAILBOX_TEST_SERVICE";
 const ARGS: [&str; 3] = ["--exact", "service_tests::service_child", "--nocapture"];
+const BEGIN: &str = "mailbox service begins\n";
+const REFUSED: i32 = 41;
 
 #[tokio::test]
 async fn service_child() {
@@ -37,11 +39,15 @@ async fn service_child() {
             .starts_with(".tmp")
     );
     let args = match role.as_str() {
-        "init" => vec!["init".into(), ".".into()],
+        "init" | "health" => vec![role, ".".into()],
         "sender" | "recipient" => vec!["serve".into(), ".".into(), role],
         _ => panic!("unknown service role"),
     };
-    crate::service::run(&args).await.unwrap();
+    // Separate libtest's prefix from the private reply and skip its trailer.
+    // A panic, timeout or broken pipe must never count as a service refusal.
+    std::io::stdout().write_all(BEGIN.as_bytes()).unwrap();
+    let result = crate::service::run(&args).await;
+    std::process::exit(if result.is_ok() { 0 } else { REFUSED });
 }
 
 struct Process {
@@ -51,7 +57,8 @@ struct Process {
 }
 
 impl Process {
-    fn start(dir: &Path, role: &str, keys: &[u8; 64], config: Vec<u8>) -> Self {
+    fn start(dir: &Path, role: &str, keys: &[u8], config: Vec<u8>) -> Self {
+        assert!(keys.len() <= 64 && config.len() <= 4096);
         let (tx, output) = mpsc::sync_channel(1);
         let mut process = Self {
             child: Command::new(env::current_exe().unwrap())
@@ -68,25 +75,27 @@ impl Process {
         };
         let mut input = process.child.stdin.take().unwrap();
         let stdout = process.child.stdout.take().unwrap();
-        let keys = Zeroizing::new(*keys);
-        // Keep blocking pipes off the waiting thread. libtest can put its
-        // "test ... " prefix on the same line as the card or invitation.
+        let keys = Zeroizing::new(keys.to_vec());
+        // Keep blocking pipes off the waiting thread, including early EOF.
         thread::spawn(move || {
-            input.write_all(&*keys).unwrap();
+            input.write_all(&keys).unwrap();
             input.write_all(&config).unwrap();
             drop(input);
+            drop(keys);
             let mut reader = BufReader::new(stdout).take(16 * 1024);
             let mut line = String::new();
+            let mut started = false;
             while reader.read_line(&mut line).unwrap() != 0 {
-                if let Some(start) = line.find("iarsee-") {
-                    let value = line[start..].trim_end().to_owned();
-                    if tx.send(Some(value)).is_err() {
-                        return;
-                    }
+                if !started {
+                    started = line.ends_with(BEGIN);
+                    line.clear();
+                    continue;
                 }
-                line.clear();
+                if line.pop() != Some('\n') || tx.send(Some(std::mem::take(&mut line))).is_err() {
+                    return;
+                }
             }
-            if reader.limit() > 0 {
+            if started && reader.limit() > 0 {
                 let _ = tx.send(None);
             }
         });
@@ -109,12 +118,16 @@ impl Process {
         }
     }
 
-    fn finish(mut self) {
-        assert!(self.read().is_none(), "unexpected second service output");
+    fn finish(self) {
+        self.expect_exit(0);
+    }
+
+    fn expect_exit(mut self, code: i32) {
+        assert!(self.read().is_none(), "unexpected service output");
         let status = self
             .wait_until(self.deadline)
             .expect("service did not exit");
-        assert!(status.success(), "service failed: {status}");
+        assert_eq!(status.code(), Some(code), "unexpected service exit");
     }
 }
 
@@ -148,6 +161,22 @@ impl Endpoint {
         assert!(fingerprint(&card).unwrap() == self.direct.fingerprint());
         json!({"card": card, "pin": self.mls.pin()})
     }
+
+    fn seal(&self, recipient: &Endpoint, body: &[u8]) -> mls::Envelope {
+        let package = recipient.mls.publish().unwrap();
+        self.mls
+            .seal(&recipient.mls.pin(), &package, 1, body)
+            .unwrap()
+    }
+}
+
+fn route(sender: &Endpoint, recipient: &Endpoint) -> Vec<u8> {
+    serde_json::to_vec(&json!({
+        "version": 1,
+        "sender": sender.binding(),
+        "recipient": recipient.binding(),
+    }))
+    .unwrap()
 }
 
 struct Service {
@@ -159,27 +188,44 @@ struct Service {
 impl Service {
     fn init(sender: &Endpoint, recipient: &Endpoint) -> Self {
         let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
-        std::fs::create_dir_all(&scratch).unwrap();
+        fs::create_dir_all(&scratch).unwrap();
         let dir = tempfile::tempdir_in(scratch).unwrap();
         let mut keys = Zeroizing::new([0; 64]);
         SystemRandom::new().fill(&mut *keys).unwrap();
         assert!(keys[..32] != keys[32..]);
-        let config = serde_json::to_vec(&json!({
-            "version": 1,
-            "sender": sender.binding(),
-            "recipient": recipient.binding(),
-        }))
-        .unwrap();
-        assert!(config.len() <= 4096);
-        let init = Process::start(dir.path(), "init", &keys, config);
+        let init = Process::start(dir.path(), "init", &keys[..], route(sender, recipient));
         let card = init.read().expect("missing service card");
         init.finish();
         fingerprint(&card).expect("invalid service card");
         Self { dir, keys, card }
     }
 
+    fn check_health(&self, pending: usize, bytes: usize) {
+        let health = Process::start(self.dir.path(), "health", &self.keys[..], Vec::new());
+        let line = health.read().expect("missing diagnostic");
+        assert!(line == format!("pending={pending} bytes={bytes}"));
+        health.finish();
+    }
+
+    fn expect_refusal(&self, role: &str, keys: &[u8], config: Vec<u8>) {
+        let dir = self.dir.path();
+        let databases = || {
+            ["config.sqlite", "mailbox.sqlite"].map(|name| {
+                let path = dir.join(name);
+                path.try_exists().unwrap().then(|| {
+                    let meta = fs::symlink_metadata(&path).unwrap();
+                    assert!(meta.is_file() && meta.len() <= 1024 * 1024);
+                    fs::read(path).unwrap()
+                })
+            })
+        };
+        let before = databases();
+        Process::start(dir, role, keys, config).expect_exit(REFUSED);
+        assert!(databases() == before, "refusal changed protected storage");
+    }
+
     async fn request(&self, peer: &Endpoint, request: Request) -> Reply {
-        let service = Process::start(self.dir.path(), peer.role, &self.keys, Vec::new());
+        let service = Process::start(self.dir.path(), peer.role, &self.keys[..], Vec::new());
         let invitation = service.read().expect("missing invitation");
         let (addr, host, guest) = inspect(&invitation).unwrap();
         assert!(addr.ip().is_loopback());
@@ -198,12 +244,8 @@ async fn delivery_across_one_shot_service_restarts() {
     let sender = Endpoint::new("sender");
     let recipient = Endpoint::new("recipient");
     let service = Service::init(&sender, &recipient);
-    let package = recipient.mls.publish().unwrap();
     let body = b"See you tomorrow";
-    let wire = sender
-        .mls
-        .seal(&recipient.mls.pin(), &package, 1, body)
-        .unwrap();
+    let wire = sender.seal(&recipient, body);
     let send = |request| service.request(&sender, request);
     let receive = |request| service.request(&recipient, request);
 
@@ -230,7 +272,7 @@ async fn delivery_across_one_shot_service_restarts() {
         panic!("missing pending envelope");
     };
     assert!(head == wire);
-    assert_eq!(recipient.mls.open(&sender.mls.pin(), &head).unwrap(), body);
+    assert!(recipient.mls.open(&sender.mls.pin(), &head).unwrap() == body);
     // The first ACK was never sent. Confirm the exact head without opening twice.
     assert!(matches!(
         receive(Request::Peek).await,
@@ -242,4 +284,82 @@ async fn delivery_across_one_shot_service_restarts() {
     ));
     assert!(matches!(send(Request::Put(wire)).await, Reply::Rejected));
     assert!(matches!(receive(Request::Peek).await, Reply::Head(None)));
+}
+
+#[tokio::test]
+async fn reinit_and_missing_or_changed_keys_preserve_pending_delivery() {
+    let sender = Endpoint::new("sender");
+    let recipient = Endpoint::new("recipient");
+    let service = Service::init(&sender, &recipient);
+    service.check_health(0, 0);
+    let body = b"Pending across restarts";
+    let wire = sender.seal(&recipient, body);
+    assert!(matches!(
+        service.request(&sender, Request::Put(wire.clone())).await,
+        Reply::Stored
+    ));
+    service.check_health(1, wire.size());
+
+    // Neither a retry nor a valid replacement route may publish a card.
+    let keys = &service.keys[..];
+    service.expect_refusal("init", keys, route(&sender, &recipient));
+    service.expect_refusal("init", keys, route(&recipient, &sender));
+    for len in [0, 32, 63] {
+        service.expect_refusal("health", &keys[..len], Vec::new());
+    }
+    service.expect_refusal("sender", &keys[..32], Vec::new());
+    for offset in [0, 32] {
+        let mut changed = service.keys.clone();
+        changed[offset] ^= 1;
+        service.expect_refusal("health", &changed[..], Vec::new());
+        service.expect_refusal("recipient", &changed[..], Vec::new());
+    }
+
+    service.check_health(1, wire.size());
+    let Reply::Head(Some(head)) = service.request(&recipient, Request::Peek).await else {
+        panic!("pending envelope lost across failed restarts");
+    };
+    assert!(head == wire);
+    assert!(recipient.mls.open(&sender.mls.pin(), &head).unwrap() == body);
+    assert!(matches!(
+        service.request(&recipient, Request::Ack(head.id)).await,
+        Reply::Acknowledged
+    ));
+    service.check_health(0, 0);
+}
+
+#[test]
+fn restarts_never_complete_or_replace_partial_provisioning() {
+    let sender = Endpoint::new("sender");
+    let recipient = Endpoint::new("recipient");
+    let service = Service::init(&sender, &recipient);
+    let keys = &service.keys[..];
+    let check_partial = || {
+        service.expect_refusal("init", keys, route(&sender, &recipient));
+        service.expect_refusal("health", keys, Vec::new());
+        service.expect_refusal("sender", keys, Vec::new());
+    };
+
+    // Recreate interrupted states between child runs, without racing a kill.
+    // Neither surviving database alone permits a fresh initialization.
+    let dir = service.dir.path();
+    let config = dir.join("config.sqlite");
+    let queue = dir.join("mailbox.sqlite");
+    let saved = dir.join("saved");
+    fs::rename(&config, &saved).unwrap();
+    check_partial();
+    fs::rename(&saved, &config).unwrap();
+    fs::rename(&queue, &saved).unwrap();
+    check_partial();
+
+    // Config committed, queue only reserved, then authenticated at revision
+    // zero. Neither boundary has a committed mailbox checkpoint.
+    drop(fs::File::create_new(&queue).unwrap());
+    check_partial();
+    drop(iarsee_private_store::Store::open(&queue, keys[32..].try_into().unwrap()).unwrap());
+    check_partial();
+
+    fs::remove_file(&queue).unwrap();
+    fs::rename(&saved, &queue).unwrap();
+    service.check_health(0, 0);
 }
