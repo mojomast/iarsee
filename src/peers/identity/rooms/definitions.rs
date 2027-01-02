@@ -1,0 +1,462 @@
+//! Two explicit, device-owned snapshots. Only inert definitions cross this boundary.
+//! The caller checks the active saved device before dispatch and again on completion.
+use super::*;
+use iarsee_studio::Project;
+use iarsee_workspaces::Template;
+
+const INVALID: &str = "The protected definition could not be verified. No replacement was made.";
+const WRONG_OWNER: &str = "This definition belongs to a different saved device.";
+const CHANGED: &str = "The saved definition changed. Load it again before saving.";
+const UNAVAILABLE: &str = "Definition storage is busy or its system vault is unavailable.";
+const UNCERTAIN: &str = "The definition change may have completed. Load it again before retrying.";
+const INVALID_INPUT: &str = "The definition is invalid, too large or for a different slot.";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kind {
+    Studio,
+    Workspace,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Definition {
+    Studio(Project),
+    Workspace(Template),
+}
+
+enum Request {
+    Load,
+    Save(u64, Option<Definition>),
+}
+
+/// Blocking. An unused slot reads as (0, None), without provisioning a key.
+pub(crate) fn load(owner: [u8; 32], kind: Kind) -> Result<(u64, Option<Definition>), String> {
+    run(owner, kind, Request::Load)
+}
+
+/// Blocking. Pass the reviewed storage revision, independent of project metadata.
+/// Clearing an existing slot keeps its owner and key and advances the revision.
+pub(crate) fn save(
+    owner: [u8; 32],
+    kind: Kind,
+    expected: u64,
+    value: Option<Definition>,
+) -> Result<u64, String> {
+    run(owner, kind, Request::Save(expected, value)).map(|(revision, _)| revision)
+}
+
+struct Slot {
+    kind: Kind,
+    profile: Profile,
+    file: &'static str,
+    pending: &'static str,
+    tag: &'static [u8; 32],
+    header: &'static [u8; 5],
+}
+
+impl Slot {
+    fn new(directory: &Path, kind: Kind) -> Result<Self, String> {
+        // A saved device already has a data directory. Never recreate a lost profile.
+        if !fs::symlink_metadata(directory).is_ok_and(|m| m.is_dir()) {
+            return Err(PROFILE_ERROR.into());
+        }
+        let mut profile = Profile::open(directory).map_err(|_| PROFILE_ERROR)?;
+        Ok(match kind {
+            Kind::Studio => {
+                profile.service = "com.mojomast.iarsee.native-studio.v1";
+                profile.account.push_str(".native-studio");
+                #[cfg(target_os = "linux")]
+                {
+                    profile.label = "iarsee protected Studio definition";
+                }
+                Self {
+                    kind,
+                    profile,
+                    file: "native-studio.sqlite3",
+                    pending: "native-studio.pending.sqlite3",
+                    tag: b"iarsee-native-studio-store-key-1",
+                    header: b"IRSD\x01",
+                }
+            }
+            Kind::Workspace => {
+                profile.service = "com.mojomast.iarsee.native-workspace.v1";
+                profile.account.push_str(".native-workspace");
+                #[cfg(target_os = "linux")]
+                {
+                    profile.label = "iarsee protected workspace definition";
+                }
+                Self {
+                    kind,
+                    profile,
+                    file: "native-workspace.sqlite3",
+                    pending: "native-workspace.pending.sqlite3",
+                    tag: b"iarsee-native-workspace-key-v001",
+                    header: b"IRWD\x01",
+                }
+            }
+        })
+    }
+
+    fn encode(
+        &self,
+        owner: &[u8; 32],
+        value: Option<&Definition>,
+    ) -> Result<Zeroizing<Vec<u8>>, String> {
+        // The two exporters validate and bound the JSON at 32 KiB and 8 KiB respectively.
+        let payload = Zeroizing::new(match (self.kind, value) {
+            (_, None) => Vec::new(),
+            (Kind::Studio, Some(Definition::Studio(p))) => {
+                iarsee_studio::export(p).map_err(|_| INVALID_INPUT)?
+            }
+            (Kind::Workspace, Some(Definition::Workspace(t))) => {
+                t.export_json().map_err(|_| INVALID_INPUT)?
+            }
+            _ => return Err(INVALID_INPUT.into()),
+        });
+        let mut record = Zeroizing::new(Vec::with_capacity(
+            self.header.len() + owner.len() + 1 + payload.len(),
+        ));
+        record.extend_from_slice(self.header);
+        record.extend_from_slice(owner);
+        record.push(u8::from(value.is_some()));
+        record.extend_from_slice(&payload);
+        Ok(record)
+    }
+
+    fn decode(&self, owner: &[u8; 32], bytes: &[u8]) -> Result<Option<Definition>, String> {
+        let body = bytes.strip_prefix(self.header).ok_or(INVALID)?;
+        let (stored_owner, content) = body.split_at_checked(owner.len()).ok_or(INVALID)?;
+        if stored_owner != owner {
+            return Err(WRONG_OWNER.into());
+        }
+        match content {
+            [0] => Ok(None),
+            [1, payload @ ..] => Ok(Some(match self.kind {
+                Kind::Studio => {
+                    Definition::Studio(iarsee_studio::decode(payload).map_err(|_| INVALID)?)
+                }
+                Kind::Workspace => {
+                    Definition::Workspace(Template::import_json(payload).map_err(|_| INVALID)?)
+                }
+            })),
+            _ => Err(INVALID.into()),
+        }
+    }
+
+    fn checked_len(&self) -> Result<Option<u64>, String> {
+        let directory = &self.profile.directory;
+        if has_sidecars(directory, self.file)? || has_sidecars(directory, self.pending)? {
+            return Err(INVALID.into());
+        }
+        file_len(&directory.join(self.file))
+    }
+
+    // The profile lock spans key lookup, verification of the previous owner and
+    // definition, compare-and-commit, and first publication.
+    fn operate(
+        &self,
+        vault: &impl Vault,
+        owner: [u8; 32],
+        request: Request,
+    ) -> Result<(u64, Option<Definition>), String> {
+        let p = &self.profile;
+        let directory = &p.directory;
+        let path = directory.join(self.file);
+        let staging = directory.join(self.pending);
+        let key = match vault.load(p) {
+            Ok(entry) if &entry[32..] == self.tag => Some(entry),
+            Err(IdentityError::Missing) => None,
+            Ok(_) | Err(IdentityError::Invalid) => return Err(INVALID.into()),
+            Err(_) => return Err(UNAVAILABLE.into()),
+        };
+        let reserved = file_len(&staging)?;
+        let (existing, revision, current) = match (self.checked_len()?, key, reserved) {
+            // Only an empty reservation without a key can retry a denied first save.
+            (None, None, None | Some(0)) => (None, 0, None),
+            (Some(1..), Some(entry), None) => {
+                let store = open_published(&path, &entry).map_err(|_| INVALID)?;
+                let (revision, bytes) = store.read().map_err(|_| INVALID)?.ok_or(INVALID)?;
+                let value = self.decode(&owner, &Zeroizing::new(bytes))?;
+                (Some(store), revision, value)
+            }
+            _ => return Err(INVALID.into()),
+        };
+        let Request::Save(expected, value) = request else {
+            return Ok((revision, current));
+        };
+        if revision != expected {
+            return Err(CHANGED.into());
+        }
+        if revision == 0 && value.is_none() {
+            return Ok((0, None));
+        }
+        let record = self.encode(&owner, value.as_ref())?;
+        let mut store = match existing {
+            Some(store) => store,
+            None => {
+                let entry = tagged_entry(self.tag)?;
+                if reserved.is_some() {
+                    fs::remove_file(&staging).map_err(|_| UNCERTAIN)?;
+                }
+                File::create_new(&staging)
+                    .and_then(|file| file.sync_all())
+                    .map_err(|_| UNCERTAIN)?;
+                sync_directory(directory).map_err(|_| UNCERTAIN)?;
+                vault.save_new(p, &entry).map_err(|_| UNCERTAIN)?;
+                open_with_key(&staging, &entry).map_err(|_| UNCERTAIN)?
+            }
+        };
+        let next = store
+            .commit(expected, &record)
+            .map_err(|error| match error {
+                iarsee_private_store::Error::Conflict { .. } => CHANGED,
+                _ => UNCERTAIN,
+            })?;
+        drop(store);
+        if revision == 0 {
+            if self.checked_len().map_err(|_| UNCERTAIN)?.is_some()
+                || !matches!(file_len(&staging).map_err(|_| UNCERTAIN)?, Some(1..))
+            {
+                return Err(UNCERTAIN.into());
+            }
+            publish(&staging, &path).map_err(|_| UNCERTAIN)?;
+            sync_directory(directory).map_err(|_| UNCERTAIN)?;
+        }
+        Ok((next, value))
+    }
+}
+
+fn run(owner: [u8; 32], kind: Kind, request: Request) -> Result<(u64, Option<Definition>), String> {
+    let slot = Slot::new(&crate::platform::data_dir(), kind)?;
+    vault::Native
+        .with_profile(&slot.profile, || {
+            slot.operate(&vault::Native, owner, request)
+        })
+        .map_err(|_| UNAVAILABLE)?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::TestDirectory;
+    use super::*;
+    use crate::peers::identity::tests::FakeVault;
+    use Request::{Load, Save};
+    use iarsee_workspaces::{Application, BundledTemplate, Permission, PermissionRequest};
+
+    const OWNER: [u8; 32] = [17; 32];
+    const OTHER: [u8; 32] = [23; 32];
+
+    fn edited_project() -> Definition {
+        let mut editor = iarsee_studio::Editor::remix(
+            &iarsee_studio::bundled_project(),
+            "Local author",
+            "bundled:community-poll-v1",
+            "CC0-1.0",
+        )
+        .unwrap();
+        editor.set_appearance("Saved poll", "#001122").unwrap();
+        Definition::Studio(editor.project().clone())
+    }
+
+    fn workspace() -> Definition {
+        let mut shared = BundledTemplate::Friends.template().shared().clone();
+        shared.permission_requests.push(PermissionRequest {
+            application: Application::Checklist,
+            permission: Permission::EditSharedContent,
+        });
+        Definition::Workspace(Template::new(shared).unwrap())
+    }
+
+    #[test]
+    fn separate_slots_reopen_only_the_edited_project_and_template() {
+        let dir = TestDirectory::new();
+        let device = dir.profile();
+        let vault = FakeVault::default();
+        let studio = Slot::new(&device.directory, Kind::Studio).unwrap();
+        let workspace_slot = Slot::new(&device.directory, Kind::Workspace).unwrap();
+        assert_ne!(studio.profile.service, workspace_slot.profile.service);
+        assert_ne!(studio.profile.account, workspace_slot.profile.account);
+        let project = Some(edited_project());
+        let template = Some(workspace());
+        studio
+            .operate(&vault, OWNER, Save(0, project.clone()))
+            .unwrap();
+        workspace_slot
+            .operate(&vault, OWNER, Save(0, template.clone()))
+            .unwrap();
+        let first = vault.load(&studio.profile).unwrap();
+        let second = vault.load(&workspace_slot.profile).unwrap();
+        assert!(first[..32] != second[..32] && first[32..] != second[32..]);
+        assert!(matches!(vault.load(&device), Err(IdentityError::Missing)));
+        let reopen = |kind| {
+            Slot::new(&device.directory, kind)
+                .unwrap()
+                .operate(&vault, OWNER, Load)
+                .unwrap()
+        };
+        assert_eq!(reopen(Kind::Studio), (1, project));
+        studio.operate(&vault, OWNER, Save(1, None)).unwrap();
+        assert_eq!(reopen(Kind::Workspace), (1, template));
+        assert_eq!(reopen(Kind::Studio), (2, None));
+        assert!(*first == *vault.load(&studio.profile).unwrap());
+    }
+
+    #[test]
+    fn changed_owner_cannot_read_replace_or_clear_even_after_clear() {
+        let dir = TestDirectory::new();
+        let vault = FakeVault::default();
+        for (kind, value) in [
+            (Kind::Studio, edited_project()),
+            (Kind::Workspace, workspace()),
+        ] {
+            let slot = Slot::new(&dir.profile().directory, kind).unwrap();
+            for (revision, saved) in [(1, Some(value.clone())), (2, None)] {
+                slot.operate(&vault, OWNER, Save(revision - 1, saved.clone()))
+                    .unwrap();
+                for request in [
+                    Load,
+                    Save(revision, Some(value.clone())),
+                    Save(revision, None),
+                ] {
+                    assert_eq!(
+                        slot.operate(&vault, OTHER, request).unwrap_err(),
+                        WRONG_OWNER
+                    );
+                }
+                assert_eq!(
+                    slot.operate(&vault, OWNER, Load).unwrap(),
+                    (revision, saved)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn stale_first_save_replacement_and_clear_require_a_new_review() {
+        let dir = TestDirectory::new();
+        let vault = FakeVault::default();
+        let slot = Slot::new(&dir.profile().directory, Kind::Workspace).unwrap();
+        let run = |request| slot.operate(&vault, OWNER, request);
+        let initial = Some(workspace());
+        let later = Some(Definition::Workspace(BundledTemplate::Developer.template()));
+        assert_eq!(run(Load).unwrap(), (0, None));
+        assert_eq!(run(Save(0, None)).unwrap(), (0, None));
+        assert_eq!(run(Save(1, initial.clone())).unwrap_err(), CHANGED);
+        assert!(matches!(
+            vault.load(&slot.profile),
+            Err(IdentityError::Missing)
+        ));
+        assert!(
+            fs::read_dir(&slot.profile.directory)
+                .unwrap()
+                .next()
+                .is_none()
+        );
+        for (expected, value) in [(0, initial.clone()), (1, later), (2, None)] {
+            run(Save(expected, value.clone())).unwrap();
+            for stale in [initial.clone(), None] {
+                assert_eq!(run(Save(expected, stale)).unwrap_err(), CHANGED);
+            }
+            assert_eq!(run(Load).unwrap(), (expected + 1, value));
+        }
+        assert_eq!(run(Save(3, initial.clone())).unwrap(), (4, initial));
+    }
+
+    #[test]
+    fn invalid_or_mismatched_definitions_never_provision_a_key() {
+        let dir = TestDirectory::new();
+        let vault = FakeVault::default();
+        let mut invalid = iarsee_studio::bundled_project();
+        invalid.title.clear();
+        for (kind, value) in [
+            (Kind::Studio, Definition::Studio(invalid)),
+            (Kind::Studio, workspace()),
+            (Kind::Workspace, edited_project()),
+        ] {
+            let slot = Slot::new(&dir.profile().directory, kind).unwrap();
+            assert_eq!(
+                slot.operate(&vault, OWNER, Save(0, Some(value)))
+                    .unwrap_err(),
+                INVALID_INPUT
+            );
+            assert!(matches!(
+                vault.load(&slot.profile),
+                Err(IdentityError::Missing)
+            ));
+        }
+        assert!(
+            fs::read_dir(dir.profile().directory)
+                .unwrap()
+                .next()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn malformed_or_oversized_authenticated_content_blocks_replacement() {
+        for (kind, value, limit) in [
+            (
+                Kind::Studio,
+                edited_project(),
+                iarsee_studio::MAX_PACKAGE_BYTES,
+            ),
+            (
+                Kind::Workspace,
+                workspace(),
+                iarsee_workspaces::MAX_TEMPLATE_BYTES,
+            ),
+        ] {
+            let dir = TestDirectory::new();
+            let slot = Slot::new(&dir.profile().directory, kind).unwrap();
+            let vault = FakeVault::default();
+            let entry = tagged_entry(slot.tag).unwrap();
+            vault.save_new(&slot.profile, &entry).unwrap();
+            let path = slot.profile.directory.join(slot.file);
+            let mut record = slot.encode(&OWNER, Some(&value)).unwrap();
+            record.extend(std::iter::repeat_n(b' ', limit));
+            open_with_key(&path, &entry)
+                .unwrap()
+                .commit(0, &record)
+                .unwrap();
+            let bytes = fs::read(&path).unwrap();
+            for request in [Load, Save(1, None), Save(1, Some(value))] {
+                assert_eq!(slot.operate(&vault, OWNER, request).unwrap_err(), INVALID);
+            }
+            assert!(fs::read(path).unwrap() == bytes);
+            let mut empty = slot.encode(&OWNER, None).unwrap();
+            empty.push(0);
+            assert!(slot.decode(&OWNER, &empty).is_err());
+        }
+    }
+
+    #[test]
+    fn missing_wrong_or_unavailable_key_preserves_the_original_snapshot() {
+        let dir = TestDirectory::new();
+        let slot = Slot::new(&dir.profile().directory, Kind::Studio).unwrap();
+        let vault = FakeVault::default();
+        let saved = Some(edited_project());
+        slot.operate(&vault, OWNER, Save(0, saved.clone())).unwrap();
+        let blocked = |other: &FakeVault| {
+            for request in [
+                Load,
+                Save(0, saved.clone()),
+                Save(1, saved.clone()),
+                Save(1, None),
+            ] {
+                assert!(slot.operate(other, OWNER, request).is_err());
+            }
+        };
+        for tag in [None, Some(KEY_TAG), Some(slot.tag)] {
+            let other = FakeVault::default();
+            if let Some(tag) = tag {
+                other
+                    .save_new(&slot.profile, &tagged_entry(tag).unwrap())
+                    .unwrap();
+            }
+            blocked(&other);
+        }
+        vault.set_unavailable(true);
+        blocked(&vault);
+        vault.set_unavailable(false);
+        assert_eq!(slot.operate(&vault, OWNER, Load).unwrap(), (1, saved));
+    }
+}
