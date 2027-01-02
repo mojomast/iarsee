@@ -322,4 +322,84 @@ mod publication {
             })
         }
     }
+
+    fn checkpoint() -> (tempfile::TempDir, Zeroizing<[u8; 32]>) {
+        use ring::rand::{SecureRandom, SystemRandom};
+
+        let scratch = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let mut key = Zeroizing::new([0; 32]);
+        SystemRandom::new().fill(&mut *key).unwrap();
+        (tempfile::tempdir_in(scratch).unwrap(), key)
+    }
+
+    #[test]
+    fn restored_bundle_opens_only_one_of_two_distinct_welcomes() {
+        let (dir, key) = checkpoint();
+        let path = dir.path().join("mailbox.sqlite");
+        let (bob, package) = Device::publish_once(&mut Store::open(&path, *key).unwrap());
+        let alice = Device::new("alice");
+        let first = alice.seal(&bob, &package, 1, b"first").unwrap();
+        let second = alice.seal(&bob, &package, 2, b"second").unwrap();
+        assert!(first.welcome != second.welcome);
+
+        let mut store = Store::open_existing(&path, *key).unwrap();
+        let restored = Device::take_publication(&mut store, &bob).unwrap();
+        assert_eq!(restored.open(&alice.pin(), &first).unwrap(), b"first");
+        assert_eq!(
+            restored.open(&alice.pin(), &second),
+            Err(super::Error::InvalidWelcome)
+        );
+    }
+
+    fn assert_refusal_burns(pin: &Pin, snapshot: Snapshot) {
+        let (dir, key) = checkpoint();
+        let path = dir.path().join("mailbox.sqlite");
+        let mut store = Store::open(&path, *key).unwrap();
+        // Start at revision one so refusal must come from the typed contents.
+        let bytes = Zeroizing::new(serde_json::to_vec(&snapshot).unwrap());
+        assert!(bytes.len() <= MAX_PUBLICATION_BYTES);
+        assert_eq!(store.commit(0, &bytes).unwrap(), 1);
+        assert!(matches!(
+            Device::take_publication(&mut store, pin),
+            Err(Error::InvalidSnapshot)
+        ));
+        drop(store);
+
+        let mut reopened = Store::open_existing(&path, *key).unwrap();
+        let (revision, marker) = reopened.read().unwrap().unwrap();
+        assert!(revision == 2 && marker == b"spent");
+        assert!(matches!(
+            Device::take_publication(&mut reopened, pin),
+            Err(Error::InvalidSnapshot)
+        ));
+        assert_eq!(reopened.read().unwrap().unwrap().0, revision);
+    }
+
+    fn typed_publication() -> (Pin, Snapshot) {
+        let (dir, key) = checkpoint();
+        let mut store = Store::open(&dir.path().join("mailbox.sqlite"), *key).unwrap();
+        let (pin, _) = Device::publish_once(&mut store);
+        let (_, bytes) = store.read().unwrap().unwrap();
+        let snapshot = serde_json::from_slice(&Zeroizing::new(bytes)).unwrap();
+        (pin, snapshot)
+    }
+
+    #[test]
+    fn mismatched_signer_or_bundle_burns_the_checkpoint() {
+        let (first, mut left) = typed_publication();
+        let (second, mut right) = typed_publication();
+        assert!(first != second);
+        // Same label, different keys. Isolate each check against the expected pin.
+        std::mem::swap(&mut left.signer, &mut right.signer);
+        assert_refusal_burns(&first, left);
+        assert_refusal_burns(&first, right);
+    }
+
+    #[test]
+    fn unsupported_version_burns_an_otherwise_valid_checkpoint() {
+        let (pin, mut snapshot) = typed_publication();
+        snapshot.version = VERSION + 1;
+        assert_refusal_burns(&pin, snapshot);
+    }
 }
