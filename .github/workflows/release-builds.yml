@@ -122,6 +122,7 @@ jobs:
           path: |
             dist/linux/*.tar.gz
             dist/linux/*.deb
+            dist/linux/*.AppImage
             dist/linux/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 14

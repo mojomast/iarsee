@@ -72,7 +72,7 @@ To recheck an extracted tarball or a Debian package's extracted `usr/`
 directory from the source checkout:
 
 ```bash
-python3 check_desktop.py linux /path/to/extracted/prefix --version 0.1.4
+python3 check_desktop.py linux /path/to/extracted/prefix --version 0.2.0
 ```
 
 The check verifies the staged layout, notices, metadata version, manifest

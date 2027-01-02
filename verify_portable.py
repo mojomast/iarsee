@@ -12,18 +12,26 @@ import tomllib
 
 from portable import files
 
+if not __debug__:
+    raise RuntimeError("Verification requires assertions. Disable Python optimization.")
+
+EXPECTED_WORKERS = {"faq", "maple", "message-counter", "pulse", "quiz", "studio", "tally", "traffic"}
+
 
 def frame(data):
     return struct.pack("<I", len(data)) + data
 
 
 def wasm(exe, root):
+    remaining = EXPECTED_WORKERS.copy()
     for path in (root / "plugins").glob("*/plugin.toml"):
         spec = tomllib.loads(path.read_text(encoding="utf-8"))
         component = path.parent / spec["component"]
         if spec["id"] in ("poll", "spark", "beacon") and component.name in (
                 spec["id"], spec["id"] + ".exe"):
             continue
+        assert spec["id"] in remaining and spec["id"] == path.parent.name, path
+        remaining.remove(spec["id"])
         version = spec["version"]
         event = {1: ["#lab", "Ada", "Hello", False], 2: "A", 3: {"type": "open"}}[version]
         data = bytes([version]) + frame(component.read_bytes()) + frame(json.dumps(event).encode())
@@ -36,6 +44,7 @@ def wasm(exe, root):
             reply = reply[4+size:]
         assert not reply and (version == 1 or view["lines"]), spec
         print("Worker:", spec["id"])
+    assert not remaining, f"Missing Wasm workers: {sorted(remaining)}"
 
 
 def packages(exe, root):
