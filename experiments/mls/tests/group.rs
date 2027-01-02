@@ -1,9 +1,14 @@
-//! In-memory fixture: preverified device pins and a single trusted sequencer.
+//! Native fixture: preverified device pins and a single trusted sequencer.
 //! Only serialized Commits with inline membership changes are logged for replay.
-//! There is no application history replay, durable storage, rollback protection,
+//! There is no application history replay, durable delivery, rollback protection,
 //! transport, group role policy, or procedure for replacing a verified pin.
 //! A bad Commit selected by the sequencer would stall this fixture; it does not
 //! model consensus, a malicious relay, or recovery from invalid selections.
+
+#![cfg(not(target_family = "wasm"))]
+
+#[path = "group/restart.rs"]
+mod restart;
 
 use openmls::prelude::tls_codec::Deserialize as _;
 use openmls::prelude::*;
@@ -289,8 +294,9 @@ fn offline_creator_replays_ordered_commits_and_rejoins_the_exchange() {
     let bob = Device::new("bob");
     let carol = Device::new("carol");
     let dana = Device::new("dana");
+    let creator = alice.credential.clone();
     let pins = [
-        &alice.credential,
+        &creator,
         &bob.credential,
         &carol.credential,
         &dana.credential,
@@ -305,7 +311,9 @@ fn offline_creator_replays_ordered_commits_and_rejoins_the_exchange() {
     alice.receive(&mut alice_group, &wire, &bob, initial);
     carol.receive(&mut carol_group, &wire, &bob, initial);
 
-    // Alice remains a member but keeps her pre-offline group state untouched.
+    // Neither the creator's provider, signer nor group survives going offline.
+    let mut checkpoint = restart::Checkpoint::new();
+    checkpoint.save(alice, alice_group).unwrap();
     let offline = b"the creator is offline";
     let wire = carol.send(&mut carol_group, offline);
     bob.receive(&mut bob_group, &wire, &carol, offline);
@@ -377,6 +385,7 @@ fn offline_creator_replays_ordered_commits_and_rejoins_the_exchange() {
             .is_err()
     );
 
+    let (alice, mut alice_group) = checkpoint.restore(&log.group_id, &creator, &pins).unwrap();
     assert_eq!(alice_group.epoch(), offline_epoch);
     assert_eq!(
         alice.apply_commit(&mut alice_group, &remove, &pins),
@@ -390,6 +399,8 @@ fn offline_creator_replays_ordered_commits_and_rejoins_the_exchange() {
     while let Some(commit) = log.next(&alice_group) {
         alice.apply_commit(&mut alice_group, commit, &pins).unwrap();
     }
+    checkpoint.save(alice, alice_group).unwrap();
+    let (alice, mut alice_group) = checkpoint.restore(&log.group_id, &creator, &pins).unwrap();
     assert_eq!(alice_group.epoch().as_u64(), offline_epoch.as_u64() + 2);
     let roster = alice_group.members().collect::<Vec<_>>();
     for peer_group in [&bob_group, &carol_group] {
