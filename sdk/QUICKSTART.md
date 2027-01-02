@@ -105,3 +105,31 @@ participant. Apply grant changes with increasing generations via `change_grant`;
 revocation ends the run. Check `authorize_effect` with the live host grant
 immediately before a write, alongside shared operation authorization. A
 replica disconnect in this example only simulates interrupted delivery.
+
+## Optional: adapt an existing plugin host
+
+Keep the plugin's `serve` handler and one `View` reply per event. A host can
+opt into the experimental `Lifecycle` model alongside that protocol. Migration
+grants no permissions. The host must supply a current `Grant` and still enforce
+each plugin permission. For example, a draft requires `channel.draft` and a
+`Command` or `Action`.
+
+| Plugin `Event` | Host `lifecycle::Event` |
+| --- | --- |
+| `Restore { state }`, then `Open` | Optional `Restore` once before `Open`. Keep the saved state in the plugin callback. |
+| `Command`, `Action`, `Chat`, `Request`, `Activity` | One `Input` per permitted callback while active. Preserve the original kind and payload for validation. |
+| `Gap { missed }` | No dedicated variant. Count the notification as one `Input` and pass `missed` to the plugin. Never skip sequence numbers. |
+
+The host drives `Suspend`, `Resume` and `Close` directly. They have no plugin
+wire equivalents. Reject unsupported or out-of-order events before applying
+effects. Each accepted event invalidates the previous response.
+
+From `sdk`, try the [simulated review](examples/lifecycle_review.rs):
+
+```sh
+cargo run --offline --locked --example lifecycle_review
+```
+
+Expect the host to reject an approval after resume and another after grant
+replacement. Only the freshly reviewed 15-minute reminder takes effect in
+memory. The example schedules no notification.
