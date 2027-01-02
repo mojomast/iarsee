@@ -12,10 +12,10 @@ import tempfile
 import time
 import tomllib
 
-VERSION = "0.2.0"
-BUILD_VERSION = "0.2.0"
-CODENAME = "Independence"
-CODENAME_SLUG = "Independence"
+VERSION = "0.2.1-alpha.1"
+BUILD_VERSION = "0.2.1"
+CODENAME = "Renaissance"
+CODENAME_SLUG = "Renaissance"
 BUNDLE_ID = "com.mojomast.iarsee"
 BASE_NAME = f"iarsee-{VERSION}-{CODENAME_SLUG}-macos"
 
@@ -303,8 +303,11 @@ def copy_tracked_resources(resources_dir: Path) -> None:
     required = (
         *(f"demos/ready-board/{name}" for name in
           ("README.md", "gravity.json", "ready.json", "switches.json", "pixel.json")),
-        "themes/vermont.json", "themes/ritz.json", "catalog/maple/package.toml",
-        "catalog/maple/plugin.toml", "catalog/maple/maple.wat",
+        *(f"themes/{theme}.json" for theme in
+          ("after-hours", "arcade", "aurora", "candy", "electric-dreams", "ember",
+           "graphite", "green-machine", "mainframe", "millennium", "orbit", "paper",
+           "personal-space", "ritz", "treehouse", "vermont", "workbench")),
+        "catalog/maple/package.toml", "catalog/maple/plugin.toml", "catalog/maple/maple.wat",
         "MACOS.md", "PORTING.md", "UNIX-WORKERS.md", "CHAT-WINDOWS.md",
     )
     for rel in dict.fromkeys([*tracked, *required]):
@@ -328,9 +331,13 @@ NATIVE_MANIFESTS = {
 def check_sdk_resources(resources_dir: Path) -> None:
     """Check the staged standalone SDK before packaging on Linux or macOS."""
     required = (
-        "Cargo.toml", "Cargo.lock", "README.md",
+        "Cargo.toml", "Cargo.lock", "README.md", "QUICKSTART.md",
         "src/lib.rs", "src/shared.rs", "src/shared/poll.rs", "src/shared/sequencer.rs",
         "src/shared/checklist.rs", "src/shared/pixel_board.rs",
+        "src/host.rs", "src/host/tests.rs",
+        "src/lifecycle.rs", "src/transfer.rs", "examples/shared_boards.rs",
+        "examples/shared_decisions.rs", "examples/lifecycle_review.rs",
+        "examples/permission_journey.rs", "examples/shared_notes.rs",
         "examples/poll.rs", "examples/spark.rs", "examples/shared_poll.rs",
         "examples/shared_sequencer.rs", "examples/shared_dashboard.rs",
         "tests/shared.rs", "tests/checkpoints.rs",

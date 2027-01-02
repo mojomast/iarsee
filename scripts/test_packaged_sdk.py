@@ -17,9 +17,13 @@ stage = checker["stage"]
 
 # Independent of the checker's allowlist so dropping a shipped file fails the test.
 INVENTORY = {
-    "Cargo.toml", "Cargo.lock", "README.md", "poll.toml", "spark.toml",
+    "Cargo.toml", "Cargo.lock", "README.md", "QUICKSTART.md", "poll.toml", "spark.toml",
     "src/lib.rs", "src/shared.rs", "src/shared/checklist.rs", "src/shared/pixel_board.rs",
     "src/shared/poll.rs", "src/shared/sequencer.rs",
+    "src/host.rs", "src/host/tests.rs",
+    "src/lifecycle.rs", "src/transfer.rs", "examples/shared_boards.rs",
+    "examples/shared_decisions.rs", "examples/lifecycle_review.rs",
+    "examples/permission_journey.rs", "examples/shared_notes.rs",
     "examples/poll.rs", "examples/spark.rs", "examples/shared_poll.rs",
     "examples/shared_sequencer.rs", "examples/shared_dashboard.rs",
     "tests/shared.rs", "tests/checkpoints.rs",
@@ -124,12 +128,17 @@ class PackagedSdkTests(unittest.TestCase):
         checker["check"](self.destination, self.target)
         commands = [call.args[0] for call in self.run_process.call_args_list]
         self.assertEqual([cmd[1] for cmd in commands],
-                         ["test", "run", "run", "run", "new", "generate-lockfile", "test", "run"])
+                         ["test", *["run"] * 8, "new", "generate-lockfile", "test", "run"])
         self.assertIn("--all-targets", commands[0])
-        self.assertEqual([cmd[-2:] for cmd in commands[1:4]], [
+        self.assertEqual([cmd[-2:] for cmd in commands[1:-4]], [
             ["--example", "shared_poll"],
             ["--example", "shared_sequencer"],
             ["--example", "shared_dashboard"],
+            ["--example", "shared_boards"],
+            ["--example", "shared_decisions"],
+            ["--example", "lifecycle_review"],
+            ["--example", "permission_journey"],
+            ["--example", "shared_notes"],
         ])
         self.assertIn(b'iarsee-sdk = { path = "../sdk" }', (self.starter / "Cargo.toml").read_bytes())
         self.assertEqual((self.starter / "src/main.rs").read_text(encoding="utf-8"),
@@ -175,6 +184,39 @@ class PackagedSdkTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, missing):
                     stage(product, self.destination)
                 self.assertFalse(self.destination.exists())
+
+    def test_previous_sdk_inventory_is_rejected_before_copy(self):
+        for name in ("src/lifecycle.rs", "src/transfer.rs", "examples/shared_boards.rs"):
+            del self.files[name]
+        with self.assertRaises(ValueError) as error:
+            stage(self.archive(), self.destination)
+        self.assertEqual(str(error.exception),
+                         "Missing SDK files: examples/shared_boards.rs, src/lifecycle.rs, src/transfer.rs")
+        self.assertFalse(self.destination.exists())
+
+    def test_required_sdk_additions(self):
+        unix_check = runpy.run_path(str(SCRIPT.parents[1] / "package_macos.py"))["check_sdk_resources"]
+        portable = runpy.run_path(str(SCRIPT.parents[1] / "portable.py"))["main"]
+        sdk = self.directory()
+        for name in ("src/lifecycle.rs", "src/transfer.rs", "examples/shared_boards.rs"):
+            with self.subTest(missing=name):
+                data = self.files.pop(name)
+                (sdk / name).unlink()
+                for product in (self.archive(), sdk):
+                    with self.assertRaises(ValueError) as error:
+                        stage(product, self.destination)
+                    self.assertEqual(str(error.exception), f"Missing SDK files: {name}")
+                    self.assertFalse(self.destination.exists())
+                with self.assertRaisesRegex(ValueError, "Missing, empty or linked SDK resource") as error:
+                    unix_check(sdk.parent)
+                self.assertIn(str(sdk / name), str(error.exception))
+                sources = [(f"sdk/{leaf}", sdk / leaf) for leaf in self.files]
+                with patch.dict(portable.__globals__, files=lambda: sources), patch("sys.argv", ["portable.py"]):
+                    with self.assertRaisesRegex(ValueError, "Missing release resources") as error:
+                        portable()
+                    self.assertIn(f"'sdk/{name}'", str(error.exception))
+                self.files[name] = data
+                (sdk / name).write_bytes(data)
 
     def test_wrong_case_is_rejected_even_on_case_insensitive_filesystems(self):
         self.files["src/Shared.rs"] = self.files.pop("src/shared.rs")

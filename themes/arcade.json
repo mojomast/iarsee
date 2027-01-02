@@ -1,0 +1,9 @@
+{
+  "version": 1, "name": "Arcade", "artwork": "classic",
+  "bg": "#10090a", "surface": "#251116", "raised": "#401c22",
+  "border": "#be6353", "text": "#fff7d1", "muted": "#dfae98",
+  "accent": "#ffe331", "secondary": "#58caff",
+  "danger": "#ff7979", "warning": "#ffab42",
+  "nicks": ["$accent", "$secondary", "#67f258", "#ff82bd", "#ffa355", "#bca1ff", "#44ffe4"],
+  "font_size": 17, "radius": 1, "motion_ms": 80
+}

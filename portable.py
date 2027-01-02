@@ -6,7 +6,7 @@ import subprocess
 from zipfile import ZipFile, ZIP_DEFLATED
 
 
-NAME = "iarsee-0.2.0-Independence-Windows-x64"
+NAME = "iarsee-0.2.1-alpha.1-Renaissance-Windows-x64"
 
 
 def files():
@@ -62,12 +62,18 @@ def main():
         windows_names.add(name.lower())
     required = {
         *(f"sdk/{leaf}" for leaf in (
-            "Cargo.toml", "Cargo.lock", "README.md", "src/lib.rs", "src/shared.rs",
+            "Cargo.toml", "Cargo.lock", "README.md", "QUICKSTART.md", "src/lib.rs", "src/shared.rs",
+            "src/host.rs", "src/host/tests.rs",
+            "src/lifecycle.rs", "src/transfer.rs", "examples/shared_boards.rs",
+            "examples/shared_decisions.rs", "examples/lifecycle_review.rs",
+            "examples/permission_journey.rs", "examples/shared_notes.rs",
             "src/shared/poll.rs", "src/shared/pixel_board.rs", "src/shared/checklist.rs",
             "src/shared/sequencer.rs", "examples/shared_poll.rs", "examples/shared_sequencer.rs",
             "examples/shared_dashboard.rs", "tests/shared.rs", "tests/checkpoints.rs")),
         *(f"themes/{theme}.json" for theme in
-          ("aurora", "ember", "graphite", "orbit", "paper", "vermont", "ritz")),
+          ("after-hours", "arcade", "aurora", "candy", "electric-dreams", "ember",
+           "graphite", "green-machine", "mainframe", "millennium", "orbit", "paper",
+           "personal-space", "ritz", "treehouse", "vermont", "workbench")),
         *(f"plugins/{app}/plugin.toml" for app in
           ("message-counter", "pulse", "tally", "quiz", "traffic", "studio", "faq",
            "poll", "spark", "beacon")),

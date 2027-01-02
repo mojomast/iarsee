@@ -36,6 +36,10 @@ type Track = (&'static str, &'static str);
 
 const CHANGES: &[Track] = &[
     (
+        "Renaissance",
+        "Try ten new palettes in Themes. Ritz remains the default.",
+    ),
+    (
         "Independence",
         "Open /rooms for a direct, encrypted conversation on your LAN.",
     ),

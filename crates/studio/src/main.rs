@@ -1,8 +1,6 @@
-mod compare;
-
 use iarsee_studio::{
-    bundled_project, decode, export, new_identity, Action, Attribution, Control, Editor, Project,
-    Session, MAX_PACKAGE_BYTES,
+    bundled_project, compare, decode, export, new_identity, Action, Attribution, Control, Editor,
+    Project, Session, MAX_PACKAGE_BYTES,
 };
 use std::{
     env,

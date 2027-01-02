@@ -14,6 +14,9 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 main = runpy.run_path(str(ROOT / "scripts/check_linux_package.py"))["main"]
+THEMES = ("aurora", "ember", "graphite", "orbit", "paper", "vermont", "ritz",
+          "after-hours", "arcade", "candy", "electric-dreams", "green-machine",
+          "mainframe", "millennium", "personal-space", "treehouse", "workbench")
 
 
 class LinuxPackageTests(unittest.TestCase):
@@ -51,7 +54,7 @@ class LinuxPackageTests(unittest.TestCase):
                      "plugins/iarsee.wit", "plugins/app.wit", "plugins/command.wit",
                      "catalog/maple/package.toml", "catalog/maple/maple.wat", "catalog/maple/plugin.toml"):
             self.write(f"{resources}/{name}")
-        for name in ("aurora", "ember", "graphite", "orbit", "paper", "vermont", "ritz"):
+        for name in THEMES:
             self.write(f"{resources}/themes/{name}.json")
         for demo in ("ready", "switches", "gravity", "pixel"):
             self.write(f"{resources}/demos/ready-board/{demo}.json")
@@ -112,6 +115,15 @@ class LinuxPackageTests(unittest.TestCase):
         self.metadata.write_bytes(self.metadata.read_bytes().replace(b"iarsee.desktop", b"other.desktop"))
         self.rejects("AppStream")
 
+    def test_appstream_requires_current_alpha_first(self):
+        data = self.metadata.read_bytes()
+        for original, replacement in ((b"0.2.1-alpha.1", b"0.2.0"),
+                                      (b"development", b"stable"),
+                                      (b"<releases>", b'<releases><release version="0.2.0"/>')):
+            with self.subTest(replacement=replacement):
+                self.metadata.write_bytes(data.replace(original, replacement))
+                self.rejects("AppStream development release")
+
     def test_icon_dimensions_format_and_presence(self):
         self.icons[48].write_bytes(self.icons[64].read_bytes())
         self.rejects("48x48")
@@ -131,7 +143,8 @@ class LinuxPackageTests(unittest.TestCase):
         self.rejects("ELF")
 
     def test_missing_or_empty_resources(self):
-        for name in ("assets/iarsee.png", "themes/ritz.json", "catalog/maple/maple.wat",
+        for name in ("assets/iarsee.png", *(f"themes/{theme}.json" for theme in THEMES),
+                     "catalog/maple/maple.wat",
                      "plugins/message-counter/counter.wat", "plugins/poll/poll",
                      "plugins/app.wit", "docs/NOTICES.txt", "demos/ready-board/pixel.json"):
             with self.subTest(name=name):

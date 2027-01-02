@@ -8,7 +8,7 @@
     <p>
       iarsee is a native Rust IRC client with custom pixel typography,
       Phosphor, Hybrid, and Smooth appearance modes, tiled and floating
-      conversation panes, and seven live-reloading themes.
+      conversation panes, and seventeen live-reloading themes.
     </p>
     <p>
       Vermont adds private Tailcat sessions for trusted contacts and a
@@ -29,6 +29,11 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.2.1-alpha.1" type="development">
+      <description>
+        <p>Renaissance adds ten themes to the desktop appearance controls.</p>
+      </description>
+    </release>
     <release version="0.2.0">
       <description>
         <p>Independence continues the native desktop, catalog, and Tailcat experience.</p>

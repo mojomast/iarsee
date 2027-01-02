@@ -4,9 +4,10 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT"
 
-VERSION="0.2.0"
-CODENAME="Independence"
-DEB_VERSION="${VERSION}-1"
+VERSION="0.2.1-alpha.1"
+CODENAME="Renaissance"
+# Debian sorts '~alpha.1' before the corresponding final release.
+DEB_VERSION="0.2.1~alpha.1-1"
 ARCH="$(uname -m)"
 DEB_ARCH="$(dpkg --print-architecture)"
 RELEASE_BASE="iarsee-${VERSION}-${CODENAME}-linux-${ARCH}"
@@ -67,6 +68,8 @@ mkdir -p \
 
 install -m 0755 target/release/iarsee "$PREFIX/bin/iarsee"
 install -m 0644 themes/{aurora,ember,graphite,orbit,paper,vermont,ritz}.json \
+  themes/{after-hours,arcade,candy,electric-dreams,green-machine,mainframe}.json \
+  themes/{millennium,personal-space,treehouse,workbench}.json \
   themes/README.md "$RESOURCES/themes/"
 
 install -m 0644 plugins/README.md plugins/*.wit "$RESOURCES/plugins/"
@@ -88,7 +91,7 @@ install -m 0755 sdk/beacon/target/release/beacon "$RESOURCES/plugins/beacon/beac
 stage_native_manifest sdk/beacon/plugin.toml "$RESOURCES/plugins/beacon/plugin.toml" beacon
 
 cp -r sdk/{src,examples,spark} "$RESOURCES/sdk/"
-install -m 0644 sdk/{Cargo.toml,Cargo.lock,README.md} "$RESOURCES/sdk/"
+install -m 0644 sdk/{Cargo.toml,Cargo.lock,README.md,QUICKSTART.md} "$RESOURCES/sdk/"
 cp -r sdk/beacon/src "$RESOURCES/sdk/beacon/"
 install -m 0644 sdk/beacon/{Cargo.toml,Cargo.lock,LICENSE,README.md,THIRD_PARTY_NOTICES.md,DEPENDENCY_LICENSES.txt} \
   "$RESOURCES/sdk/beacon/"
@@ -169,7 +172,7 @@ Depends: libc6, libfontconfig1, libx11-6, libxcb1, libxkbcommon0, libxkbcommon-x
 Recommends: libwayland-client0, xdg-desktop-portal, libsecret-tools, bubblewrap, libnotify-bin
 Description: Native IRC client with pixel typography and channel apps
  iarsee ${VERSION} ${CODENAME} is a native Rust IRC client featuring custom
-  pixel typography, tiled and floating conversation panes, seven live-reloading
+  pixel typography, tiled and floating conversation panes, seventeen live-reloading
  themes, automation, and opt-in WebAssembly and native ELF channel apps.
   Includes a local plugin catalog and private Tailcat Contacts sessions.
 EOF

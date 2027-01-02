@@ -1,0 +1,9 @@
+{
+  "version": 1, "name": "Personal Space", "artwork": "classic",
+  "bg": "#fffcf6", "surface": "#e5f1ff", "raised": "#cddff9",
+  "border": "#5175a4", "text": "#142443", "muted": "#415372",
+  "accent": "#003eaa", "secondary": "#963602",
+  "danger": "#a20036", "warning": "#704900",
+  "nicks": ["$accent", "$secondary", "#87206b", "#005c49", "#562a9e", "#005473"],
+  "font_size": 15, "radius": 3, "motion_ms": 90
+}

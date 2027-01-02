@@ -90,6 +90,16 @@ impl Iarsee {
             ("Settings", "/settings preferences", Overlay::Settings),
             ("App demos", "/demos examples showcase", Overlay::Demos),
             (
+                "Synthetic voice lab",
+                "simulation audio playback",
+                Overlay::VoiceLab,
+            ),
+            (
+                "Community directory",
+                "private channels",
+                Overlay::Community,
+            ),
+            (
                 "Plugin marketplace",
                 "/catalog browser signed install updates",
                 Overlay::Catalog,
@@ -106,7 +116,7 @@ impl Iarsee {
             ),
             (
                 "About iarsee",
-                "/about Independence version credits changelog",
+                "/about Renaissance version credits changelog",
                 Overlay::About,
             ),
         ]
@@ -444,6 +454,17 @@ impl Iarsee {
                 Glyph::MessagesSquare,"LAN rooms","Private chat for two devices".into(),
                 self.room_panel(cx).into_any_element(), self.room_footer(cx)
             ),
+            Overlay::Community => (
+                Glyph::Users, "Community directory", "Requires verified membership".into(),
+                self.community_panel(window, cx).into_any_element(),
+                self.panel_action("Close", Choice::Close, false, cx).into_any_element()
+            ),
+            Overlay::VoiceLab => (
+                Glyph::LayoutGrid, "Synthetic voice lab", "Synthetic audio · Local loopback only".into(),
+                self.voice_lab.get_or_insert_with(|| cx.new(|_| voice::VoicePanel::synthetic_only()))
+                    .clone().into_any_element(),
+                self.panel_action("End simulation", Choice::Close, false, cx).into_any_element()
+            ),
             Overlay::Channel => (
                 Glyph::Hash,"Channel manager",buffer.clone(),self.channel_panel(cx).into_any_element(),
                 self.panel_note("Review every change before applying it.").into_any_element()
@@ -707,7 +728,7 @@ impl Iarsee {
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let t = &self.ws.theme;
-        let hover = if primary { t.secondary } else { t.border };
+        let hover = if primary { t.secondary } else { t.surface };
         let pressed = t.muted;
         row()
             .id(label)

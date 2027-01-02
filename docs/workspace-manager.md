@@ -88,8 +88,15 @@ Select the preset or copy you want to export. Choose one route:
 
 | Route | Export | Review an incoming template |
 | --- | --- | --- |
-| File | Choose **Export** and pick a destination for the unencrypted `.iarsee-workspace` file. | Choose **Open file** and select the workspace file. |
+| Template | **Export template** saves `.iarsee-workspace` for older clients. | **Open file** accepts a template up to 8 KiB. |
+| Renaissance package | **Export package** saves `.iarspace`. | **Open file** accepts up to 16 KiB containing one template up to 8 KiB. |
 | Clipboard | Choose **Copy JSON to clipboard**. This replaces the clipboard, and clipboard history may retain the text. | Copy the complete template JSON (up to 8 KiB), then choose **Review JSON from clipboard**. |
+
+Both files are unsigned and unencrypted. Keep the suggested extension.
+Renaming a file does not convert it. With the panel focused, use Ctrl+O
+to open, Ctrl+S to export a template, or Ctrl+Shift+S to export a package
+(Command on macOS). Review starts on Decline. Tab changes the selection;
+Enter or Space confirms the highlighted action.
 
 Check the panel order, theme, help topics and permission requests. Choose
 **Decline import** to keep your selection or **Apply as local copy** to

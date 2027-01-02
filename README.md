@@ -10,7 +10,8 @@
 </p>
 
 <p align="center">
-  <strong>0.2.0 · Independence — development branch</strong><br>
+  <strong>0.2.1-alpha.1 · Renaissance — development branch</strong><br>
+  <a href="docs/renaissance.md">Roadmap, local demonstrations and qualification</a><br>
   <a href="https://github.com/mojomast/iarsee/releases/tag/v0.1.4">Download Ritz</a> ·
   <a href="RELEASE.md">Release notes</a> ·
   <a href="GUIDE.md">User guide</a> ·

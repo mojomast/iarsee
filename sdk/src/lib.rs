@@ -4,7 +4,10 @@ use std::io::{self, BufRead, Read, Write};
 
 use serde::{Deserialize, Serialize};
 
+pub mod host;
+pub mod lifecycle;
 pub mod shared;
+pub mod transfer;
 
 const MAX_JSON_BYTES: usize = 16 * 1024;
 

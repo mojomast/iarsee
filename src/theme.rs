@@ -54,6 +54,16 @@ const BUILTINS: &[&str] = &[
     include_str!("../themes/aurora.json"),
     include_str!("../themes/graphite.json"),
     include_str!("../themes/paper.json"),
+    include_str!("../themes/millennium.json"),
+    include_str!("../themes/electric-dreams.json"),
+    include_str!("../themes/personal-space.json"),
+    include_str!("../themes/workbench.json"),
+    include_str!("../themes/green-machine.json"),
+    include_str!("../themes/candy.json"),
+    include_str!("../themes/after-hours.json"),
+    include_str!("../themes/treehouse.json"),
+    include_str!("../themes/mainframe.json"),
+    include_str!("../themes/arcade.json"),
 ];
 const COLOR_FIELDS: &[&str] = &[
     "bg",
@@ -422,7 +432,7 @@ mod tests {
     #[test]
     fn builtins_resolve_and_default_is_ritz() {
         let packs = builtin_packs();
-        assert_eq!(packs.len(), 7);
+        assert_eq!(packs.len(), 17);
         for name in packs.keys() {
             resolve(&inherited(name, &packs, &mut Vec::new()).unwrap()).unwrap();
         }

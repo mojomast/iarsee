@@ -1,9 +1,18 @@
 //! Offline declarative projects. Only a reviewed fork gets an Editor; votes
 //! and counters belong to one disposable Session and never enter a snapshot.
+mod credentials;
+mod edit;
+mod provider;
+mod suggestions;
 use super::*;
+use edit::{Document, Field, Form, Intent, Review, Values};
 use iarsee_studio::{
     Action as Simulation, Control, Editor, MAX_PACKAGE_BYTES, Project, Session, bundled_project,
-    decode, export,
+    compare::{Change, compare},
+    decode,
+    explorer::Explorer,
+    export,
+    source_edit::{preview_source, source_json},
 };
 use std::rc::Rc;
 
@@ -11,96 +20,88 @@ const MAX_SNAPSHOTS: usize = 16;
 const MAX_FIELD_BYTES: usize = 160;
 const MAX_CONTROLS: usize = 12;
 
-enum Document {
-    Draft(Editor),
-    ReadOnly(Project),
-}
-
-impl Document {
-    fn project(&self) -> &Project {
-        match self {
-            Self::Draft(editor) => editor.project(),
-            Self::ReadOnly(project) => project,
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum Intent {
-    New,
-    Open,
-    Remix,
-}
-
-struct Review {
-    source: Project,
-    intent: Intent,
-    reviewed: usize,
-}
-
-impl Review {
-    fn new(source: Project, intent: Intent) -> Result<Self, String> {
-        // Also require the normalized, inspectable JSON to fit the package limit.
-        export(&source)?;
-        Ok(Self {
-            source,
-            intent,
-            reviewed: 0,
-        })
-    }
-
-    fn acknowledge(&mut self, index: usize) -> Result<(), String> {
-        if index != self.reviewed || index >= self.source.lineage.len() {
-            return Err("Review the current claim first.".into());
-        }
-        self.reviewed += 1;
-        Ok(())
-    }
-
-    fn finish(&self) -> Result<Document, String> {
-        let claims = &self.source.lineage;
-        if self.reviewed != claims.len() {
-            return Err("Review every claim before continuing.".into());
-        }
-        let editor = match self.intent {
-            Intent::Open => return Ok(Document::ReadOnly(self.source.clone())),
-            Intent::New => Editor::remix(
-                &self.source,
-                "Local creator",
-                &claims[0].source,
-                &claims[0].license,
-            )?,
-            Intent::Remix => {
-                let mut accepted = claims[..self.reviewed].iter();
-                Editor::reviewed_remix(&self.source, "Local creator", |claim| {
-                    Ok(accepted.next() == Some(claim))
-                })?
-            }
-        };
-        Ok(Document::Draft(editor))
-    }
-}
-
 struct Snapshot {
     name: String,
     project: Project,
 }
 
-#[derive(Clone, Copy)]
-enum Field {
-    Appearance,
-    Label(usize),
-    Step(usize),
-    Choices(usize),
-    Name,
+fn snapshot_summary(
+    current: &Project,
+    saved: &Project,
+) -> Result<(String, Option<&'static str>), String> {
+    let diff = compare(current, saved)?;
+    let mut parts = Vec::new();
+    if !diff.controls.is_empty() {
+        let (mut added, mut removed, mut moved, mut edited) = (0, 0, 0, 0);
+        for change in &diff.controls {
+            match change {
+                Change::Added { .. } => added += 1,
+                Change::Removed { .. } => removed += 1,
+                Change::Moved { .. } => moved += 1,
+                Change::Changed { .. } => edited += 1,
+            }
+        }
+        let counts = [
+            (added, "added"),
+            (removed, "removed"),
+            (moved, "moved"),
+            (edited, "edited"),
+        ]
+        .into_iter()
+        .filter(|(count, _)| *count != 0)
+        .map(|(count, label)| format!("{count} {label}"))
+        .collect::<Vec<_>>();
+        parts.push(format!("Controls: {}", counts.join(", ")));
+    }
+    if current.title != saved.title {
+        parts.push("Title changed".into());
+    }
+    if current.accent != saved.accent {
+        parts.push("Accent changed".into());
+    }
+    if current.id != saved.id || current.revision != saved.revision {
+        parts.push(format!(
+            "{} r{} → {} r{}",
+            current.id, current.revision, saved.id, saved.revision
+        ));
+    }
+    let warning = if diff.lineage.iter().any(|event| {
+        matches!(event, Change::Changed { before, after } if before.license != after.license)
+    }) {
+        Some("License claims changed. Recheck attribution and terms.")
+    } else if !diff.lineage.is_empty() || current.parent != saved.parent {
+        Some("Attribution changed. Recheck sources and licenses.")
+    } else {
+        None
+    };
+    if parts.is_empty() {
+        parts.push(
+            if warning.is_some() {
+                "Controls and appearance unchanged"
+            } else {
+                "No project changes"
+            }
+            .into(),
+        );
+    }
+    Ok((parts.join(" · "), warning))
 }
 
 enum Pane {
     Canvas,
+    Credentials,
+    Suggestions(Box<suggestions::Session>),
+    Explore,
+    Compare(usize),
+    SourcePreview {
+        base: String,
+        candidate: Box<Project>,
+        buffer: Box<project_source::Source>,
+    },
     Controls,
     Remove(usize),
     Review(Review),
-    Form(Field),
+    Form(Form),
     License,
     Inspect,
     Library,
@@ -168,17 +169,24 @@ impl LayoutEdit {
 #[derive(Clone)]
 enum Op {
     New,
+    Credentials,
+    Suggest(suggestions::Action),
+    Explore,
+    Compare(usize),
+    ConfirmSource,
     Import,
     Inspect,
     Export,
     Remix,
     Acknowledge(usize),
+    PreviousClaim(usize),
     Finish,
     Back,
     Controls,
     ReviewRemoval(usize),
     Layout(LayoutEdit),
     Edit(Field),
+    Preview,
     Apply,
     License,
     ConfirmCc0,
@@ -192,16 +200,39 @@ enum Op {
 }
 
 impl Op {
+    fn snapshot_tab_stop(&self, pane: &Pane) -> bool {
+        match pane {
+            Pane::Canvas | Pane::Controls | Pane::Remove(_) | Pane::License => true,
+            Pane::Library => matches!(self, Self::Back | Self::Reopen(_) | Self::Compare(_)),
+            Pane::Credentials => matches!(self, Self::Back),
+            Pane::Suggestions(_)
+            | Pane::Explore
+            | Pane::Compare(_)
+            | Pane::SourcePreview { .. }
+            | Pane::Inspect
+            | Pane::Form(_) => true,
+            Pane::Review(_) => {
+                matches!(
+                    self,
+                    Self::Back | Self::PreviousClaim(_) | Self::Acknowledge(_) | Self::Finish
+                )
+            }
+        }
+    }
+
     fn edits_draft(&self, pane: &Pane) -> bool {
         match self {
-            Self::Apply => !matches!(pane, Pane::Form(Field::Name)),
-            Self::Layout(_) | Self::ConfirmCc0 | Self::Undo | Self::Redo => true,
+            Self::Apply => matches!(pane, Pane::Form(form) if !matches!(form.field, Field::Name)),
+            Self::Layout(_) | Self::ConfirmCc0 | Self::ConfirmSource | Self::Undo | Self::Redo => {
+                true
+            }
             _ => false,
         }
     }
 }
 
 pub(super) struct Studio {
+    credentials: credentials::Settings,
     pub(super) click_token: Rc<()>,
     document: Option<Document>,
     session: Option<Session>,
@@ -219,19 +250,31 @@ impl Studio {
             cx.subscribe_in(&input, window, |this, field, event, window, cx| {
                 if matches!(event, InputEvent::Change)
                     && this.studio_active()
-                    && matches!(this.app_studio.pane, Pane::Form(_))
-                    && field.read(cx).value().len() > MAX_FIELD_BYTES
+                    && matches!(this.app_studio.pane, Pane::Form(_) | Pane::Explore)
                 {
-                    field.update(cx, |s, cx| *s = InputState::new(window, cx));
-                    this.app_studio.status =
-                        Err("Field cleared: use at most 160 UTF-8 bytes.".into());
-                    cx.notify();
+                    if let Pane::Form(form) = &mut this.app_studio.pane
+                        && form.invalidate()
+                    {
+                        this.app_studio.click_token = Rc::new(());
+                        this.app_studio.status =
+                            Ok("Values changed. Preview again before applying.");
+                        cx.notify();
+                    }
+                    if field.read(cx).value().len() > MAX_FIELD_BYTES {
+                        field.update(cx, |s, cx| *s = InputState::new(window, cx));
+                        this.app_studio.status =
+                            Err("Field cleared: use at most 160 UTF-8 bytes.".into());
+                        cx.notify();
+                    } else if matches!(this.app_studio.pane, Pane::Explore) {
+                        cx.notify();
+                    }
                 }
             })
             .detach();
             input
         });
         Self {
+            credentials: Default::default(),
             click_token: Rc::new(()),
             document: None,
             session: None,
@@ -272,7 +315,14 @@ impl Studio {
         if !self.on_canvas() {
             return Err("Finish the current Studio review or edit first.".into());
         }
-        self.begin_review(project, if remix { Intent::Remix } else { Intent::Open })?;
+        self.begin_review(
+            project,
+            if remix {
+                Intent::RoomRemix
+            } else {
+                Intent::Open
+            },
+        )?;
         self.status = Ok(
             "Room copy · Check attribution. Opening replaces the current canvas. Cancel to keep it.",
         );
@@ -302,6 +352,9 @@ impl Studio {
     }
 
     fn begin_review(&mut self, source: Project, intent: Intent) -> Result<(), String> {
+        if matches!(intent, Intent::Remix | Intent::RoomRemix | Intent::New) {
+            Editor::check_remix(&source)?;
+        }
         self.pane = Pane::Review(Review::new(source, intent)?);
         self.click_token = Rc::new(());
         Ok(())
@@ -341,7 +394,14 @@ impl Studio {
         window: &mut Window,
         cx: &mut Context<Iarsee>,
     ) -> Result<(), String> {
-        let p = self.project()?;
+        let document = self.document.as_ref().ok_or("Open a project first.")?;
+        let form = Form::new(field, document)?;
+        let p = document.project();
+        if let Field::Label(i) | Field::Step(i) | Field::Choices(i) = field
+            && i >= p.controls.len()
+        {
+            return Err("Control missing.".into());
+        }
         let values = match field {
             Field::Appearance => vec![p.title.clone(), p.accent.clone()],
             Field::Label(i) => vec![p.controls[i].label().to_owned()],
@@ -366,48 +426,20 @@ impl Studio {
                 }
             });
         }
-        self.pane = Pane::Form(field);
+        self.pane = Pane::Form(form);
         Ok(())
     }
 
-    fn apply(&mut self, cx: &Context<Iarsee>) -> Result<(), String> {
-        let Pane::Form(field) = self.pane else {
-            return Err("No field selected.".into());
-        };
-        let values: Vec<_> = self
-            .inputs
-            .iter()
-            .map(|input| input.read(cx).value().to_string())
-            .collect();
-        if matches!(field, Field::Name) {
-            return self.save(Some(&values[0]));
+    fn values(&self, cx: &Context<Iarsee>) -> Result<Values, String> {
+        let mut values = Values::default();
+        for (value, input) in values.iter_mut().zip(&self.inputs) {
+            let text = input.read(cx).value();
+            if text.len() > MAX_FIELD_BYTES {
+                return Err("Use at most 160 UTF-8 bytes per field.".into());
+            }
+            *value = text.to_string();
         }
-        let editor = self.editor()?;
-        match field {
-            Field::Appearance => editor.set_appearance(&values[0], &values[1])?,
-            Field::Label(i) => {
-                let id = editor.project().controls[i].id().to_owned();
-                editor.set_label(&id, &values[0])?;
-            }
-            Field::Step(i) => {
-                let id = editor.project().controls[i].id().to_owned();
-                let step = values[0]
-                    .trim()
-                    .parse()
-                    .map_err(|_| "Enter a whole number from 1 to 100.")?;
-                editor.set_counter_step(&id, step)?;
-            }
-            Field::Choices(i) => {
-                let id = editor.project().controls[i].id().to_owned();
-                let choices = values
-                    .into_iter()
-                    .filter(|s| !s.trim().is_empty())
-                    .collect();
-                editor.set_poll_options(&id, choices)?;
-            }
-            Field::Name => unreachable!(),
-        }
-        Ok(())
+        Ok(values)
     }
 
     fn act(
@@ -417,7 +449,36 @@ impl Studio {
         cx: &mut Context<Iarsee>,
     ) -> Result<&'static str, String> {
         match op {
+            Op::Credentials | Op::Suggest(_) => return Err("Reopen provider settings.".into()),
             Op::New => self.begin_review(bundled_project(), Intent::New)?,
+            Op::Explore => {
+                self.project()?;
+                self.inputs[0].update(cx, |state, cx| {
+                    *state =
+                        InputState::new(window, cx).placeholder("Find an ID, label or poll choice");
+                    state.focus(window, cx);
+                });
+                self.pane = Pane::Explore;
+            }
+            Op::Compare(i) => {
+                self.project()?;
+                self.snapshots.get(i).ok_or("Snapshot missing.")?;
+                self.pane = Pane::Compare(i);
+            }
+            Op::ConfirmSource => {
+                let Pane::SourcePreview {
+                    base, candidate, ..
+                } = &self.pane
+                else {
+                    return Err("Preview the source first.".into());
+                };
+                let Some(Document::Draft(editor)) = &mut self.document else {
+                    return Err("Open a remix first.".into());
+                };
+                apply_source_changed(editor, base, &source_json(candidate)?)?;
+                self.pane = Pane::Canvas;
+                return Ok("Source applied. Run again to test it.");
+            }
             Op::Import => {
                 let text = cx
                     .read_from_clipboard()
@@ -432,7 +493,7 @@ impl Studio {
                     .ok_or("Snapshot missing.")?
                     .project
                     .clone();
-                self.begin_review(source, Intent::Open)?;
+                self.begin_review(source, Intent::Snapshot(i))?;
             }
             Op::Remix => self.begin_review(self.project()?.clone(), Intent::Remix)?,
             Op::Acknowledge(i) => {
@@ -441,17 +502,41 @@ impl Studio {
                 };
                 review.acknowledge(i)?;
             }
-            Op::Finish => {
-                let Pane::Review(review) = &self.pane else {
+            Op::PreviousClaim(i) => {
+                let Pane::Review(review) = &mut self.pane else {
                     return Err("No pending review.".into());
                 };
+                review.previous_claim(i)?;
+            }
+            Op::Finish => {
+                let Pane::Review(review) = &mut self.pane else {
+                    return Err("No pending review.".into());
+                };
+                // Imported packages and room copies are detached snapshots.
+                // Local references must still resolve to the reviewed contents.
+                match review.intent() {
+                    Intent::Remix => {
+                        review.require_source(self.document.as_ref().map(Document::project))?
+                    }
+                    Intent::Snapshot(i) => {
+                        review.require_source(self.snapshots.get(i).map(|s| &s.project))?
+                    }
+                    _ => {}
+                }
                 self.document = Some(review.finish()?);
                 self.slot = None;
                 self.session = None;
                 self.pane = Pane::Canvas;
-                return Ok("Ready. Run starts a fresh synthetic session.");
+                return Ok(if matches!(self.document, Some(Document::ReadOnly(_))) {
+                    "Opened read-only. Choose Duplicate / Remix for a separate editable copy."
+                } else {
+                    "Independent draft created. Preview each edit before applying it."
+                });
             }
-            Op::Back => self.pane = Pane::Canvas,
+            Op::Back => {
+                self.credentials.clear();
+                self.pane = Pane::Canvas;
+            }
             Op::Controls => {
                 if !matches!(self.pane, Pane::Canvas | Pane::Remove(_)) {
                     return Err("Return to the draft first.".into());
@@ -491,9 +576,24 @@ impl Studio {
             }
             Op::Save => self.edit(Field::Name, window, cx)?,
             Op::Edit(field) => self.edit(field, window, cx)?,
-            Op::Apply => {
-                let saving = matches!(self.pane, Pane::Form(Field::Name));
-                self.apply(cx)?;
+            Op::Preview | Op::Apply => {
+                let values = self.values(cx)?;
+                let Pane::Form(form) = &mut self.pane else {
+                    return Err("No field selected.".into());
+                };
+                let document = self.document.as_mut().ok_or("Open a project first.")?;
+                if matches!(op, Op::Preview) {
+                    form.preview(document, values)?;
+                    return Ok(
+                        "Preview only. Apply to update the draft and reset both simulations.",
+                    );
+                }
+                let saving = matches!(form.field, Field::Name);
+                if saving {
+                    self.save(Some(&values[0]))?;
+                } else {
+                    form.apply(document, values)?;
+                }
                 self.pane = Pane::Canvas;
                 return Ok(if saving {
                     "Snapshot saved in memory."
@@ -557,16 +657,34 @@ impl Iarsee {
         &mut self,
         base: &str,
         edited: &str,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        if !apply_source_changed(self.app_studio.editor()?, base, edited)? {
-            self.app_studio.status = Ok("Source unchanged.");
+        let studio = &mut self.app_studio;
+        let current = studio.draft().ok_or("Open a remix first.")?;
+        let candidate = match preview_source(current, base, edited) {
+            Ok(candidate) => candidate,
+            Err(error) => {
+                studio.status = Err(error.clone());
+                return Err(error);
+            }
+        };
+        if &candidate == current {
+            studio.status = Ok("Source unchanged.");
             return Ok(());
         }
-        self.app_studio.session = None;
-        self.simulation_lab = Default::default();
-        self.app_studio.status = Ok("Source applied. Run again to test it.");
+        studio.pane = Pane::SourcePreview {
+            base: base.to_owned(),
+            candidate: Box::new(candidate),
+            // The source panel clears its active widget on successful submit.
+            // Keep the exact buffer and widget history until confirmation.
+            buffer: Box::new(std::mem::replace(
+                &mut self.project_source,
+                project_source::Source::new(window, cx),
+            )),
+        };
+        studio.status = Ok("Preview only. Your draft and simulations are unchanged.");
+        self.dialog_scroll.set_offset(point(px(0.), px(0.)));
         Ok(())
     }
 
@@ -577,42 +695,85 @@ impl Iarsee {
     ) -> impl IntoElement + use<> {
         let on_click = |button: Stateful<Div>, op: Op| {
             let token = self.app_studio.click_token.clone();
-            button.on_click(cx.listener(move |this, _, window, cx| {
-                if !this.take_studio_click(&token) {
-                    return;
-                }
-                let studio = &mut this.app_studio;
-                let before = if op.edits_draft(&studio.pane) {
-                    studio.project().ok().cloned()
-                } else {
-                    None
-                };
-                studio.status = studio.act(op.clone(), window, cx);
-                // A focused input leaving the tree can otherwise strand Escape
-                // and the next command on a widget that is no longer visible.
-                if !matches!(studio.pane, Pane::Form(_)) {
-                    window.focus(&this.panel_focus, cx);
-                }
-                // Reopening even an identical snapshot starts new runs. Edits
-                // within a draft only retire the runs when its definition changes.
-                let replaced = matches!(op, Op::Finish);
-                let changed = before
-                    .as_ref()
-                    .is_some_and(|p| studio.project().ok() != Some(p));
-                if studio.status.is_ok() && (replaced || changed) {
-                    studio.session = None;
-                    this.simulation_lab = Default::default();
-                    if replaced {
-                        this.project_source = project_source::Source::new(window, cx);
+            let activate =
+                move |this: &mut Iarsee, window: &mut Window, cx: &mut Context<Iarsee>| {
+                    if this.menu.is_some()
+                        || this.ws.results.is_some()
+                        || !this.take_studio_click(&token)
+                    {
+                        return;
                     }
-                } else if studio.status.is_ok() && before.is_some() {
-                    studio.status = Ok("Draft unchanged.");
-                }
-                if studio.status.is_err() || !matches!(op, Op::Simulate(_)) {
-                    this.dialog_scroll.set_offset(point(px(0.), px(0.)));
-                }
-                cx.notify();
-            }))
+                    if matches!(op, Op::Credentials) {
+                        this.begin_credentials(window, cx);
+                        return;
+                    }
+                    if let Op::Suggest(action) = &op {
+                        let result = this.suggestion(*action, window, cx);
+                        this.app_studio.status = result;
+                        this.dialog_scroll.set_offset(point(px(0.), px(0.)));
+                        window.focus(&this.panel_focus, cx);
+                        cx.notify();
+                        return;
+                    }
+                    let studio = &mut this.app_studio;
+                    if matches!(op, Op::Back)
+                        && let Pane::SourcePreview { buffer, .. } = &mut studio.pane
+                    {
+                        std::mem::swap(&mut this.project_source, buffer.as_mut());
+                    }
+                    let before = if op.edits_draft(&studio.pane) {
+                        studio.project().ok().cloned()
+                    } else {
+                        None
+                    };
+                    studio.status = studio.act(op.clone(), window, cx);
+                    // A focused input leaving the tree can otherwise strand Escape
+                    // and the next command on a widget that is no longer visible.
+                    if matches!(op, Op::Preview)
+                        || !matches!(studio.pane, Pane::Form(_) | Pane::Explore)
+                    {
+                        window.focus(&this.panel_focus, cx);
+                    }
+                    // Reopening even an identical snapshot starts new runs. Edits
+                    // within a draft only retire the runs when its definition changes.
+                    let replaced = matches!(op, Op::Finish);
+                    let changed = before
+                        .as_ref()
+                        .is_some_and(|p| studio.project().ok() != Some(p));
+                    if studio.status.is_ok() && (replaced || changed) {
+                        studio.session = None;
+                        this.simulation_lab = Default::default();
+                        if replaced {
+                            this.project_source = project_source::Source::new(window, cx);
+                        }
+                    } else if studio.status.is_ok() && before.is_some() {
+                        studio.status = Ok("Draft unchanged.");
+                    }
+                    if studio.status.is_err() || !matches!(op, Op::Simulate(_)) {
+                        this.dialog_scroll.set_offset(point(px(0.), px(0.)));
+                    }
+                    cx.notify();
+                };
+            let keyboard = activate.clone();
+            button
+                .capture_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                    let key = &event.keystroke;
+                    let m = &key.modifiers;
+                    let action = edit::button_key(
+                        key.key.as_str(),
+                        m.control || m.alt || m.platform || m.shift,
+                        event.is_held,
+                    );
+                    if action == edit::ButtonKey::Pass {
+                        return;
+                    }
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    if action == edit::ButtonKey::Activate {
+                        keyboard(this, window, cx);
+                    }
+                }))
+                .on_click(cx.listener(move |this, _, window, cx| activate(this, window, cx)))
         };
         Panel {
             ui: self,
@@ -635,9 +796,17 @@ impl Panel<'_> {
     fn button(&self, label: &'static str, index: usize, op: Op) -> Stateful<Div> {
         let t = &self.ui.ws.theme;
         let hover = t.border;
+        let focus = t.accent;
+        let focus_text = t.bg;
         let primary = matches!(
             op,
-            Op::New | Op::Run | Op::Finish | Op::Apply | Op::Acknowledge(_)
+            Op::New
+                | Op::Run
+                | Op::Finish
+                | Op::Preview
+                | Op::Apply
+                | Op::ConfirmSource
+                | Op::Acknowledge(_)
         );
         let button = row()
             .id((label, index))
@@ -650,6 +819,12 @@ impl Panel<'_> {
             .border_color(rgb(if primary { t.accent } else { t.border }))
             .bg(rgb(t.raised))
             .hover(move |s| s.bg(rgb(hover)))
+            .when(op.snapshot_tab_stop(&self.ui.app_studio.pane), |button| {
+                button
+                    .tab_index(0)
+                    .tab_stop(true)
+                    .focus(move |s| s.bg(rgb(focus)).text_color(rgb(focus_text)))
+            })
             .text_size(px(12.))
             .text_color(rgb(if primary { t.accent } else { t.text }))
             .child(label);
@@ -662,10 +837,37 @@ impl Panel<'_> {
         let back = || self.button("Back", 0, Op::Back);
         let body = match &studio.pane {
             Pane::Canvas => self.canvas(cx),
+            Pane::Credentials => self.credentials(cx),
+            Pane::Suggestions(session) => self.suggestions(session),
+            Pane::Explore => self.explore(cx),
+            Pane::Compare(i) => {
+                let mut pane = col().gap_2().child(tools().child(self.button("Snapshots", 0, Op::Library)).child(back()));
+                if let (Ok(current), Some(saved)) = (studio.project(), studio.snapshots.get(*i)) {
+                    pane = pane.child(format!("Current canvas → {:?}", saved.name))
+                        .child(self.ui.panel_note("Comparison only. Opening the snapshot requires a separate review."))
+                        .child(self.differences(current, &saved.project));
+                }
+                pane
+            }
+            Pane::SourcePreview { candidate, .. } => {
+                let mut pane = col().gap_2().child(tools()
+                    .child(self.button("Confirm source edits", 0, Op::ConfirmSource))
+                    .child(self.button("Keep editing", 0, Op::Back)))
+                    .child(self.ui.panel_note("Confirm to apply as one undo step and clear both simulations. Keep editing returns to your original JSON buffer."))
+                    .child(self.preview(candidate, false, None));
+                if let Ok(explorer) = Explorer::new(candidate) {
+                    pane = pane.children(explorer.diagnostics().into_iter().map(|hint|
+                        self.ui.panel_note(format!("{} · {}", hint.entry.control.id(), hint.hint))));
+                }
+                if let Ok(current) = studio.project() {
+                    pane = pane.child(self.differences(current, candidate));
+                }
+                pane
+            }
             Pane::Controls => self.controls(None),
             Pane::Remove(i) => self.controls(Some(*i)),
             Pane::Review(review) => self.review(review),
-            Pane::Form(field) => self.form(*field),
+            Pane::Form(form) => self.form(form),
             Pane::License => col().gap_2()
                 .child(tag("YOUR CONTRIBUTION ONLY", t.warning))
                 .child("Choose CC0-1.0 only if you own the rights and intend to dedicate your contribution to the public domain.")
@@ -674,10 +876,12 @@ impl Panel<'_> {
             Pane::Inspect => {
                 let mut pane = col().gap_2().child(back());
                 if let Ok(p) = studio.project() {
-                    let report = studio.slot.and_then(|index|studio.snapshots.get(index))
-                        .map_or_else(||iarsee_studio::review::inspect(p),|saved|iarsee_studio::review::compare(&saved.project,p));
-                    if let Ok(text)=report {
+                    if let Ok(text)=iarsee_studio::review::inspect(p) {
                         pane=pane.child(Label::new(text).selectable(true));
+                    }
+                    if let Some(saved) = studio.slot.and_then(|index|studio.snapshots.get(index)) {
+                        pane = pane.child(format!("{:?} → Current canvas", saved.name))
+                            .child(self.differences(&saved.project, p));
                     }
                     pane = pane.child(self.ui.panel_note("Plain text includes all labels and unverified source claims. Clipboard history may keep a copy."))
                         .child(tools().child(self.button("Export JSON to clipboard", 0, Op::Export)))
@@ -690,6 +894,7 @@ impl Panel<'_> {
                 .child(self.ui.panel_note("Memory only. Snapshots reopen read-only after review. Export JSON before quitting."))
                 .children(studio.snapshots.iter().enumerate().map(|(i, s)| {
                     row().gap_2()
+                        .when(studio.document.is_some(), |r| r.child(self.button("Compare", i, Op::Compare(i))))
                         .child(self.button("Review snapshot", i, Op::Reopen(i)))
                         .child(div().flex_1().min_w_0().child(format!("{:?} · {}", s.name, s.project.title)))
                 })),
@@ -699,14 +904,70 @@ impl Panel<'_> {
             .gap_2()
             .text_size(px(13.))
             .child(tag(
-                "OFFLINE  /  SYNTHETIC DATA  /  NO CAPABILITIES",
+                if matches!(studio.pane, Pane::Suggestions(_)) {
+                    "OPTIONAL PROVIDER  /  REVIEW BEFORE SENDING"
+                } else {
+                    "OFFLINE  /  SYNTHETIC DATA  /  NO CAPABILITIES"
+                },
                 t.muted,
+            ))
+            .child(self.ui.panel_note(
+                "Tab / Shift+Tab to move · Enter or Space to activate a focused button.",
             ))
             .child(match &studio.status {
                 Err(message) => tag(format!("Check project · {message}"), t.danger),
                 Ok(message) => tag(*message, t.secondary),
             })
             .child(body)
+    }
+
+    fn differences(&self, before: &Project, after: &Project) -> Div {
+        match iarsee_studio::review::compare(before, after) {
+            Ok(report) => col().child(Label::new(report).selectable(true)),
+            Err(error) => tag(error, self.ui.ws.theme.danger),
+        }
+    }
+
+    fn explore(&self, cx: &Context<Iarsee>) -> Div {
+        let studio = &self.ui.app_studio;
+        let mut pane = col().gap_2().child(
+            tools()
+                .child(self.button("Back", 0, Op::Back))
+                .child(self.button("Inspect / Export", 0, Op::Inspect)),
+        );
+        let Ok(explorer) = studio.project().and_then(Explorer::new) else {
+            return pane.child("Open a valid project to browse controls.");
+        };
+        let query = studio.inputs[0].read(cx).value();
+        pane = pane.child(Input::new(&studio.inputs[0]).small());
+        if query.len() > MAX_FIELD_BYTES {
+            return pane.child("Use at most 160 bytes.");
+        }
+        let hints = explorer.diagnostics();
+        let mut matches = explorer.search(&query).peekable();
+        if matches.peek().is_none() {
+            return pane.child("No matching controls. Clear the search to show all.");
+        }
+        pane.children(matches.map(|entry| {
+            col()
+                .gap_1()
+                .child(tag(
+                    format!("{}. {}", entry.position, entry.control.id()),
+                    self.ui.ws.theme.secondary,
+                ))
+                .child(self.control(
+                    entry.position - 1,
+                    entry.control,
+                    None,
+                    matches!(studio.document, Some(Document::Draft(_))),
+                ))
+                .children(
+                    hints
+                        .iter()
+                        .filter(|hint| hint.entry.position == entry.position)
+                        .map(|hint| self.ui.panel_note(hint.hint)),
+                )
+        }))
     }
 
     fn source(&self, project: &Project) -> Div {
@@ -744,19 +1005,48 @@ impl Panel<'_> {
 
     fn review(&self, review: &Review) -> Div {
         let t = &self.ui.ws.theme;
-        let p = &review.source;
-        let (title, finish) = match review.intent {
+        let p = review.source();
+        let (title, finish) = match review.intent() {
             Intent::New => ("BUNDLED STARTER", "Create draft"),
             Intent::Open => ("PACKAGE REVIEW", "Open read-only"),
-            Intent::Remix => ("DUPLICATE / REMIX", "Create remix"),
+            Intent::Snapshot(_) => ("SNAPSHOT REVIEW", "Open read-only"),
+            Intent::Remix | Intent::RoomRemix => ("DUPLICATE / REMIX", "Create independent remix"),
         };
-        let opening = matches!(review.intent, Intent::Open);
+        let opening = matches!(review.intent(), Intent::Open | Intent::Snapshot(_));
         let mut pane = col().gap_2()
             .child(tools().child(self.button("Cancel", 0, Op::Back)).child(tag(title, t.accent)))
             .child(format!("{:?} · {} · revision {}", p.title, p.id, p.revision))
             .child(self.ui.panel_note("Claims are unverified. Check sources and terms independently. Review grants no permissions and starts no simulation."));
-        if let Some(a) = p.lineage.get(review.reviewed) {
-            let index = review.reviewed;
+        if let Intent::Snapshot(i) = review.intent() {
+            let studio = &self.ui.app_studio;
+            let Some(saved) = studio.snapshots.get(i) else {
+                return pane.child(tag(
+                    "Snapshot missing. Cancel and reopen Snapshots.",
+                    t.danger,
+                ));
+            };
+            if let Some(current) = &studio.document {
+                pane = pane.child(format!("Current canvas → {:?}", saved.name));
+                let Ok((summary, warning)) = snapshot_summary(current.project(), p) else {
+                    return pane.child(tag("Comparison unavailable. Cancel and retry.", t.danger));
+                };
+                pane = pane.child(self.ui.panel_note(summary));
+                if let Some(message) = warning {
+                    pane = pane.child(tag(message, t.warning));
+                }
+            } else {
+                pane = pane.child(format!("Snapshot: {:?}", saved.name));
+            }
+        }
+        if let Some(previous) = review.reviewed().checked_sub(1) {
+            pane = pane.child(tools().child(self.button(
+                "Previous claim",
+                previous,
+                Op::PreviousClaim(previous),
+            )));
+        }
+        if let Some(a) = p.lineage.get(review.reviewed()) {
+            let index = review.reviewed();
             pane = pane.child(
                 col()
                     .gap_1()
@@ -816,10 +1106,13 @@ impl Panel<'_> {
                 }))
                 .child(tools().child(self.button(finish, 0, Op::Finish)));
         }
-        pane.child(self.source(p))
+        pane.child(tag("STATIC PREVIEW", t.secondary))
+            .child(self.preview(p, false, None))
+            .child(self.source(p))
     }
 
-    fn form(&self, field: Field) -> Div {
+    fn form(&self, form: &Form) -> Div {
+        let field = form.field;
         let inputs = &self.ui.app_studio.inputs;
         let (title, hint) = match field {
             Field::Appearance => (
@@ -857,16 +1150,27 @@ impl Panel<'_> {
             }
             _ => pane = pane.child(self.ui.panel_input(&inputs[0])),
         }
-        let label = if matches!(field, Field::Name) {
-            "Save snapshot"
+        let action = if matches!(field, Field::Name) {
+            self.button("Save snapshot", 0, Op::Apply)
+        } else if form.candidate().is_some() {
+            self.button("Apply changes", 0, Op::Apply)
         } else {
-            "Apply"
+            self.button("Preview changes", 0, Op::Preview)
         };
-        pane.child(
+        pane = pane.child(
             tools()
-                .child(self.button(label, 0, Op::Apply))
+                .child(action)
                 .child(self.button("Cancel", 0, Op::Back)),
-        )
+        );
+        if let Some(candidate) = form.candidate()
+            && let Ok(current) = self.ui.app_studio.project()
+        {
+            pane = pane
+                .child(tag("STATIC PREVIEW", self.ui.ws.theme.secondary))
+                .child(self.preview(candidate, false, None))
+                .child(self.differences(current, candidate));
+        }
+        pane
     }
 
     fn controls(&self, removing: Option<usize>) -> Div {
@@ -915,6 +1219,13 @@ impl Panel<'_> {
         } else {
             header = header.child(tag("Remove a control to add another.", t.warning));
         }
+        let diagnostics = match Explorer::new(editor.project()) {
+            Ok(explorer) => explorer.diagnostics(),
+            Err(_) => {
+                header = header.child(tag("Draft hints unavailable.", t.muted));
+                Vec::new()
+            }
+        };
         let hint = "Changes apply immediately and clear both simulations. Undo and Redo use the full draft history. Back returns to labels, steps and choices.";
         col()
             .gap_2()
@@ -941,7 +1252,19 @@ impl Panel<'_> {
                 if count > 1 {
                     item = item.child(self.button("Remove…", i, Op::ReviewRemoval(i)));
                 }
-                item
+                let mut hints = diagnostics
+                    .iter()
+                    .filter(|d| d.entry.position == i + 1)
+                    .map(|d| self.ui.panel_note(d.hint));
+                match hints.next() {
+                    Some(first) => col()
+                        .flex_none()
+                        .gap_1()
+                        .child(item)
+                        .child(first)
+                        .children(hints),
+                    None => item,
+                }
             }))
     }
 
@@ -952,7 +1275,8 @@ impl Panel<'_> {
             tools()
                 .child(self.button("New from bundled poll", 0, Op::New))
                 .child(self.button("Import clipboard JSON", 0, Op::Import))
-                .child(self.button("Snapshots", 0, Op::Library)),
+                .child(self.button("Snapshots", 0, Op::Library))
+                .child(self.button("Provider keys", 0, Op::Credentials)),
         );
         let Ok(p) = studio.project() else {
             return pane
@@ -970,13 +1294,27 @@ impl Panel<'_> {
         if editing {
             actions = actions
                 .child(self.button("Undo", 0, Op::Undo))
+                .child(self.button(
+                    "Model suggestions",
+                    0,
+                    Op::Suggest(suggestions::Action::Open),
+                ))
                 .child(self.button("Redo", 0, Op::Redo));
         }
         actions = actions
             .child(self.button("Save", 0, Op::Save))
             .child(self.button("Save As", 0, Op::Edit(Field::Name)))
-            .child(self.button("Inspect / Export", 0, Op::Inspect))
-            .child(self.button("Duplicate / Remix", 0, Op::Remix));
+            .child(self.button("Find controls", 0, Op::Explore))
+            .child(self.button("Inspect / Export", 0, Op::Inspect));
+        match Editor::check_remix(p) {
+            Ok(()) => actions = actions.child(self.button("Duplicate / Remix", 0, Op::Remix)),
+            Err(reason) => {
+                pane = pane.child(self.ui.panel_note(format!("Remix unavailable: {reason}.")))
+            }
+        }
+        if !editing {
+            pane = pane.child(self.ui.panel_note("Read-only. Review the source and create an independent remix to edit. The original stays unchanged."));
+        }
         if editing {
             actions = actions.child(self.button("Controls", 0, Op::Controls));
         }
@@ -1008,7 +1346,10 @@ impl Panel<'_> {
             footer = footer.child(self.button("Review CC0 offer", 0, Op::License));
         }
         pane.child(footer).child(self.ui.panel_note("Remix requires CC0-1.0 throughout the source history. Sessions stop after 100 actions."))
-            .when(editing, |view|view.child(self.ui.project_source_panel(cx)))
+            .when(editing, |view|view
+                .child(self.ui.panel_note("Apply all edits opens a static preview for confirmation. Run and Save use the last confirmed draft."))
+                .child(self.ui.project_source_panel(cx))
+                .when_some(studio.status.as_ref().err(), |v, error| v.child(self.ui.panel_note(error.clone()))))
             .child(self.ui.simulation_panel(p,cx))
     }
 
@@ -1125,14 +1466,50 @@ mod tests {
     }
 
     #[test]
+    fn keyboard_can_reach_preview_apply_cancel_and_remix_controls() {
+        let doc = Document::Draft(draft());
+        for op in [
+            Op::Edit(Field::Label(0)),
+            Op::Controls,
+            Op::Undo,
+            Op::Redo,
+            Op::Run,
+            Op::Remix,
+        ] {
+            assert!(op.snapshot_tab_stop(&Pane::Canvas));
+        }
+        let pane = Pane::Form(super::Form::new(Field::Step(1), &doc).unwrap());
+        for op in [Op::Preview, Op::Apply, Op::Back] {
+            assert!(op.snapshot_tab_stop(&pane));
+        }
+        let pane = Pane::Review(Review::new(bundled_project(), Intent::Remix).unwrap());
+        for op in [
+            Op::Acknowledge(0),
+            Op::PreviousClaim(0),
+            Op::Finish,
+            Op::Back,
+        ] {
+            assert!(op.snapshot_tab_stop(&pane));
+        }
+    }
+
+    #[test]
     fn navigation_and_snapshot_saves_preserve_the_lab() {
+        assert!(!Op::Explore.edits_draft(&Pane::Canvas));
+        assert!(!Op::Compare(0).edits_draft(&Pane::Library));
+        assert!(Op::Compare(0).snapshot_tab_stop(&Pane::Library));
+        assert!(Op::Library.snapshot_tab_stop(&Pane::Compare(0)));
+        assert!(Op::ConfirmSource.edits_draft(&Pane::Canvas));
         assert!(!Op::Save.edits_draft(&Pane::Canvas));
-        assert!(!Op::Apply.edits_draft(&Pane::Form(Field::Name)));
+        let doc = Document::Draft(draft());
+        let form = |field| Pane::Form(super::Form::new(field, &doc).unwrap());
+        assert!(!Op::Apply.edits_draft(&form(Field::Name)));
         assert!(!Op::Controls.edits_draft(&Pane::Canvas));
         assert!(!Op::ReviewRemoval(0).edits_draft(&Pane::Controls));
         assert!(!Op::Controls.edits_draft(&Pane::Remove(0)));
         assert!(Op::Layout(LayoutEdit::AddPoll).edits_draft(&Pane::Controls));
-        assert!(Op::Apply.edits_draft(&Pane::Form(Field::Step(1))));
+        assert!(!Op::Preview.edits_draft(&form(Field::Step(1))));
+        assert!(Op::Apply.edits_draft(&form(Field::Step(1))));
     }
 
     #[test]
@@ -1259,6 +1636,86 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_summary_compares_canvas_to_saved_version() {
+        let current = bundled_project();
+        let mut saved = current.clone();
+        assert_eq!(
+            super::snapshot_summary(&current, &saved).unwrap(),
+            ("No project changes".into(), None)
+        );
+        saved.controls.remove(0);
+        saved.controls[0] = Control::Counter {
+            id: "counter".into(),
+            label: "Claps".into(),
+            step: 2,
+        };
+        saved.title = "Earlier version".into();
+        let (text, warning) = super::snapshot_summary(&current, &saved).unwrap();
+        assert_eq!(
+            text,
+            "Controls: 1 removed, 2 moved, 1 edited · Title changed"
+        );
+        assert!(warning.is_none());
+        assert!(
+            super::snapshot_summary(&saved, &current)
+                .unwrap()
+                .0
+                .contains("1 added")
+        );
+    }
+
+    #[test]
+    fn snapshot_claim_changes_warn_even_with_identical_controls() {
+        let current = bundled_project();
+        let mut saved = current.clone();
+        saved.lineage[0].author = "Another author".into();
+        let (text, warning) = super::snapshot_summary(&current, &saved).unwrap();
+        assert_ne!(text, "No project changes");
+        assert!(warning.unwrap().contains("Attribution"));
+        saved.lineage[0].license = "Unspecified".into();
+        assert!(
+            super::snapshot_summary(&current, &saved)
+                .unwrap()
+                .1
+                .unwrap()
+                .contains("License")
+        );
+        saved.lineage.clear();
+        assert!(super::snapshot_summary(&current, &saved).is_err());
+    }
+
+    #[test]
+    fn snapshot_keyboard_path_rechecks_claims_after_going_back() {
+        assert!(Op::Library.snapshot_tab_stop(&Pane::Canvas));
+        assert!(Op::Reopen(0).snapshot_tab_stop(&Pane::Library));
+        assert!(Op::Back.snapshot_tab_stop(&Pane::Library));
+        let source = draft().project().clone();
+        let mut review = Review::new(source.clone(), Intent::Snapshot(0)).unwrap();
+        assert!(review.previous_claim(0).is_err());
+        review.acknowledge(0).unwrap();
+        review.acknowledge(1).unwrap();
+        assert!(review.previous_claim(0).is_err());
+        review.previous_claim(1).unwrap();
+        assert!(review.previous_claim(1).is_err());
+        assert!(review.finish().is_err());
+        let pane = Pane::Review(review);
+        for op in [Op::Back, Op::PreviousClaim(0), Op::Acknowledge(1)] {
+            assert!(op.snapshot_tab_stop(&pane));
+            assert!(!op.edits_draft(&pane));
+        }
+        let Pane::Review(mut review) = pane else {
+            unreachable!()
+        };
+        review.acknowledge(1).unwrap();
+        assert!(matches!(review.finish(), Ok(Document::ReadOnly(p)) if p == source));
+        assert!(Op::Finish.snapshot_tab_stop(&Pane::Review(review)));
+        let mut imported = Review::new(source, Intent::Open).unwrap();
+        imported.acknowledge(0).unwrap();
+        imported.previous_claim(0).unwrap();
+        assert!(imported.finish().is_err());
+    }
+
+    #[test]
     fn opening_a_snapshot_never_authorizes_a_remix() {
         let mut starter = Review::new(bundled_project(), Intent::New).unwrap();
         assert!(starter.finish().is_err());
@@ -1268,7 +1725,7 @@ mod tests {
         };
         draft.set_poll_title("poll", "Where?").unwrap();
         let source = decode(&export(draft.project()).unwrap()).unwrap();
-        let mut received = Review::new(source.clone(), Intent::Open).unwrap();
+        let mut received = Review::new(source.clone(), Intent::Snapshot(0)).unwrap();
         assert!(received.acknowledge(1).is_err());
         received.acknowledge(0).unwrap();
         assert!(received.acknowledge(0).is_err());

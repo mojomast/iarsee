@@ -295,6 +295,13 @@ Check labels and attribution before sharing. Anyone with the file can read
 them. A template carries suggestions and requests; the recipient reviews
 each app separately.
 
+In Workspace Manager, choose **Export template** (`.iarsee-workspace`) for
+older clients or **Export package** (`.iarspace`) for Renaissance.
+This unsigned, unencrypted package holds one template
+(8 KiB maximum, 16 KiB including the package). Use **Open file** to review
+either format. Applying a local copy leaves app permissions pending.
+Renaming an existing file does not convert its contents.
+
 ### Keep an encrypted definition
 
 1. Save or restore the device in `/rooms` and leave Rooms at its home

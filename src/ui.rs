@@ -25,6 +25,7 @@ mod catalog;
 mod channel;
 mod chat_window;
 mod chrome;
+mod community;
 mod contacts;
 mod creator_files;
 mod creator_storage;
@@ -36,6 +37,7 @@ mod navigation;
 mod project_source;
 mod rooms;
 mod simulation_lab;
+mod voice;
 mod workspace_apps;
 use navigation::whois_target;
 pub(crate) mod layout;
@@ -121,6 +123,8 @@ enum Overlay {
     Catalog,
     Peers,
     Rooms,
+    Community,
+    VoiceLab,
     Directory,
     Friends,
     Studio,
@@ -168,6 +172,7 @@ enum Choice {
     Friend(friends::Action),
     Studio(script_studio::Action),
     DefinitionFile(bool),
+    ExportSpace,
     Desktop(desktop::Action),
     Avatar(avatars::Action),
     Link(links::Action),
@@ -234,6 +239,8 @@ pub struct Iarsee {
     app_studio: app_studio::Studio,
     project_source: project_source::Source,
     simulation_lab: simulation_lab::Lab,
+    voice_lab: Option<Entity<voice::VoicePanel>>,
+    community: community::Manager,
     workspace_apps: workspace_apps::Apps,
     workspace_manager: workspace_manager::Manager,
     sprite_editor: sprite_editor::Editor,
@@ -516,6 +523,8 @@ impl Iarsee {
             app_studio: app_studio::Studio::new(window, cx),
             project_source: project_source::Source::new(window, cx),
             simulation_lab: Default::default(),
+            voice_lab: None,
+            community: community::Manager::new(None),
             workspace_apps: workspace_apps::Apps::new(window, cx),
             workspace_manager: workspace_manager::Manager::new(),
             sprite_editor: Default::default(),
@@ -662,6 +671,7 @@ impl Iarsee {
 
     fn leave_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.overlay == Some(Overlay::AppStudio) {
+            self.app_studio.close_suggestions();
             self.app_studio.click_token = std::rc::Rc::new(());
         } else if self.overlay == Some(Overlay::Workspaces) {
             self.workspace_manager.invalidate();
@@ -674,6 +684,8 @@ impl Iarsee {
             Some(Overlay::Friends) => self.friends.hide(window, cx),
             Some(Overlay::Peers) => self.contacts.hide(window, cx),
             Some(Overlay::Rooms) => self.rooms.hide(window, cx),
+            Some(Overlay::Community) => self.community.invalidate(),
+            Some(Overlay::VoiceLab) => self.voice_lab = None,
             Some(Overlay::Connect) => self.clear_password(window, cx),
             Some(Overlay::Links) => self.links.cancel(),
             _ => {}
@@ -792,7 +804,8 @@ impl Iarsee {
                 self.choice = 0;
             }
             Choice::Dismiss => {}
-            Choice::DefinitionFile(save) => self.pick_definition(save, window, cx),
+            Choice::DefinitionFile(save) => self.pick_definition(save, false, window, cx),
+            Choice::ExportSpace => self.pick_definition(true, true, window, cx),
             Choice::Peer(action) => self.peer_action(action, window, cx),
             Choice::Room(action) => {
                 if self.overlay != Some(Overlay::Rooms) {
@@ -1179,6 +1192,7 @@ impl Iarsee {
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let k = &event.keystroke;
         if self.page_dialog(k, cx)
+            || self.workspace_file_key(k, window, cx)
             || self.room_key(k, window, cx)
             || self.welcome_key(k, window, cx)
         {

@@ -1,0 +1,9 @@
+{
+  "version": 1, "name": "Treehouse", "artwork": "vermont", "vermont_season": "summer",
+  "bg": "#fffae6", "surface": "#f2e7c9", "raised": "#d9e1bc",
+  "border": "#69754b", "text": "#202b18", "muted": "#515739",
+  "accent": "#15532e", "secondary": "#803610",
+  "danger": "#992135", "warning": "#744800",
+  "nicks": ["$accent", "$secondary", "#215675", "#71375c", "#495608", "#005c59"],
+  "font_size": 17, "radius": 8, "motion_ms": 220
+}

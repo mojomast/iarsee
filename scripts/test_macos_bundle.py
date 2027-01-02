@@ -66,7 +66,7 @@ class MacBundleTests(unittest.TestCase):
             write(self.resources / name, b"resource")
         for name in sdk_files:
             write(self.resources / "sdk" / name, b"sdk")
-        for name in ("aurora", "ember", "graphite", "orbit", "paper", "vermont", "ritz"):
+        for name in checker["desktop"]["THEMES"]:
             write(self.resources / "themes" / f"{name}.json", b"{}")
         for name in ("plugin.toml", "maple.wat", "package.toml"):
             relative = Path("catalog/maple") / name
@@ -143,6 +143,44 @@ class MacBundleTests(unittest.TestCase):
                 self.plist.write_bytes(plistlib.dumps({**self.info, key: "../other"}))
                 self.assertIn(key, self.invoke())
         self.lipo.assert_not_called()
+
+    def test_renaissance_release_and_theme_inventory(self):
+        version = "0.2.1-alpha.1"
+        info = dict(self.info, CFBundleShortVersionString="0.2.1", CFBundleVersion="0.2.1",
+                    CFBundleGetInfoString="iarsee 0.2.1-alpha.1 (Renaissance)")
+        check = checker["desktop"]["check"]
+        self.plist.write_bytes(plistlib.dumps(info))
+        self.assertEqual(check(self.bundle, "macos", version), [])
+        with patch.dict(checker["package"], CODENAME="Renaissance"):
+            checker["check_plist"](self.plist, version)
+        for key, wrong in (("CFBundleVersion", version), ("CFBundleShortVersionString", version),
+                           ("CFBundleGetInfoString", "iarsee 0.2.1 (Renaissance)")):
+            with self.subTest(key=key):
+                self.plist.write_bytes(plistlib.dumps({**info, key: wrong}))
+                self.assertIn(key, "\n".join(check(self.bundle, "macos", version)))
+        self.plist.write_bytes(plistlib.dumps(info))
+        themes = list((self.resources / "themes").glob("*.json"))
+        self.assertEqual(len(themes), 17)
+        for path in themes:
+            path.unlink()
+        errors = check(self.bundle, "macos", version)
+        self.assertEqual(len(errors), 17)
+        for path in themes:
+            self.assertIn(str(path), "\n".join(errors))
+
+    def test_legacy_theme_sets(self):
+        for path in (self.resources / "themes").glob("*.json"):
+            if path.stem not in ("aurora", "ember", "graphite", "orbit", "paper", "vermont"):
+                path.unlink()
+        for version in ("0.1.3", "0.2.0"):
+            info = dict(self.info, CFBundleShortVersionString=version, CFBundleVersion=version)
+            self.plist.write_bytes(plistlib.dumps(info))
+            errors = checker["desktop"]["check"](self.bundle, "macos", version)
+            if version == "0.1.3":
+                self.assertEqual(errors, [])
+            else:
+                self.assertEqual(len(errors), 1)
+                self.assertIn("ritz.json", errors[0])
 
     def test_invalid_plist_reports_path(self):
         for data in (b"not a plist", b'<?xml version="1.0"?><plist><dict>', plistlib.dumps([])):

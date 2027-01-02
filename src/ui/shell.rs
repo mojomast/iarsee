@@ -161,7 +161,7 @@ impl Iarsee {
                                     .bg(if marked {
                                         rgb(t.accent)
                                     } else {
-                                        dim(t.secondary, 38)
+                                        dim(t.secondary, 24)
                                     }),
                                 )
                             }),
