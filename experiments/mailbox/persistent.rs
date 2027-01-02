@@ -377,6 +377,23 @@ impl Endpoint {
     pub fn binding(&self) -> &Binding {
         &self.snapshot.local
     }
+
+    /// Check the independently reviewed, ordered route before acting on a
+    /// reopened endpoint. Keep the host's exclusive profile lease throughout.
+    /// This reauthenticates the current snapshot and never provisions a route.
+    pub fn verify_route(
+        &self,
+        local: &Binding,
+        peer: &Binding,
+        service: &str,
+    ) -> Result<(), Failure> {
+        let route = self.route(local.role)?;
+        if self.binding() != local || &route.peer != peer || route.service != service {
+            return Err(Failure::Route);
+        }
+        route.validate(local)
+    }
+
     pub fn revision(&self) -> u64 {
         self.revision
     }
