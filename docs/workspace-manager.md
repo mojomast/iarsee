@@ -25,8 +25,28 @@ You can try a layout and work with its local apps offline. Start with
 4. Under **Suggested theme**, choose **Terminal**. The copy's revision
    changes. Your desktop keeps its current theme.
 
-Finish editing before enabling apps. Changing the panel order or suggested
-theme resets **all** app decisions in that copy to **Pending**.
+Finish editing before enabling apps. Changing the panel order, suggested
+theme, help topics or permission requests advances the copy's revision,
+closes its editor and resets **all** its app decisions to **Pending**.
+Existing checklist items and board pixels stay in the copy.
+
+## Choose help topics and permission requests
+
+Select a numbered local copy and scroll to **Template options · Suggestions
+only**, below the offline editors. Presets and import previews are read-only.
+
+- **Bundled help topics:** Choose **Remove Checklist help** to leave that
+  topic out of the template. Choose **Add Checklist help** to include it
+  again. You can add help for Chat, Pixel Board and Checklist when their
+  panels are in the layout. If an import includes help for an absent panel,
+  you can remove it or use **Revert suggestions** to restore the original.
+- **Optional requests to edit shared content:** Choose **Add Pixel Board
+  request** to include that request in the template. Choose **Remove Pixel
+  Board request** to take it out. Each app in the layout has its own control.
+
+Check the preview above before exporting. **Requests grant no permissions.**
+They neither enable local apps nor turn on sharing. To use an app after an
+edit, choose **Enable locally** and then **Open**.
 
 ## Use the offline apps
 
@@ -38,7 +58,7 @@ expands at a time. **Hide Checklist** or **Hide Pixel Board** collapses it.
   **Add item**. Use **Mark done**, **Reopen** or **Remove** on a row.
   There are 32 reusable slots. Each label takes one line, up to 64 UTF-8
   bytes. Some characters take several bytes. Click **Add item** before
-  changing the layout or theme to keep what you typed. Drafts belong
+  changing any suggestion to keep what you typed. Drafts belong
   to one copy and revision.
 - **Open Pixel Board**: Choose a swatch and click cells on the 16 × 16
   board. The first swatch erases. Open Checklist again to switch editors.
@@ -54,10 +74,11 @@ with a new identity, the current suggestions, empty apps and all decisions
 set to **Pending**.
 Select the original numbered copy to return to its contents.
 
-After making a change, choose **Revert suggestions** to restore the layout
-and theme the selected copy started with. For a duplicate, that means the
-suggestions at the time of duplication. Reverting keeps the copy's identity
-and app contents and resets its app decisions.
+Choose **Revert suggestions** to restore the starting layout, theme, help
+topics and permission requests together. A duplicate returns to the
+suggestions it had at duplication; an imported copy returns to the reviewed
+template. Reverting keeps the copy's identity and app contents and resets
+its app decisions.
 
 ## Exchange a workspace template
 

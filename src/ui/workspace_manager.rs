@@ -1,8 +1,8 @@
 //! Offline template editor. Only validated suggestions cross the clipboard boundary.
 use super::*;
 use iarsee_workspaces::{
-    AppReview, Application, BundledTemplate, Launcher, Panel, Permission, Resource,
-    SharedSuggestions, Template, Theme as SuggestedTheme, Widget,
+    AppReview, Application, BundledTemplate, Launcher, Panel, Permission, PermissionRequest,
+    Resource, SharedSuggestions, Template, Theme as SuggestedTheme, Widget,
 };
 use std::sync::Arc;
 
@@ -17,6 +17,39 @@ const THEMES: [SuggestedTheme; 3] = [
     SuggestedTheme::Studio,
     SuggestedTheme::Terminal,
 ];
+const HELP_TOPICS: [Resource; 3] = [
+    Resource::ChatHelp,
+    Resource::PixelBoardHelp,
+    Resource::ChecklistHelp,
+];
+
+fn help_panel(topic: Resource) -> Panel {
+    match topic {
+        Resource::ChatHelp => Panel::Chat,
+        Resource::PixelBoardHelp => Panel::Application(Application::PixelBoard),
+        Resource::ChecklistHelp => Panel::Application(Application::Checklist),
+    }
+}
+
+fn can_edit_help(shared: &SharedSuggestions, topic: Resource) -> bool {
+    // A valid import may already include help for an absent panel. Allow removal.
+    shared.resources.contains(&topic) || shared.layout.panels().any(|&p| p == help_panel(topic))
+}
+
+fn edit_request(application: Application) -> PermissionRequest {
+    PermissionRequest {
+        application,
+        permission: Permission::EditSharedContent,
+    }
+}
+
+fn toggle<T: PartialEq>(entries: &mut Vec<T>, value: T) {
+    if let Some(index) = entries.iter().position(|entry| *entry == value) {
+        entries.remove(index);
+    } else {
+        entries.push(value);
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Selection {
@@ -179,6 +212,9 @@ impl Manager {
     }
 
     fn edit(&mut self, change: impl FnOnce(&mut SharedSuggestions)) -> Feedback {
+        if self.reviewing() {
+            return Err("Finish reviewing the template before editing this copy.");
+        }
         let launcher = &mut self.local_mut()?.launcher;
         let mut draft = launcher.manifest().shared().clone();
         change(&mut draft);
@@ -188,6 +224,17 @@ impl Manager {
             .map_err(|_| "Could not update the template.")?;
         self.invalidate();
         Ok("")
+    }
+
+    fn toggle_help(&mut self, topic: Resource) -> Feedback {
+        if !can_edit_help(self.local_mut()?.launcher.manifest().shared(), topic) {
+            return Err("This help topic has no panel in the layout.");
+        }
+        self.edit(|draft| toggle(&mut draft.resources, topic))
+    }
+
+    fn toggle_request(&mut self, app: Application) -> Feedback {
+        self.edit(|draft| toggle(&mut draft.permission_requests, edit_request(app)))
     }
 
     // Swap neighboring slots, including across the boundary between the two regions.
@@ -404,11 +451,7 @@ impl Iarsee {
         let resources = shared
             .resources
             .iter()
-            .map(|resource| match resource {
-                Resource::ChatHelp => "Chat",
-                Resource::PixelBoardHelp => "Pixel Board",
-                Resource::ChecklistHelp => "Checklist",
-            })
+            .map(|&topic| panel_name(help_panel(topic)))
             .collect::<Vec<_>>();
         let apps = layout
             .panels()
@@ -480,6 +523,79 @@ impl Iarsee {
             decisions = decisions.child(line);
         }
         decisions
+    }
+
+    fn workspace_options(&self, shared: &SharedSuggestions, cx: &Context<Self>) -> Div {
+        let t = &self.ws.theme;
+        let accent = t.accent;
+        let option = |button: Stateful<Div>| {
+            button
+                .min_h(px(32.))
+                .text_size(px(13.))
+                .tab_index(0)
+                .tab_stop(true)
+                .focus(move |s| s.border_color(rgb(accent)))
+        };
+        let mut section = col()
+            .flex_none()
+            .gap_2()
+            .child(tag("TEMPLATE OPTIONS · SUGGESTIONS ONLY", t.accent))
+            .child(tag("NO GRANTS · Changes affect only this copy and its exports.", t.text))
+            .child(self.panel_note("Each change closes the editor and resets all app decisions to Pending. Add any draft checklist item first."))
+            .child(tag("Bundled help topics", t.text));
+        let mut help = row().flex_wrap().gap_2();
+        let mut any_help = false;
+        for (i, topic) in HELP_TOPICS.into_iter().enumerate() {
+            if !can_edit_help(shared, topic) {
+                continue;
+            }
+            any_help = true;
+            let action = if shared.resources.contains(&topic) {
+                "Remove"
+            } else {
+                "Add"
+            };
+            let name = panel_name(help_panel(topic));
+            help = help.child(option(self.workspace_button(
+                cx,
+                ("workspace-help", i),
+                format!("{action} {name} help"),
+                false,
+                move |m, _| m.toggle_help(topic),
+            )));
+        }
+        if !any_help {
+            help = help.child(self.panel_note("No help topics are available for these panels."));
+        }
+        section = section
+            .child(help)
+            .child(tag("Optional requests to edit shared content", t.text));
+        let mut requests = row().flex_wrap().gap_2();
+        let mut any_app = false;
+        for (i, &panel) in shared.layout.panels().enumerate() {
+            let Panel::Application(app) = panel else {
+                continue;
+            };
+            any_app = true;
+            let action = if shared.permission_requests.contains(&edit_request(app)) {
+                "Remove"
+            } else {
+                "Add"
+            };
+            let name = panel_name(panel);
+            requests = requests.child(option(self.workspace_button(
+                cx,
+                ("workspace-request", i),
+                format!("{action} {name} request"),
+                false,
+                move |m, _| m.toggle_request(app),
+            )));
+        }
+        if !any_app {
+            requests = requests
+                .child(self.panel_note("This layout has no apps that can request permission."));
+        }
+        section.child(requests)
     }
 
     pub(super) fn workspace_manager_panel(
@@ -556,6 +672,9 @@ impl Iarsee {
                 .child(self.workspace_decisions(launcher, cx))
                 .child(self.workspace_apps_panel(cx));
         }
+        if manager.selected_launcher().is_some() {
+            panel = panel.child(self.workspace_options(template.shared(), cx));
+        }
         panel.child(tag("TEMPLATE JSON", t.muted))
             .child(self.panel_note("Only suggestions and permission requests are exported. Clipboard history may keep a copy."))
             .child(row().gap_2().flex_wrap()
@@ -576,7 +695,9 @@ mod tests {
         AppReview, Application, BundledTemplate, Manager, Overlay, Panel, Permission, Selection,
         SuggestedTheme, Template, Widget,
     };
-    use iarsee_workspaces::{MAX_TEMPLATE_BYTES, PermissionRequest};
+    use iarsee_workspaces::{
+        LaunchError, MAX_TEMPLATE_BYTES, PermissionRequest, Resource, Surface,
+    };
 
     fn reviews(manager: &Manager) -> Vec<AppReview> {
         manager
@@ -650,6 +771,144 @@ mod tests {
         let clipboard = manager.generation();
         manager.apply_import().unwrap();
         assert!(!manager.accepts(&clipboard, panel, false));
+    }
+
+    #[test]
+    fn template_options_require_a_local_copy_and_matching_panels() {
+        let mut manager = Manager::new();
+        manager.select(Selection::Preset(BundledTemplate::Friends));
+        assert!(manager.toggle_help(Resource::ChatHelp).is_err());
+        assert!(manager.toggle_request(Application::Checklist).is_err());
+        manager.copy_selected().unwrap();
+        let original = manager.selected_template();
+        let generation = manager.generation();
+        assert!(manager.toggle_help(Resource::PixelBoardHelp).is_err());
+        assert!(manager.toggle_request(Application::PixelBoard).is_err());
+        assert!(manager.accepts(&generation, Some(Overlay::Workspaces), false));
+        assert_eq!(manager.selected_template(), original);
+
+        let mut imported = original.shared().clone();
+        imported.resources.push(Resource::PixelBoardHelp);
+        let extra_help = Template::new(imported).unwrap();
+        manager.review_file(extra_help.clone());
+        assert!(manager.toggle_help(Resource::ChatHelp).is_err());
+        assert!(manager.toggle_request(Application::Checklist).is_err());
+        manager.apply_import().unwrap();
+        manager.toggle_help(Resource::PixelBoardHelp).unwrap();
+        assert_eq!(manager.selected_template(), original);
+        assert!(manager.toggle_help(Resource::PixelBoardHelp).is_err());
+        manager.revert().unwrap();
+        assert_eq!(manager.selected_template(), extra_help);
+    }
+
+    #[test]
+    fn help_and_request_edits_revoke_reviews_and_preserve_local_content() {
+        let mut manager = Manager::new();
+        let preset = BundledTemplate::CreativeStudio;
+        manager.select(Selection::Preset(preset));
+        manager.copy_selected().unwrap();
+        let app = Application::Checklist;
+        let panel = Panel::Application(app);
+        manager.decide(app, AppReview::Enabled).unwrap();
+        let launcher = manager.selected_launcher_mut().unwrap();
+        let id = launcher.manifest().id();
+        let Surface::Checklist(list) = launcher.launch(panel).unwrap() else {
+            panic!()
+        };
+        list.set_item(0, "Private item", true).unwrap();
+
+        for expected_requests in [1, 0] {
+            manager.decide(app, AppReview::Enabled).unwrap();
+            manager
+                .decide(Application::PixelBoard, AppReview::Declined)
+                .unwrap();
+            let generation = manager.generation();
+            manager.toggle_request(app).unwrap();
+            assert_eq!(
+                manager
+                    .selected_template()
+                    .shared()
+                    .permission_requests
+                    .len(),
+                expected_requests
+            );
+            assert!(!manager.accepts(&generation, Some(Overlay::Workspaces), false));
+            assert_eq!(reviews(&manager), [AppReview::Pending; 2]);
+            assert!(matches!(
+                manager.selected_launcher_mut().unwrap().launch(panel),
+                Err(LaunchError::ReviewRequired)
+            ));
+        }
+        manager.decide(app, AppReview::Enabled).unwrap();
+        let generation = manager.generation();
+        manager.toggle_help(Resource::ChatHelp).unwrap();
+        assert!(!manager.accepts(&generation, Some(Overlay::Workspaces), false));
+        assert_eq!(reviews(&manager), [AppReview::Pending; 2]);
+        manager.decide(app, AppReview::Enabled).unwrap();
+        manager.revert().unwrap();
+        assert_eq!(reviews(&manager), [AppReview::Pending; 2]);
+        assert_eq!(manager.selected_template(), preset.template());
+        manager.decide(app, AppReview::Enabled).unwrap();
+        let launcher = manager.selected_launcher_mut().unwrap();
+        assert_eq!(launcher.manifest().id(), id);
+        assert_eq!(launcher.manifest().revision().get(), 5);
+        let Surface::Checklist(list) = launcher.launch(panel).unwrap() else {
+            panic!()
+        };
+        assert_eq!(list.item(0), Some(("Private item", true)));
+    }
+
+    #[test]
+    fn exported_options_round_trip_without_grants_and_revert_to_imported_values() {
+        let mut manager = Manager::new();
+        let preset = BundledTemplate::CreativeStudio;
+        manager.select(Selection::Preset(preset));
+        manager.copy_selected().unwrap();
+        manager.toggle_help(Resource::ChecklistHelp).unwrap();
+        manager.toggle_request(Application::Checklist).unwrap();
+        manager.toggle_request(Application::PixelBoard).unwrap();
+        manager
+            .decide(Application::PixelBoard, AppReview::Enabled)
+            .unwrap();
+        let exported = manager.export().unwrap();
+        let template = Template::import_json(exported.as_bytes()).unwrap();
+        assert_eq!(
+            template.shared().resources,
+            [Resource::ChatHelp, Resource::PixelBoardHelp]
+        );
+        assert_eq!(
+            template.shared().permission_requests,
+            [
+                PermissionRequest {
+                    application: Application::Checklist,
+                    permission: Permission::EditSharedContent
+                },
+                PermissionRequest {
+                    application: Application::PixelBoard,
+                    permission: Permission::EditSharedContent
+                },
+            ]
+        );
+        manager.review_json(exported.as_bytes()).unwrap();
+        assert_eq!(manager.pending.as_ref(), Some(&template));
+        manager.apply_import().unwrap();
+        assert_eq!(manager.selected_template(), template);
+        assert_eq!(reviews(&manager), [AppReview::Pending; 2]);
+        manager.toggle_request(Application::Checklist).unwrap();
+        manager.toggle_help(Resource::ChecklistHelp).unwrap();
+        assert_eq!(
+            manager.selected_template().shared().resources,
+            preset.template().shared().resources
+        );
+        assert_eq!(
+            manager.selected_template().shared().permission_requests,
+            [template.shared().permission_requests[1]]
+        );
+        manager.revert().unwrap();
+        assert_eq!(manager.export().unwrap(), exported);
+        manager.select(Selection::Local(0));
+        assert_eq!(reviews(&manager), [AppReview::Enabled, AppReview::Pending]);
+        assert_eq!(manager.selected_template(), template);
     }
 
     #[test]
