@@ -2,6 +2,8 @@
 //! authenticated by its channel. No wire field can select the sender.
 #![forbid(unsafe_code)]
 
+pub mod catch_up;
+
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
