@@ -92,6 +92,90 @@ pub(crate) fn accepted(
     Ok(zeroize::Zeroizing::new(std::mem::take(&mut record.body)))
 }
 
+/// Explicit local removal, never an archive, queue operation or acknowledgement.
+/// Keep the host's exclusive directory lease through review and confirmation.
+/// Dropping this value cancels the review without writing anything.
+#[must_use]
+pub struct RemovalReview<'a> {
+    path: &'a Path,
+    key: &'a [u8; 32],
+    revision: u64,
+    reviewed: state::Inbox,
+    count: usize,
+}
+
+impl<'a> RemovalReview<'a> {
+    /// Select a nonempty oldest prefix. The newest full receipt must survive
+    /// even if the service appears empty: it guards replay and ACK recovery.
+    pub fn prepare(
+        path: &'a Path,
+        key: &'a [u8; 32],
+        sender: &Pin,
+        recipient: &Pin,
+        count: usize,
+    ) -> Result<Self, Failure> {
+        let store = Store::open_existing(path, *key).map_err(|_| Failure::Storage)?;
+        let (revision, reviewed) = state::Inbox::read(&store, sender, recipient)?;
+        if !matches!(reviewed.receive, state::Receive::Ready) {
+            return Err(Failure::Conflict);
+        }
+        if count == 0 || count >= reviewed.records.len() {
+            return Err(Failure::Invalid);
+        }
+        Ok(Self {
+            path,
+            key,
+            revision,
+            reviewed,
+            count,
+        })
+    }
+
+    /// Show these exact IDs and private bodies only in the trusted host UI.
+    pub fn selected(&self) -> impl ExactSizeIterator<Item = (u64, &[u8])> {
+        self.reviewed.records[..self.count]
+            .iter()
+            .map(|r| (r.wire.id, r.body.as_slice()))
+    }
+
+    /// Require fresh explicit approval and the currently selected ordered pins.
+    /// On storage uncertainty, reopen and review again before taking any action.
+    pub fn confirm(self, sender: &Pin, recipient: &Pin) -> Result<(), Failure> {
+        self.apply(sender, recipient, state::Inbox::commit)
+    }
+
+    pub(crate) fn apply(
+        mut self,
+        sender: &Pin,
+        recipient: &Pin,
+        write: impl FnOnce(&state::Inbox, &mut Store, u64) -> Result<u64, Failure>,
+    ) -> Result<(), Failure> {
+        self.reviewed.validate(sender, recipient)?;
+        let open = || Store::open_existing(self.path, *self.key).map_err(|_| Failure::Storage);
+        let mut store = open()?;
+        let verify = |store: &Store, expected: &state::Inbox, revision| {
+            let (actual, inbox) = state::Inbox::read(store, sender, recipient)?;
+            if actual != revision
+                || !matches!(inbox.receive, state::Receive::Ready)
+                || inbox.version != expected.version
+                || inbox.records != expected.records
+            {
+                return Err(Failure::Conflict);
+            }
+            Ok(())
+        };
+        verify(&store, &self.reviewed, self.revision)?;
+        let next = self.revision.checked_add(1).ok_or(Failure::Storage)?;
+        self.reviewed.records.drain(..self.count);
+        match write(&self.reviewed, &mut store, self.revision) {
+            Ok(_) | Err(Failure::Storage) => {}
+            Err(error) => return Err(error),
+        }
+        drop(store);
+        verify(&open()?, &self.reviewed, next)
+    }
+}
+
 /// Accept the authenticated service's head. Only a durable Opening marker
 /// permits the one-time MLS open; independently confirm acceptance before ACK.
 pub(crate) fn accept_head(

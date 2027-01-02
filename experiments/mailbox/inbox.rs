@@ -147,6 +147,109 @@ fn confirmed_ack_requires_an_existing_inbox_and_the_exact_ordered_route_and_head
     assert!(reconcile(&path, &key, &from, &to, None).unwrap().is_none());
 }
 
+#[test]
+fn reviewed_removal_preserves_latest_ack_replay_boundary_and_releases_capacity() {
+    let (_dir, path) = database();
+    let key = secret();
+    let alice = Device::new("alice");
+    let bob = Device::new("bob");
+    let (from, to) = (alice.pin(), bob.pin());
+    initialize_route(&path, &key, &from, &to);
+    let wires: Vec<_> = (1..=5)
+        .map(|id| {
+            alice
+                .seal(&to, &bob.publish().unwrap(), id, &[id as u8])
+                .unwrap()
+        })
+        .collect();
+    let accept = |i: usize| accept_head(&path, &key, &from, &to, &wires[i], &bob);
+    for i in 0..4 {
+        let _ = accept(i).unwrap();
+    }
+    assert!(matches!(accept(4), Err(Failure::Full)));
+    let review = |count| RemovalReview::prepare(&path, &key, &from, &to, count);
+    for count in [0, 4, usize::MAX] {
+        assert!(matches!(review(count), Err(Failure::Invalid)));
+    }
+    assert_eq!(review(1).unwrap().confirm(&to, &from), Err(Failure::Route));
+    let stale = review(1).unwrap();
+    let removal = review(3).unwrap();
+    assert_eq!(
+        removal.selected().collect::<Vec<_>>(),
+        [(1, &[1][..]), (2, &[2][..]), (3, &[3][..])]
+    );
+    removal.confirm(&from, &to).unwrap();
+    assert_eq!(stale.confirm(&from, &to), Err(Failure::Conflict));
+    assert!(matches!(
+        accepted(&path, &key, &from, &to, 1),
+        Err(Failure::Unknown)
+    ));
+    assert!(matches!(accept(0), Err(Failure::Conflict)));
+    let retry = reconcile(&path, &key, &from, &to, Some(&wires[3]))
+        .unwrap()
+        .unwrap();
+    assert_eq!(retry.into_id(&from, &to, &wires[3]), Ok(4));
+    let mut changed = wires[3].clone();
+    changed.message[0] ^= 1;
+    assert!(matches!(
+        reconcile(&path, &key, &from, &to, Some(&changed)),
+        Err(Failure::Conflict)
+    ));
+    let _ = accept(4).unwrap();
+    assert_eq!(
+        accepted(&path, &key, &from, &to, 5).unwrap().as_slice(),
+        &[5]
+    );
+}
+
+#[test]
+fn removal_requires_ready_and_independent_confirmation_after_uncertain_write() {
+    let (_dir, path) = database();
+    let key = secret();
+    let from = Device::new("sender").pin();
+    let to = Device::new("recipient").pin();
+    let record = |id| Record {
+        wire: crate::tests::opaque(id, 8),
+        body: vec![1],
+    };
+    let mut inbox = Inbox {
+        version: VERSION,
+        sender: from.clone(),
+        recipient: to.clone(),
+        records: vec![record(1), record(2)],
+        receive: Receive::Ready,
+    };
+    let review = || RemovalReview::prepare(&path, &key, &from, &to, 1);
+    let mut store = Store::open(&path, *key).unwrap();
+    let mut revision = 0;
+    for guard in [
+        Receive::Opening(record(3).wire.clone()),
+        Receive::Pending(record(3)),
+    ] {
+        inbox.receive = guard;
+        revision = inbox.commit(&mut store, revision).unwrap();
+        assert!(matches!(review(), Err(Failure::Conflict)));
+        assert_eq!(store.read().unwrap().unwrap().0, revision);
+    }
+    inbox.receive = Receive::Ready;
+    inbox.commit(&mut store, revision).unwrap();
+    drop(store);
+    assert_eq!(
+        review()
+            .unwrap()
+            .apply(&from, &to, |_, _, _| Err(Failure::Storage)),
+        Err(Failure::Conflict)
+    );
+    review()
+        .unwrap()
+        .apply(&from, &to, |expected, db, revision| {
+            expected.commit(db, revision)?;
+            Err(Failure::Storage)
+        })
+        .unwrap();
+    assert!(matches!(review(), Err(Failure::Invalid)));
+}
+
 // The child sees the independent inbox key, expected pins and the
 // presented queue head. The exit codes carry only the recovery decision.
 fn restarted_recipient(path: &Path) -> Result<Decision, Failure> {

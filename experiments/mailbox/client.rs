@@ -8,7 +8,10 @@ use iarsee_direct::{Device, fingerprint};
 use std::path::Path;
 
 use crate::{mls, receipt};
-pub use crate::{mls::Pin, receipt::Failure};
+pub use crate::{
+    mls::Pin,
+    receipt::{Failure, RemovalReview},
+};
 
 const INVALID: &str = "Invalid mailbox response.";
 const REFUSED: &str = "Mailbox operation refused.";
