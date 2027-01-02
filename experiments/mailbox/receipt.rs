@@ -11,7 +11,7 @@ pub(crate) use state::{
 };
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Failure {
+pub enum Failure {
     Storage,
     Invalid,
     Route,
@@ -46,6 +46,50 @@ impl ConfirmedAck {
         }
         Ok(self.wire.id)
     }
+}
+
+/// Explicit first provisioning only. The caller owns exclusion for this
+/// directory. Never use this to repair an unavailable or interrupted store.
+pub(crate) fn provision(
+    path: &Path,
+    key: &[u8; 32],
+    sender: &Pin,
+    recipient: &Pin,
+) -> Result<(), Failure> {
+    if sender == recipient || sender.signing_key() == recipient.signing_key() {
+        return Err(Failure::Route);
+    }
+    if path.try_exists().map_err(|_| Failure::Storage)? {
+        return Err(Failure::Conflict);
+    }
+    let mut store = Store::open(path, *key).map_err(|_| Failure::Storage)?;
+    let inbox = state::Inbox {
+        version: state::VERSION,
+        sender: sender.clone(),
+        recipient: recipient.clone(),
+        records: Vec::new(),
+        receive: state::Receive::Ready,
+    };
+    inbox.commit(&mut store, 0)?;
+    Ok(())
+}
+
+/// Only previously promoted records may be displayed.
+pub(crate) fn accepted(
+    path: &Path,
+    key: &[u8; 32],
+    sender: &Pin,
+    recipient: &Pin,
+    id: u64,
+) -> Result<zeroize::Zeroizing<Vec<u8>>, Failure> {
+    let store = Store::open_existing(path, *key).map_err(|_| Failure::Storage)?;
+    let (_, mut inbox) = state::Inbox::read(&store, sender, recipient)?;
+    let record = inbox
+        .records
+        .iter_mut()
+        .find(|r| r.wire.id == id)
+        .ok_or(Failure::Unknown)?;
+    Ok(zeroize::Zeroizing::new(std::mem::take(&mut record.body)))
 }
 
 /// Accept the authenticated service's head. Only a durable Opening marker
@@ -94,7 +138,7 @@ pub(crate) fn reconcile(
 
 mod state {
     use super::{ConfirmedAck, Device, Envelope, Failure, Path, Pin, Store};
-    use crate::queue::{MAX_BYTES, MAX_ITEM_BYTES, MAX_ITEMS};
+    use crate::queue::{MAX_BYTES, MAX_ITEMS, valid_size};
     use serde::{Deserialize, Serialize};
     use zeroize::{Zeroize, Zeroizing};
 
@@ -174,10 +218,6 @@ mod state {
     pub(crate) enum Evidence<'a> {
         Opened(&'a Record),
         Restart(Option<&'a Envelope>),
-    }
-
-    fn valid_size(wire: &Envelope) -> bool {
-        !wire.welcome.is_empty() && !wire.message.is_empty() && wire.size() <= MAX_ITEM_BYTES
     }
 
     impl Inbox {

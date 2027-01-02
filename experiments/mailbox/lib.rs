@@ -2,6 +2,7 @@
 pub mod client;
 mod mls;
 mod queue;
+mod receipt;
 mod service;
 mod transport;
 
