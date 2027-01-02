@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 
 VERSION = "0.2.1-alpha.1"
@@ -382,15 +383,27 @@ def sign_bundle(app_bundle: Path, identity: str, entitlements: Path) -> None:
     )
 
 
+def build_image(command: list[str]) -> None:
+    """Retry only the transient source-volume contention seen on hosted macOS."""
+    for delay in (2, 5, None):
+        result = subprocess.run(command, stderr=subprocess.PIPE, text=True)
+        if result.stderr:
+            sys.stderr.write(result.stderr)
+        if result.returncode == 0:
+            return
+        if delay is None or "hdiutil: create failed - Resource busy" not in result.stderr.splitlines():
+            result.check_returncode()
+        time.sleep(delay)
+
+
 def create_dmg(app_bundle: Path, dmg_path: Path, volname: str) -> None:
-    if dmg_path.exists():
-        dmg_path.unlink()
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory(dir=dmg_path.parent) as tmp:
+        candidate = Path(tmp) / dmg_path.name
         stage = Path(tmp) / "dmg-stage"
         stage.mkdir()
         subprocess.run(["ditto", str(app_bundle), str(stage / "iarsee.app")], check=True)
         (stage / "Applications").symlink_to("/Applications")
-        subprocess.run(
+        build_image(
             [
                 "hdiutil",
                 "create",
@@ -403,10 +416,10 @@ def create_dmg(app_bundle: Path, dmg_path: Path, volname: str) -> None:
                 "UDZO",
                 "-imagekey",
                 "zlib-level=9",
-                str(dmg_path),
-            ],
-            check=True,
+                str(candidate),
+            ]
         )
+        candidate.replace(dmg_path)
 
 
 def create_zip(app_bundle: Path, zip_path: Path) -> None:
