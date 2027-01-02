@@ -113,6 +113,50 @@ These are separate demonstrations. There has been no continuous three-user run.
 | 22–23 | Two live replicas converge; session restart clears approvals and values. No three-party automatic app recovery. |
 | 24–27 | Graphical fresh-profile import and identical re-export with synthetic selections (`1e9f2bd`). The returned variation used two headless processes. Native picker and joint graphical activation remain open. |
 
+## Integrated demonstration: working run sheet
+
+**0/26 accepted.** This proposed sequence tracks a continuous desktop run.
+Keep the 27-step Independence and 21-step Renaissance journeys, the C27
+(14), C28 (13) and C30 (10) checks and the 217 Renaissance tasks separate.
+Do not add their totals. The [C32 device matrix](connectivity-qualification.md)
+qualifies hardware combinations separately.
+
+Start with three new fictional profiles on authorized isolated machines.
+Record the exact revisions, package digests, platforms, elapsed time, input
+method and result at each step. Keep only reviewed application-window images
+free of credentials, invitations and private content. Record a blocked step
+when a fixture, supervisor or developer tool would have to stand in for a user.
+Do not count a later isolated success as a continuous run.
+
+| # | Observable result | Closest evidence or missing prerequisite |
+| --- | --- | --- |
+| 1 | Launch offline without an account or IRC connection. | Windows development launch only. |
+| 2 | Create three independent protected identities. | Disposable stores; native custody pending. |
+| 3 | Restart each client and verify the same identity. | Native restart pending. |
+| 4 | Verify both contacts and reject a substituted invitation. | Two-device direct tests. |
+| 5 | Create a private group with reviewed workspace and privacy choices. | Desktop provisioning pending. |
+| 6 | Invite two contacts; each reviews membership before joining. | MLS fixtures. |
+| 7 | Exchange messages with attributable senders on all three clients. | Ordered MLS tests. |
+| 8 | Install a reviewed shared application and approve its scope. | Two-device Studio only. |
+| 9 | Make independent edits and compare all three views. | Two replicas tested. |
+| 10 | Close the creator and continue communicating. | Supplied ordering authority. |
+| 11 | Restart the creator and reconcile missed messages once. | Process tests retain supervisor custody. |
+| 12 | Remove a member and verify subsequent messages stay private. | Ordered removal tests. |
+| 13 | Revoke app access and reject an outstanding edit. | Scoped worker tests. |
+| 14 | Configure an independently operated private mailbox. | Local supervised CLI; private LAN pending. |
+| 15 | Review route, service identity and visibility before approval. | Directed loopback onboarding. |
+| 16 | Queue while the recipient is offline; distinguish queued from stored. | Worker journey only. |
+| 17 | Restart the service with an undelivered message. | Loopback process tests. |
+| 18 | Close the sender, retrieve once and confirm removal separately. | Sequential endpoint tests. |
+| 19 | Interrupt acknowledgement and reconcile without duplicate display. | Durable receipt tests. |
+| 20 | Reply by a separately approved return route in the same conversation. | Two directed process routes; unified UI pending. |
+| 21 | Enable sync explicitly, pause it and confirm no further dispatch. | Desktop lifecycle pending. |
+| 22 | Reconnect after bounded retries and reconcile app state without restoring grants. | Read-only history comparison only. |
+| 23 | Review a model and outgoing fields, cancel, then generate a declarative draft. | Renaissance; approved inference pending. |
+| 24 | Review changes, iterate and install only after approval. | Renaissance editor tests; provider integration pending. |
+| 25 | Establish a consented encrypted test call; verify mute, push-to-talk and hangup. | Renaissance; synthetic PCM and test sinks only. |
+| 26 | Restart offline and inspect permissions and redacted diagnostics. | Combined restart and privacy review pending. |
+
 ## Resume
 
 - Coordinator owns integration, CI, manifests, shared schemas and UI routing.
