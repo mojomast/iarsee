@@ -4,7 +4,7 @@
 //! the monotonic policy clock. A restored policy cannot resume an MLS ratchet
 //! or clear an interrupted send/receive. Recheck authority before dispatch.
 
-use crate::membership::{Error, Head, Membership, Pin, Role, Roster};
+use crate::membership::{Error, Head, MAX_CHECKPOINT_BYTES, Membership, Pin, Role, Roster};
 use std::num::NonZeroU64;
 
 /// One coherent host observation for the requested group and local device.
@@ -34,6 +34,20 @@ pub trait Authority {
     fn current(&mut self, group: &[u8], local: &Pin) -> Result<Current<'_>, Unconfirmed>;
 }
 
+/// One independent review binds the policy facts to the exact confidential
+/// checkpoint plaintext. Keep the borrowed bytes protected and out of logs.
+pub struct ReviewedRecord<'a> {
+    pub current: Current<'a>,
+    pub exact: &'a [u8],
+}
+
+/// Same host obligations as [`Authority`]. Return both parts together so a
+/// second lookup cannot mix observations. Never source `exact` from the
+/// candidate read. Refuse if the independently retained review is uncertain.
+pub trait ReviewedAuthority {
+    fn reviewed(&mut self, group: &[u8], local: &Pin) -> Result<ReviewedRecord<'_>, Unconfirmed>;
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refusal {
     Authority(Unconfirmed),
@@ -55,6 +69,39 @@ pub fn reconcile(
     let facts = authority
         .current(group, local)
         .map_err(Refusal::Authority)?;
+    restore(facts, group, local, active, record)
+}
+
+/// Apply [`reconcile`]'s checks and require the same authenticated read to
+/// match the host's exact review. Equal revisions and heads can still hide
+/// divergent policy clocks. Never fall back to `reconcile` after refusal.
+pub fn reconcile_reviewed(
+    authority: &mut (impl ReviewedAuthority + ?Sized),
+    group: &[u8],
+    local: &Pin,
+    active: Roster,
+    record: (u64, &[u8]),
+) -> Result<Membership, Refusal> {
+    let review = authority
+        .reviewed(group, local)
+        .map_err(Refusal::Authority)?;
+    let (_, bytes) = record;
+    if bytes.len() > MAX_CHECKPOINT_BYTES || review.exact.len() > MAX_CHECKPOINT_BYTES {
+        return Err(Refusal::Policy(Error::Capacity));
+    }
+    if review.exact != bytes {
+        return Err(Refusal::RecordMismatch);
+    }
+    restore(review.current, group, local, active, record)
+}
+
+fn restore(
+    facts: Current<'_>,
+    group: &[u8],
+    local: &Pin,
+    active: Roster,
+    record: (u64, &[u8]),
+) -> Result<Membership, Refusal> {
     if facts.head.group_id() != group {
         return Err(Refusal::Policy(Error::WrongGroup));
     }

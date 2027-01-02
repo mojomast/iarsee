@@ -624,6 +624,59 @@ fn approved_admission_then_creator_leaves_by_authenticated_proposal() {
     assert_eq!(policy.role(&alice.pin), None);
     assert_eq!(policy.role(&bob.pin), Some(Role::Admin));
     assert_eq!(policy.history().back().unwrap().action, Action::Left);
+    // Review before closing the policy store. The supervisor retains the
+    // exact observation; the candidate bytes come from a separate reopen.
+    use irc_mls_feasibility::active::reconcile_active;
+    use irc_mls_feasibility::authority::{
+        Current, Refusal, ReviewedAuthority, ReviewedRecord, Unconfirmed,
+    };
+    struct Review {
+        head: Head,
+        members: [(Pin, Role); 3],
+        bytes: Zeroizing<Vec<u8>>,
+    }
+    impl ReviewedAuthority for Review {
+        fn reviewed(
+            &mut self,
+            group: &[u8],
+            local: &Pin,
+        ) -> Result<ReviewedRecord<'_>, Unconfirmed> {
+            if group != self.head.group_id() || local != &self.members[0].0 {
+                return Err(Unconfirmed::Conflicting);
+            }
+            Ok(ReviewedRecord {
+                current: Current {
+                    head: &self.head,
+                    approved: &self.members,
+                    local: &self.members[0].0,
+                    record_revision: 1.try_into().unwrap(),
+                },
+                exact: &self.bytes,
+            })
+        }
+    }
+    let mut review = Review {
+        head: policy.head(),
+        members: [
+            (bob.pin.clone(), Role::Admin),
+            (carol.pin.clone(), Role::Member),
+            (dana.pin.clone(), Role::Member),
+        ],
+        bytes: Zeroizing::new(policy.encode_checkpoint(&roster(&b)).unwrap()),
+    };
+    let saved = reopen_checkpoint(policy, &roster(&b));
+    let id = b.group_id().as_slice();
+    assert!(matches!(
+        reconcile_active(&mut review, id, &bob.pin, &c, (1, &saved)),
+        Err(Refusal::Policy(Error::WrongDevice))
+    ));
+    assert!(matches!(
+        reconcile_active(&mut review, id, &bob.pin, &b, (2, &saved)),
+        Err(Refusal::RecordMismatch)
+    ));
+    let policy = reconcile_active(&mut review, id, &bob.pin, &b, (1, &saved)).unwrap();
+    assert_eq!(policy.role(&alice.pin), None);
+    policy.check_roster(&roster(&c)).unwrap();
     let reply = b
         .create_message(&bob.provider, &bob.signer, b"after departure")
         .unwrap();
