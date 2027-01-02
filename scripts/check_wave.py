@@ -27,7 +27,8 @@ import uuid
 
 PY = (sys.executable, "-I", "-S", "-B")
 BRANCHES = ("independence", "renaissance")
-PY_TESTS = ("lan_evidence", "packaged_sdk", "portable_core", "linux_package", "macos_bundle")
+PY_TESTS = ("lan_evidence", "connectivity", "rooms_walkthrough", "packaged_sdk",
+            "portable_core", "linux_package", "macos_bundle")
 RN_TESTS = ("candidate_evidence", "renaissance_themes", "renaissance_roadmap")
 TIMEOUTS = ("stalled_partial_frame_preserves_the_interrupted_pair",
             "missing_receipt_times_out_even_with_peer_heartbeats")
@@ -207,7 +208,8 @@ def plan(root, name, sha, base, local_cache=False):
         "--test", "rooms", "--", "--ignored", "--test-threads=1", *TIMEOUTS)
     add("beacon", "cargo", "test", *locked, "--manifest-path", "sdk/beacon/Cargo.toml")
     if name == "renaissance":
-        for example in ("shared_boards", "shared_decisions", "assistant_preview"):
+        for example in ("shared_boards", "shared_decisions", "permission_journey",
+                        "shared_notes", "assistant_preview"):
             crate = "crates/studio" if example == "assistant_preview" else "sdk"
             add(example, "cargo", "run", *locked, "--manifest-path", f"{crate}/Cargo.toml",
                 "--example", example)

@@ -51,12 +51,14 @@ class Planning(unittest.TestCase):
         self.assertEqual(focused["standalone"], ["crates/studio"])
         gates = {g["gate"]: g["argv"] for g in focused["gates"]}
         self.assertTrue({"crates/studio:test", "crates/studio:clippy", "crates/studio:fmt",
-                         "renaissance_themes", "candidate_evidence"}.issubset(gates))
+                         "renaissance_themes", "candidate_evidence",
+                         "permission_journey", "shared_notes"}.issubset(gates))
         self.assertNotIn("standalone", gates)
         for item in (full, focused):
             names = {g["gate"] for g in item["gates"]}
             self.assertTrue({"desktop-fmt", "desktop-clippy", "desktop-test", "beacon",
-                             "timeouts", "studio-return"}.issubset(names))
+                             "timeouts", "studio-return", "connectivity",
+                             "rooms_walkthrough"}.issubset(names))
             for gate in item["gates"]:
                 if gate["gate"] == "desktop-test":
                     self.assertEqual(gate["argv"][-4:],
