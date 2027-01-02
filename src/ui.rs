@@ -18,6 +18,7 @@ use gpui_kit::{
 use std::{collections::HashMap, time::Duration};
 
 mod about;
+mod app_studio;
 mod app_window;
 mod avatars;
 mod catalog;
@@ -25,16 +26,23 @@ mod channel;
 mod chat_window;
 mod chrome;
 mod contacts;
+mod creator_files;
+mod creator_storage;
 mod desktop;
 mod directory;
 mod friends;
 mod links;
 mod navigation;
+mod project_source;
 mod rooms;
+mod simulation_lab;
+mod workspace_apps;
 use navigation::whois_target;
 pub(crate) mod layout;
 mod script_studio;
+mod sprite_editor;
 mod widgets;
+mod workspace_manager;
 use chrome::{Glyph, Menu};
 mod connection;
 mod nick_menu;
@@ -89,6 +97,9 @@ pub mod menu_actions {
             NextUnread,
             Marketplace,
             ScriptStudio,
+            AppStudio,
+            Workspaces,
+            Pixels,
             Plugins
         ]
     );
@@ -113,6 +124,9 @@ enum Overlay {
     Directory,
     Friends,
     Studio,
+    AppStudio,
+    Workspaces,
+    Pixels,
     Desktop,
     Avatars,
     Links,
@@ -122,6 +136,12 @@ enum Overlay {
     Review,
     LocalApp,
     About,
+}
+
+impl Overlay {
+    fn creator(self) -> bool {
+        matches!(self, Self::AppStudio | Self::Workspaces | Self::Pixels)
+    }
 }
 
 #[derive(Clone)]
@@ -147,6 +167,7 @@ enum Choice {
     Directory(directory::Action),
     Friend(friends::Action),
     Studio(script_studio::Action),
+    DefinitionFile(bool),
     Desktop(desktop::Action),
     Avatar(avatars::Action),
     Link(links::Action),
@@ -210,6 +231,14 @@ pub struct Iarsee {
     directory: directory::Directory,
     friends: friends::Friends,
     studio: script_studio::Studio,
+    app_studio: app_studio::Studio,
+    project_source: project_source::Source,
+    simulation_lab: simulation_lab::Lab,
+    workspace_apps: workspace_apps::Apps,
+    workspace_manager: workspace_manager::Manager,
+    sprite_editor: sprite_editor::Editor,
+    creator_files: creator_files::Files,
+    creator_storage: creator_storage::Storage,
     desktop: desktop::Desktop,
     applied_theme: Option<u64>,
     avatars: avatars::Avatars,
@@ -484,6 +513,14 @@ impl Iarsee {
             directory: directory::Directory::new(window, cx),
             friends: friends::Friends::new(window, cx),
             studio: script_studio::Studio::new(window, cx),
+            app_studio: app_studio::Studio::new(window, cx),
+            project_source: project_source::Source::new(window, cx),
+            simulation_lab: Default::default(),
+            workspace_apps: workspace_apps::Apps::new(window, cx),
+            workspace_manager: workspace_manager::Manager::new(),
+            sprite_editor: Default::default(),
+            creator_files: Default::default(),
+            creator_storage: Default::default(),
             desktop: desktop::Desktop::new(window, cx),
             applied_theme: None,
             avatars: avatars::Avatars::new(window, cx),
@@ -624,6 +661,8 @@ impl Iarsee {
     }
 
     fn leave_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.creator_files = Default::default();
+        self.creator_storage = Default::default();
         self.dialog_scroll = ScrollHandle::default();
         match self.overlay {
             Some(Overlay::Directory) => self.ws.channel.directory.clear(),
@@ -730,6 +769,14 @@ impl Iarsee {
     }
 
     fn act(&mut self, action: Choice, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overlay.is_some_and(Overlay::creator)
+            && matches!(
+                action,
+                Choice::Run(_) | Choice::NextUnread | Choice::Draft(_) | Choice::Submit
+            )
+        {
+            return;
+        }
         let old = self.ws.active;
         let menu = self.menu.take();
         self.ws.alert.clear();
@@ -740,6 +787,7 @@ impl Iarsee {
                 self.choice = 0;
             }
             Choice::Dismiss => {}
+            Choice::DefinitionFile(save) => self.pick_definition(save, window, cx),
             Choice::Peer(action) => self.peer_action(action, window, cx),
             Choice::Room(action) => {
                 if self.overlay != Some(Overlay::Rooms) {
@@ -1034,6 +1082,9 @@ impl Iarsee {
                     "/peers" => Some(Overlay::Peers),
                     "/list" => Some(Overlay::Directory),
                     "/studio" => Some(Overlay::Studio),
+                    "/appstudio" => Some(Overlay::AppStudio),
+                    "/workspaces" => Some(Overlay::Workspaces),
+                    "/pixels" => Some(Overlay::Pixels),
                     "/desktop" => Some(Overlay::Desktop),
                     "/avatars" => Some(Overlay::Avatars),
                     "/friends" => Some(Overlay::Friends),
@@ -1176,6 +1227,10 @@ impl Iarsee {
         cx: &mut Context<Self>,
     ) {
         let key = k.key.as_str();
+        if self.overlay.is_some_and(Overlay::creator) && key != "escape" {
+            // Editable project fields and the pixel grid own their keystrokes.
+            return;
+        }
         let action = match (primary, key) {
             (_, "f10") => Choice::Menu(Menu::Iarsee),
             (_, "f1") => Choice::Open(Overlay::About),

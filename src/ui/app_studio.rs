@@ -163,6 +163,36 @@ impl Studio {
         }
     }
 
+    pub(super) fn current_project(&self) -> Option<&Project> {
+        self.on_canvas().then(|| self.project().ok()).flatten()
+    }
+
+    pub(super) fn on_canvas(&self) -> bool {
+        matches!(self.pane, Pane::Canvas)
+    }
+
+    pub(super) fn draft(&self) -> Option<&Project> {
+        match &self.document {
+            Some(Document::Draft(editor)) if self.on_canvas() => Some(editor.project()),
+            _ => None,
+        }
+    }
+
+    pub(super) fn resume(&mut self, project: Project) -> Result<(), String> {
+        self.document = Some(Document::Draft(Editor::resume_local(project)?));
+        self.slot = None;
+        self.session = None;
+        self.pane = Pane::Canvas;
+        self.status = Ok("Restored your local definition. Preview and undo history start empty.");
+        Ok(())
+    }
+
+    pub(super) fn review_file(&mut self, project: Project) {
+        self.status = self
+            .begin_review(project, Intent::Open)
+            .map(|_| "Review all source claims before opening.");
+    }
+
     fn project(&self) -> Result<&Project, String> {
         self.document
             .as_ref()
@@ -383,6 +413,20 @@ impl Studio {
 }
 
 impl Iarsee {
+    pub(super) fn apply_project_source(
+        &mut self,
+        base: &str,
+        edited: &str,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        iarsee_studio::source_edit::apply_source(self.app_studio.editor()?, base, edited)?;
+        self.app_studio.session = None;
+        self.simulation_lab = Default::default();
+        self.app_studio.status = Ok("Source applied. Run again to test it.");
+        Ok(())
+    }
+
     pub(super) fn app_studio_panel(
         &mut self,
         _window: &mut Window,
@@ -390,8 +434,19 @@ impl Iarsee {
     ) -> impl IntoElement + use<> {
         let on_click = |button: Stateful<Div>, op: Op| {
             button.on_click(cx.listener(move |this, _, window, cx| {
+                if this.overlay != Some(Overlay::AppStudio) {
+                    return;
+                }
                 let studio = &mut this.app_studio;
                 studio.status = studio.act(op.clone(), window, cx);
+                if studio.status.is_ok()
+                    && matches!(
+                        op,
+                        Op::Finish | Op::Apply | Op::ConfirmCc0 | Op::Undo | Op::Redo
+                    )
+                {
+                    this.simulation_lab = Default::default();
+                }
                 if studio.status.is_err() || !matches!(op, Op::Simulate(_)) {
                     this.dialog_scroll.set_offset(point(px(0.), px(0.)));
                 }
@@ -402,7 +457,7 @@ impl Iarsee {
             ui: self,
             on_click: &on_click,
         }
-        .render()
+        .render(cx)
     }
 }
 
@@ -440,12 +495,12 @@ impl Panel<'_> {
         (self.on_click)(button, op)
     }
 
-    fn render(&self) -> Div {
+    fn render(&self, cx: &Context<Iarsee>) -> Div {
         let t = &self.ui.ws.theme;
         let studio = &self.ui.app_studio;
         let back = || self.button("Back", 0, Op::Back);
         let body = match &studio.pane {
-            Pane::Canvas => self.canvas(),
+            Pane::Canvas => self.canvas(cx),
             Pane::Review(review) => self.review(review),
             Pane::Form(field) => self.form(*field),
             Pane::License => col().gap_2()
@@ -456,6 +511,11 @@ impl Panel<'_> {
             Pane::Inspect => {
                 let mut pane = col().gap_2().child(back());
                 if let Ok(p) = studio.project() {
+                    let report = studio.slot.and_then(|index|studio.snapshots.get(index))
+                        .map_or_else(||iarsee_studio::review::inspect(p),|saved|iarsee_studio::review::compare(&saved.project,p));
+                    if let Ok(text)=report {
+                        pane=pane.child(Label::new(text).selectable(true));
+                    }
                     pane = pane.child(self.ui.panel_note("Plain text includes all labels and unverified source claims. Clipboard history may keep a copy."))
                         .child(tools().child(self.button("Export JSON to clipboard", 0, Op::Export)))
                         .child(self.source(p));
@@ -646,7 +706,7 @@ impl Panel<'_> {
         )
     }
 
-    fn canvas(&self) -> Div {
+    fn canvas(&self, cx: &Context<Iarsee>) -> Div {
         let t = &self.ui.ws.theme;
         let studio = &self.ui.app_studio;
         let mut pane = col().gap_2().child(
@@ -706,6 +766,8 @@ impl Panel<'_> {
             footer = footer.child(self.button("Review CC0 offer", 0, Op::License));
         }
         pane.child(footer).child(self.ui.panel_note("Remix requires CC0-1.0 throughout the source history. Sessions stop after 100 actions."))
+            .when(editing, |view|view.child(self.ui.project_source_panel(cx)))
+            .child(self.ui.simulation_panel(p,cx))
     }
 
     fn preview(&self, p: &Project, editing: bool, session: Option<&Session>) -> Div {
@@ -811,7 +873,7 @@ impl Panel<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Document, Intent, Review, bundled_project, decode, export};
 
     #[test]
     fn opening_a_snapshot_never_authorizes_a_remix() {

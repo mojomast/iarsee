@@ -2,7 +2,9 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+pub mod review;
 pub mod simulation;
+pub mod source_edit;
 
 #[cfg(test)]
 mod tests;
@@ -211,13 +213,38 @@ pub fn new_identity() -> Result<String, String> {
     Ok(id)
 }
 
-/// Each editing session creates a new project and preserves all source claims.
+/// Each remix creates a new project and preserves all source claims.
 pub struct Editor {
     project: Project,
     undo: VecDeque<Project>,
     redo: Vec<Project>,
 }
 impl Editor {
+    /// Resume only an authenticated, owner-bound local editor snapshot.
+    /// The host must keep untrusted imports on the reviewed remix path.
+    pub fn resume_local(project: Project) -> Result<Self, String> {
+        export(&project)?;
+        if project.parent.is_none()
+            || !project
+                .lineage
+                .last()
+                .is_some_and(|a| a.source == "local remix")
+            || project
+                .lineage
+                .iter()
+                .rev()
+                .skip(1)
+                .any(|a| a.license != "CC0-1.0")
+        {
+            return Err("Expected a saved local remix".into());
+        }
+        Ok(Self {
+            project,
+            undo: VecDeque::new(),
+            redo: Vec::new(),
+        })
+    }
+
     pub fn remix(
         source: &Project,
         author: &str,

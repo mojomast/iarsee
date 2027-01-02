@@ -3868,6 +3868,7 @@ dependencies = [
  "iarsee-private-store",
  "iarsee-room-core",
  "iarsee-sdk",
+ "iarsee-studio",
  "iarsee-workspaces",
  "image",
  "libc",
@@ -3884,6 +3885,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tailcat-rust",
+ "tempfile",
  "tokio",
  "tokio-rustls",
  "toml 0.9.12+spec-1.1.0",
@@ -3962,6 +3964,15 @@ dependencies = [
 name = "iarsee-sdk"
 version = "0.1.0"
 dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "iarsee-studio"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.3.4",
  "serde",
  "serde_json",
 ]

@@ -60,6 +60,16 @@ impl Manager {
         }
     }
 
+    pub(super) fn selected_launcher_mut(&mut self) -> Option<&mut Launcher> {
+        if self.reviewing() {
+            return None;
+        }
+        match self.selected {
+            Selection::Local(i) => Some(&mut self.copies[i].launcher),
+            Selection::Preset(_) => None,
+        }
+    }
+
     pub(super) fn selected_template(&self) -> Template {
         match self.selected {
             Selection::Preset(preset) => preset.template(),
@@ -69,6 +79,11 @@ impl Manager {
 
     fn add(&mut self, source: &'static str, launcher: Launcher) -> Feedback {
         let index = self.copies.len();
+        if index >= 16 {
+            return Err(
+                "This launch already has 16 local workspaces. Export the templates you want to keep.",
+            );
+        }
         self.copies.push(Local {
             source,
             original: launcher.manifest().template(),
@@ -91,6 +106,15 @@ impl Manager {
             source,
             result.map_err(|_| "Could not create a fresh workspace.")?,
         )
+    }
+
+    pub(super) fn reviewing(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    pub(super) fn review_file(&mut self, template: Template) {
+        self.pending = Some(template);
+        self.feedback = Ok("");
     }
 
     fn review_json(&mut self, bytes: &[u8]) -> Feedback {
@@ -439,7 +463,7 @@ impl Iarsee {
         }
         if let Some(template) = &manager.pending {
             return panel
-                .child(tag("REVIEW CLIPBOARD TEMPLATE", t.accent))
+                .child(tag("REVIEW WORKSPACE TEMPLATE", t.accent))
                 .child(self.workspace_preview(template.shared(), false, cx))
                 .child(self.panel_note("Apply creates a new local copy with empty app data and pending decisions. Existing copies stay intact."))
                 .child(row().gap_2().flex_wrap()
@@ -494,7 +518,9 @@ impl Iarsee {
         if let Some(launcher) = manager.selected_launcher()
             && launcher.entries().any(|entry| entry.review.is_some())
         {
-            panel = panel.child(self.workspace_decisions(launcher, cx));
+            panel = panel
+                .child(self.workspace_decisions(launcher, cx))
+                .child(self.workspace_apps_panel(cx));
         }
         panel.child(tag("TEMPLATE JSON", t.muted))
             .child(self.panel_note("Only suggestions and permission requests are exported. Clipboard history may keep a copy."))
@@ -512,7 +538,10 @@ impl Iarsee {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        AppReview, Application, BundledTemplate, Manager, Panel, Permission, Selection,
+        SuggestedTheme, Template, Widget,
+    };
     use iarsee_workspaces::{MAX_TEMPLATE_BYTES, PermissionRequest};
 
     fn reviews(manager: &Manager) -> Vec<AppReview> {

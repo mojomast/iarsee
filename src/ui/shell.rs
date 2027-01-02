@@ -700,6 +700,15 @@ impl Render for Iarsee {
             .on_action(cx.listener(|this, _: &menu_actions::ScriptStudio, w, cx| {
                 this.act(Choice::Open(Overlay::Studio), w, cx);
             }))
+            .on_action(cx.listener(|this, _: &menu_actions::AppStudio, w, cx| {
+                this.act(Choice::Open(Overlay::AppStudio), w, cx);
+            }))
+            .on_action(cx.listener(|this, _: &menu_actions::Workspaces, w, cx| {
+                this.act(Choice::Open(Overlay::Workspaces), w, cx);
+            }))
+            .on_action(cx.listener(|this, _: &menu_actions::Pixels, w, cx| {
+                this.act(Choice::Open(Overlay::Pixels), w, cx);
+            }))
             .on_action(cx.listener(|this, _: &menu_actions::About, w, cx| {
                 this.act(Choice::Open(Overlay::About), w, cx);
             }))
@@ -866,7 +875,7 @@ impl Render for Iarsee {
                         .child(if self.overlay == Some(Overlay::About) {
                             self.about(cx).into_any_element()
                         } else {
-                            self.dialog(window.viewport_size().height, cx)
+                            self.dialog(window, cx)
                         }),
                 );
             app = if cx.reduce_motion() || duration.is_zero() {

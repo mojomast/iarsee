@@ -58,7 +58,7 @@ impl Source {
                     state.set_value(draft.text.clone(), window, cx);
                 });
                 source.notice = "Edit rejected. Source must fit in 32 KiB.";
-            } else if draft.text != &value[..] {
+            } else if draft.text != value[..] {
                 draft.text = value.to_string();
                 source.notice = "";
             }
@@ -86,7 +86,7 @@ impl Source {
                         state.set_value(previous.clone(), window, cx);
                     });
                     source.notice = "Find and replace fields allow 160 bytes each.";
-                } else if *previous != &value[..] {
+                } else if *previous != value[..] {
                     *previous = value.to_string();
                     source.notice = "";
                 }

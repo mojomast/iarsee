@@ -132,6 +132,16 @@ pub(super) struct Editor {
     focus: Option<FocusHandle>,
 }
 
+impl Editor {
+    pub(super) fn pixels(&self) -> Bitmap {
+        self.drawing.pixels
+    }
+    pub(super) fn load(&mut self, pixels: Bitmap) {
+        self.drawing.confirming = false;
+        self.drawing.replace(pixels);
+    }
+}
+
 impl Iarsee {
     pub(super) fn sprite_editor_panel(
         &mut self,
@@ -319,7 +329,7 @@ impl Iarsee {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{BLANK, Drawing, Edit, HISTORY, PixelBoard, SIDE};
 
     #[test]
     fn erase_preserves_brush_and_invalid_input_cannot_change_pixels() {

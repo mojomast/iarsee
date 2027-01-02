@@ -211,10 +211,8 @@ impl Apps {
             }
             (Surface::PixelBoard(board), Editor::Board { pixels, brush }) => match *control {
                 Control::Brush(color) if color < PixelBoard::PALETTE_SIZE => *brush = color,
-                Control::Paint(x, y) => {
-                    if board.paint(x, y, *brush).is_some() {
-                        pixels[y][x] = *brush;
-                    }
+                Control::Paint(x, y) if board.paint(x, y, *brush).is_some() => {
+                    pixels[y][x] = *brush;
                 }
                 _ => {}
             },
@@ -399,30 +397,37 @@ impl Iarsee {
             .flex_none()
             .gap_1()
             .child(tag("Palette", t.text))
-            .children(COLORS.chunks_exact(4).enumerate().map(|(y, colors)| {
-                row()
-                    .gap_1()
-                    .children(colors.iter().enumerate().map(|(x, &color)| {
-                        let i = y * 4 + x;
-                        self.workspace_app_control(
-                            target,
-                            ("workspace-brush", i),
-                            Control::Brush(i as u8),
-                            cx,
-                        )
-                        .size(px(21.))
-                        .p(px(2.))
-                        .border_1()
-                        .border_color(rgb(t.border))
-                        .bg(rgb(if usize::from(brush) == i {
-                            t.accent
-                        } else {
-                            t.bg
-                        }))
-                        .hover(move |s| s.border_color(rgb(hover)))
-                        .child(div().size_full().bg(rgb(color)))
-                    }))
-            }));
+            .children(
+                COLORS
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .enumerate()
+                    .map(|(y, colors)| {
+                        row()
+                            .gap_1()
+                            .children(colors.iter().enumerate().map(|(x, &color)| {
+                                let i = y * 4 + x;
+                                self.workspace_app_control(
+                                    target,
+                                    ("workspace-brush", i),
+                                    Control::Brush(i as u8),
+                                    cx,
+                                )
+                                .size(px(21.))
+                                .p(px(2.))
+                                .border_1()
+                                .border_color(rgb(t.border))
+                                .bg(rgb(if usize::from(brush) == i {
+                                    t.accent
+                                } else {
+                                    t.bg
+                                }))
+                                .hover(move |s| s.border_color(rgb(hover)))
+                                .child(div().size_full().bg(rgb(color)))
+                            }))
+                    }),
+            );
         let grid = col()
             .flex_none()
             .gap(px(1.))
@@ -463,7 +468,7 @@ impl Iarsee {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{AppReview, Application, Checklist, Item, Launcher, Surface, Target, add_item};
     use iarsee_workspaces::{BundledTemplate, Template, Theme as SuggestedTheme};
 
     #[test]

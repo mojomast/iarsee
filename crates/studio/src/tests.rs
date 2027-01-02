@@ -1,6 +1,21 @@
 use crate::*;
 
 #[test]
+fn resume_local_preserves_the_draft_identity_and_drops_history() {
+    let starter = bundled_project();
+    assert!(Editor::resume_local(starter.clone()).is_err());
+    let mut draft = Editor::reviewed_remix(&starter, "Test", |_| Ok(true)).unwrap();
+    draft.set_poll_title("poll", "Where next?").unwrap();
+    let mut copy =
+        Editor::resume_local(decode(&export(draft.project()).unwrap()).unwrap()).unwrap();
+    assert_eq!(draft.project(), copy.project());
+    assert!(copy.undo().is_err());
+    copy.set_poll_title("poll", "Changed").unwrap();
+    copy.undo().unwrap();
+    assert_eq!(draft.project(), copy.project());
+}
+
+#[test]
 fn remix_preserves_origin_and_preview_is_isolated() {
     let source = bundled_project();
     assert!(Editor::remix(&source, "Me", "wrong", "CC0-1.0").is_err());

@@ -59,6 +59,17 @@ impl Iarsee {
             ("Join a channel", "/join /j", Overlay::Join),
             ("Channel browser", "/list directory", Overlay::Directory),
             ("Script Studio", "/studio debugger editor", Overlay::Studio),
+            (
+                "App Studio",
+                "/appstudio local remix poll builder",
+                Overlay::AppStudio,
+            ),
+            (
+                "Workspace Manager",
+                "/workspaces template friends creative",
+                Overlay::Workspaces,
+            ),
+            ("Sprite Editor", "/pixels draw pixel art", Overlay::Pixels),
             ("Friends", "/friends presence", Overlay::Friends),
             (
                 "Desktop & colors",
@@ -266,8 +277,8 @@ impl Iarsee {
         true
     }
 
-    pub(super) fn dialog(&self, height: Pixels, cx: &Context<Self>) -> AnyElement {
-        let t = &self.ws.theme;
+    pub(super) fn dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let height = window.viewport_size().height;
         let available = (height - px(self.metric(34., 39.) + 24.)).min(px(720.));
         let (mark, title, subtitle, content, footer) =
             if let Some((scope, lines)) = &self.ws.results {
@@ -283,15 +294,22 @@ impl Iarsee {
                 let Some(panel) = self.overlay else {
                     return div().into_any_element();
                 };
-                self.panel_content(panel, cx)
+                self.panel_content(panel, window, cx)
             };
 
+        let t = &self.ws.theme;
         col()
             .w(px(
                 if matches!(
                     self.overlay,
                     Some(
-                        Overlay::Studio | Overlay::Directory | Overlay::Desktop | Overlay::Avatars
+                        Overlay::Studio
+                            | Overlay::Directory
+                            | Overlay::Desktop
+                            | Overlay::Avatars
+                            | Overlay::AppStudio
+                            | Overlay::Workspaces
+                            | Overlay::Pixels
                     )
                 ) {
                     670.
@@ -410,9 +428,10 @@ impl Iarsee {
     }
 
     fn panel_content(
-        &self,
+        &mut self,
         panel: Overlay,
-        cx: &Context<Self>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> (Glyph, &'static str, String, AnyElement, AnyElement) {
         let buffer = &self.ws.buffer(self.ws.active).name;
         match panel {
@@ -437,7 +456,22 @@ impl Iarsee {
             Overlay::Studio => (
                 Glyph::SquareTerminal,"Script Studio", format!("{}  /  Local routines and debugger",buffer),
                 self.studio_panel(cx).into_any_element(),
-                self.panel_note("Incoming chat is never executed.").into_any_element()
+                self.panel_action("App Studio",Choice::Open(Overlay::AppStudio),false,cx).into_any_element()
+            ),
+            Overlay::AppStudio => (
+                Glyph::Puzzle,"App Studio","Local projects and synthetic participants".into(),
+                self.creator_panel(panel,window,cx).into_any_element(),
+                self.file_footer(cx).into_any_element()
+            ),
+            Overlay::Workspaces => (
+                Glyph::LayoutGrid,"Workspace Manager","Local copies · Nothing is shared with rooms".into(),
+                self.creator_panel(panel,window,cx).into_any_element(),
+                self.file_footer(cx).into_any_element()
+            ),
+            Overlay::Pixels => (
+                Glyph::Palette,"Sprite Editor","Creative Studio · Local 16 × 16 canvas".into(),
+                self.creator_panel(panel,window,cx).into_any_element(),
+                self.file_footer(cx).into_any_element()
             ),
             Overlay::Friends => (
                 Glyph::Users,"Friends","Presence in shared conversations".into(),

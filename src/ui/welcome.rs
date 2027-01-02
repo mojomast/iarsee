@@ -20,6 +20,9 @@ enum Start {
     Irc,
     Lab,
     Devices,
+    Studio,
+    Workspaces,
+    Pixels,
     Return,
     Review,
 }
@@ -29,9 +32,11 @@ enum Start {
 fn options(status: Option<&str>) -> &'static [Start] {
     use Start::*;
     match status {
-        None => &[Host, Join, Irc, Lab, Devices],
-        Some("Disconnected" | "Unread · Disconnected") => &[Review, Irc, Lab],
-        Some(_) => &[Return, Irc, Lab],
+        None => &[Host, Join, Irc, Lab, Studio, Workspaces, Pixels, Devices],
+        Some("Disconnected" | "Unread · Disconnected") => {
+            &[Review, Irc, Lab, Studio, Workspaces, Pixels]
+        }
+        Some(_) => &[Return, Irc, Lab, Studio, Workspaces, Pixels],
     }
 }
 
@@ -42,6 +47,9 @@ impl Start {
             Self::Join => Choice::Room(rooms::Action::Join),
             Self::Irc => Choice::Open(Overlay::Connect),
             Self::Lab => Choice::Run("/demo".into()),
+            Self::Studio => Choice::Open(Overlay::AppStudio),
+            Self::Workspaces => Choice::Open(Overlay::Workspaces),
+            Self::Pixels => Choice::Open(Overlay::Pixels),
             Self::Devices | Self::Return | Self::Review => Choice::Room(rooms::Action::Home),
         }
     }
@@ -64,6 +72,15 @@ impl Start {
                 "Explore the Lab",
                 "Try chat and apps offline with sample conversations.",
             ),
+            Self::Studio => (
+                "App Studio",
+                "Build a poll and test it with simulated participants.",
+            ),
+            Self::Workspaces => (
+                "Workspace Manager",
+                "Customize a starting layout and review shared templates.",
+            ),
+            Self::Pixels => ("Sprite Editor", "Draw on a local 16 × 16 canvas."),
             Self::Return => (
                 "Return to room",
                 "Read chat or manage app sharing. Leave this room before starting another.",
@@ -242,7 +259,17 @@ mod tests {
             ("Disconnected", Start::Review),
         ] {
             let entries = options(Some(status));
-            assert_eq!(entries, &[first, Start::Irc, Start::Lab]);
+            assert_eq!(
+                entries,
+                &[
+                    first,
+                    Start::Irc,
+                    Start::Lab,
+                    Start::Studio,
+                    Start::Workspaces,
+                    Start::Pixels
+                ]
+            );
             assert_eq!(options(Some(&format!("Unread · {status}"))), entries);
             assert!(matches!(first.action(), Choice::Room(rooms::Action::Home)));
         }
