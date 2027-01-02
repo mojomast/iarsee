@@ -86,13 +86,23 @@ fn friends_has_host_chat_members_and_a_separately_reviewed_list() {
 
 #[test]
 fn imports_and_duplicates_start_clean_with_independent_decisions() {
-    let mut shared = BundledTemplate::CreativeStudio.template().shared().clone();
+    let mut local = studio();
+    local.place(LIST, Placement::Detached(WINDOW)).unwrap();
+    let personal = local.entries().collect::<Vec<_>>();
+
+    // Publish a different docking order while keeping the sender's detached list.
+    let channels = Panel::Widget(Widget::ChannelList);
+    let mut shared = local.manifest().shared().clone();
+    shared.layout.primary = vec![LIST, Panel::Chat];
+    shared.layout.secondary = vec![BOARD, channels];
     shared.permission_requests.push(PermissionRequest {
         application: Application::Checklist,
         permission: Permission::EditSharedContent,
     });
-    let bytes = Template::new(shared).unwrap().export_json().unwrap();
-    let mut local = Launcher::import_json(&bytes).unwrap();
+    let published = Template::new(shared).unwrap();
+    local.update_shared(&published).unwrap();
+    assert_eq!(local.manifest().revision().get(), 2);
+    assert_eq!(local.entries().collect::<Vec<_>>(), personal);
     local
         .review(Application::Checklist, AppReview::Enabled)
         .unwrap();
@@ -105,18 +115,27 @@ fn imports_and_duplicates_start_clean_with_independent_decisions() {
         .unwrap();
     list(&mut local).set_item(0, "private label", true).unwrap();
     local.preferences_mut().compact = true;
-    local.place(LIST, Placement::Detached(WINDOW)).unwrap();
-    assert_eq!(local.export_json().unwrap(), bytes);
-    let duplicate = local.duplicate().unwrap();
-    let imported = Launcher::import_json(&bytes).unwrap();
+    let bytes = local.export_json().unwrap();
+    assert_eq!(bytes, published.export_json().unwrap());
+    let mut duplicate = local.duplicate().unwrap();
+    let mut imported = Launcher::import_json(&bytes).unwrap();
     assert_ne!(duplicate.manifest().id(), imported.manifest().id());
-    for mut clean in [duplicate, imported] {
+    for clean in [&mut duplicate, &mut imported] {
         assert_ne!(clean.manifest().id(), local.manifest().id());
         assert_eq!(clean.manifest().revision().get(), 1);
         assert_eq!(clean.preferences(), &PersonalPreferences::default());
-        assert!(clean
-            .entries()
-            .all(|e| !matches!(e.placement, Placement::Detached(_))));
+        assert_eq!(
+            clean
+                .entries()
+                .map(|e| (e.panel, e.placement, e.review))
+                .collect::<Vec<_>>(),
+            [
+                (LIST, Placement::Primary(0), Some(AppReview::Pending)),
+                (Panel::Chat, Placement::Primary(1), None),
+                (BOARD, Placement::Secondary(0), Some(AppReview::Pending)),
+                (channels, Placement::Secondary(1), None),
+            ]
+        );
         for panel in [LIST, BOARD] {
             assert!(matches!(
                 clean.launch(panel),
@@ -126,8 +145,23 @@ fn imports_and_duplicates_start_clean_with_independent_decisions() {
         clean
             .review(Application::Checklist, AppReview::Enabled)
             .unwrap();
-        assert_eq!(list(&mut clean).item(0), None);
+        assert_eq!(list(clean).item(0), None);
         assert_eq!(clean.export_json().unwrap(), bytes);
+    }
+    imported.place(LIST, Placement::Secondary(0)).unwrap();
+    imported
+        .review(Application::Checklist, AppReview::Declined)
+        .unwrap();
+    assert!(matches!(imported.launch(LIST), Err(LaunchError::Declined)));
+    assert_eq!(imported.export_json().unwrap(), bytes);
+    assert_eq!(list(&mut duplicate).item(0), None);
+    for (instance, expected) in [
+        (&local, Placement::Detached(WINDOW)),
+        (&duplicate, Placement::Primary(0)),
+        (&imported, Placement::Secondary(0)),
+    ] {
+        let entry = instance.entries().find(|e| e.panel == LIST).unwrap();
+        assert_eq!(entry.placement, expected);
     }
     assert!(matches!(local.launch(BOARD), Err(LaunchError::Declined)));
     assert_eq!(list(&mut local).item(0), Some(("private label", true)));
