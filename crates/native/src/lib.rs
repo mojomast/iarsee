@@ -103,6 +103,7 @@ struct Session {
     checklist: apps::ChecklistSlots,
     displayed: [Option<[u8; 16]>; 2],
     studio: Option<([u8; 16], studio::Phase)>,
+    checkpoint: Arc<OnceLock<studio::Recovery>>,
     retired: Option<[u8; 16]>,
     next: u64,
     connected: bool,
@@ -136,6 +137,7 @@ enum Start {
 }
 
 struct Setup {
+    checkpoint: Arc<OnceLock<studio::Recovery>>,
     device: Device,
     remote: [u8; 32],
     start: Start,
@@ -284,7 +286,9 @@ impl Service {
         let (tx, events) = mpsc::channel(128);
         let gate = Gate::default();
         let worker_gate = gate.clone();
+        let checkpoint = Arc::new(OnceLock::new());
         let setup = Setup {
+            checkpoint: checkpoint.clone(),
             device,
             remote,
             start,
@@ -299,6 +303,7 @@ impl Service {
             }
         });
         self.session = Some(Session {
+            checkpoint,
             task,
             events,
             writing,
@@ -353,7 +358,8 @@ impl Service {
                 iarsee_studio::export(project)?;
                 studio::check_size(project)?;
             }
-            (Request::Approve, Some((_, Phase::Review)))
+            (Request::Approve, Some((_, Phase::Review | Phase::Recovery)))
+            | (Request::Sync, Some((_, Phase::Sync)))
             | (Request::Edit(_), Some((_, Phase::Active))) => {}
             (Request::Stop, Some((id, _))) => {
                 let permit = s.controls.try_reserve().map_err(|_| BUSY)?;
@@ -434,6 +440,13 @@ impl Service {
             Event::Ended(ref reason) => {
                 if s.connected && *reason == EndReason::Interrupted {
                     self.interrupted = s.binding.get().copied().and_then(Interrupted::new);
+                    if let Some(prior) = &mut self.interrupted
+                        && let Some(saved) = s.checkpoint.get()
+                        && Some(saved.instance) != s.retired
+                        && s.studio == Some((saved.instance, studio::Phase::Active))
+                    {
+                        prior.studio = Some(s.checkpoint.clone());
+                    }
                 } else if let Some(prior) = &mut self.interrupted {
                     prior.finish(false);
                 }
@@ -487,6 +500,7 @@ async fn handshake(
     binding: &OnceLock<SessionBinding>,
 ) -> Result<(iarsee_direct::Channel, Room, Apps), EndReason> {
     let Setup {
+        checkpoint,
         device,
         remote,
         start,
@@ -542,10 +556,23 @@ async fn handshake(
             peer_pin: remote,
         })
         .map_err(|_| EndReason::Protocol)?;
+    let mut apps = Apps::new(id, local_pin, remote, creator, gate);
+    apps.studio.checkpoint_on_drop(checkpoint);
+    if let Some(prior) = retry
+        .as_ref()
+        .and_then(|a| a.studio.as_ref())
+        .and_then(|s| s.get())
+    {
+        apps.studio
+            .restore(prior)
+            .map_err(|_| EndReason::Protocol)?;
+    }
     events
         .try_send(Event::Connected(name.to_owned()))
         .map_err(|_| EndReason::Limit)?;
-    let apps = Apps::new(id, local_pin, remote, creator, gate);
+    if apps.studio.snapshot().is_some() {
+        publish_studio(&apps.studio, events)?;
+    }
     Ok((channel, room, apps))
 }
 

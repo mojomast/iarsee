@@ -108,6 +108,11 @@ impl Live {
         self.session.view()
     }
 
+    /// Private, ordered actor history. Hosts must authorize retransmission separately.
+    pub fn history(&self, actor: usize) -> Option<&[Edit]> {
+        self.accepted.get(actor).map(Vec::as_slice)
+    }
+
     /// Last accepted sequence for each actor, or zero before their first edit.
     pub fn progress(&self) -> [u64; 2] {
         self.accepted.each_ref().map(|history| history.len() as u64)

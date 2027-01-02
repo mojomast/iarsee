@@ -6,6 +6,7 @@ use iarsee_studio::{Control, Project, View, live::Edit};
 pub(in crate::ui) enum StudioAction {
     Share(Project),
     Approve,
+    Sync,
     Stop,
     Edit(Edit),
     Inspect,
@@ -81,11 +82,15 @@ impl Iarsee {
             }
             StudioAction::Share(project) => Request::Share(project),
             StudioAction::Approve => Request::Approve,
+            StudioAction::Sync => Request::Sync,
             StudioAction::Edit(edit) => Request::Edit(edit),
             StudioAction::Stop => Request::Stop,
         };
         let stop = matches!(request, Request::Stop);
-        let decision = matches!(request, Request::Share(_) | Request::Approve);
+        let decision = matches!(
+            request,
+            Request::Share(_) | Request::Approve | Request::Sync
+        );
         if self.rooms.studio_pending && !stop {
             return;
         }
@@ -149,6 +154,26 @@ impl Iarsee {
         };
 
         let (title, stop, access) = match snapshot.phase {
+            Phase::Recovery => (
+                "STUDIO · REVIEW RECOVERY",
+                "Discard recovery",
+                "Review this interrupted project. Renewing allows both devices to view and edit this new instance. Each device must then explicitly sync its earlier edits.",
+            ),
+            Phase::Waiting => (
+                "STUDIO · WAITING FOR APPROVAL",
+                "Cancel recovery",
+                "No edits sent yet. If your peer has no recovery copy, cancel and share a fresh project.",
+            ),
+            Phase::Sync => (
+                "STUDIO · READY TO SYNC",
+                "Cancel recovery",
+                "Both approved. Sync sends your full earlier edit history, including changed votes and unconfirmed edits, to this peer. Both devices must sync to continue.",
+            ),
+            Phase::Receiving => (
+                "STUDIO · WAITING FOR SYNC",
+                "Cancel recovery",
+                "Your history was sent. Waiting for the other device to sync.",
+            ),
             Phase::Offered => (
                 "LIVE STUDIO · OFFER SENT",
                 "Withdraw offer",
@@ -193,13 +218,32 @@ impl Iarsee {
                     })
             })
             .child(self.studio_definition(&snapshot.project, view, cx));
-        if matches!(snapshot.phase, Phase::Offered) {
+        if matches!(
+            snapshot.phase,
+            Phase::Offered | Phase::Waiting | Phase::Receiving
+        ) {
             return panel;
         }
         panel.child(
             row()
                 .flex_wrap()
                 .gap_1()
+                .when(snapshot.phase == Phase::Recovery, |r| {
+                    r.child(self.studio_button(
+                        ("Renew sharing", 0),
+                        true,
+                        || StudioAction::Approve,
+                        cx,
+                    ))
+                })
+                .when(snapshot.phase == Phase::Sync, |r| {
+                    r.child(self.studio_button(
+                        ("Sync my earlier edits", 0),
+                        true,
+                        || StudioAction::Sync,
+                        cx,
+                    ))
+                })
                 .when(matches!(snapshot.phase, Phase::Review), |actions| {
                     actions.child(self.studio_button(
                         ("Approve sharing", 0),
@@ -242,6 +286,7 @@ impl Iarsee {
             Some(Phase::Offered) => "room-studio-offer",
             Some(Phase::Review) => "room-studio-review",
             Some(Phase::Active) => "room-studio-live",
+            Some(_) => "room-studio-recovery",
         };
         let definition = col()
             .id(scroll)

@@ -282,6 +282,7 @@ impl Iarsee {
                         Some(iarsee_native::studio::Phase::Review) => "Studio · Review offer",
                         Some(iarsee_native::studio::Phase::Active) => "Studio · Live",
                         Some(iarsee_native::studio::Phase::Offered) => "Studio · Waiting",
+                        Some(_) => "Studio · Recovery",
                         None => "Live Studio",
                     }, Action::LiveStudio, rooms.studio_open))
                     .child(button(if rooms.suggestion.is_some() { "Workspace · Review" } else { "Workspace" }, Action::WorkspaceOptions, rooms.workspace_open)))

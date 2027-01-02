@@ -1,4 +1,5 @@
-//! Manual re-pairing retains only the prior binding and bounded attempt state.
+//! Manual re-pairing retains the prior binding, attempt budget and at most
+//! one inactive Studio history. A retry never restores grants.
 //! Neither review nor observing an interruption starts a worker.
 use super::{
     EndReason, Pairing, Service, SessionBinding, Start, display_invite, display_pin,
@@ -25,6 +26,7 @@ const WRONG_PAIR: &str = "Use the same two devices as the interrupted room.";
 const REUSED: &str = "Request a fresh invitation for each retry.";
 
 pub(super) struct Interrupted {
+    pub(super) studio: Option<std::sync::Arc<std::sync::OnceLock<super::studio::Recovery>>>,
     binding: SessionBinding,
     // Direct's policy is directional: it governs dials to the original peer.
     // Hosts bind a new listener and generate their own invitation each time.
@@ -45,6 +47,7 @@ impl Interrupted {
         )
         .ok()?;
         Some(Self {
+            studio: None,
             binding,
             guest,
             attempts: 0,
@@ -154,6 +157,7 @@ impl Service {
         }
         prior.attempts += 1;
         Ok(Attempt {
+            studio: prior.studio.clone(),
             prior: prior.binding,
             deadline: prior.guest.deadline().into(),
         })
@@ -169,6 +173,7 @@ impl Service {
 }
 
 pub(super) struct Attempt {
+    pub(super) studio: Option<std::sync::Arc<std::sync::OnceLock<super::studio::Recovery>>>,
     prior: SessionBinding,
     pub(super) deadline: Instant,
 }
