@@ -5,6 +5,20 @@ use super::*;
 use crate::plugins::packages::{self, CatalogEntry, MAPLE_KEY, marketplace};
 use std::{path::PathBuf, sync::Arc};
 
+// A refreshed snapshot or a reopened review can reuse the very same index.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Selection {
+    revision: u64,
+    index: Option<usize>,
+}
+
+impl Selection {
+    fn replace(&mut self, index: Option<usize>) {
+        self.revision = self.revision.wrapping_add(1);
+        self.index = index;
+    }
+}
+
 pub(super) struct Catalog {
     folder: Entity<InputState>,
     query: Entity<InputState>,
@@ -15,7 +29,7 @@ pub(super) struct Catalog {
     online: bool,
     screenshot: Option<(Arc<RenderImage>, u32, u32)>,
     errors: Vec<String>,
-    selected: Option<usize>,
+    selection: Selection,
     status: String,
     busy: bool,
 }
@@ -36,8 +50,9 @@ impl Catalog {
         let query = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Name, ID, runtime, permission or fingerprint")
         });
-        cx.subscribe(&query, |_, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
+        cx.subscribe(&query, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) && !this.catalog.online {
+                this.catalog.selection.replace(None);
                 cx.notify();
             }
         })
@@ -55,7 +70,7 @@ impl Catalog {
             online: false,
             screenshot: None,
             errors: Vec::new(),
-            selected: None,
+            selection: Selection::default(),
             status: "Enter a local catalog folder and select Refresh.".into(),
             busy: false,
         }
@@ -63,21 +78,37 @@ impl Catalog {
 
     fn selected_online(&self) -> Option<&marketplace::Entry> {
         self.online
-            .then_some(self.selected)
+            .then_some(self.selection.index)
             .flatten()
             .and_then(|index| self.online_entries.get(index))
     }
 
-    fn selected_details(&self) -> Option<&CatalogEntry> {
+    fn visible_entry(&self, index: usize, cx: &Context<Iarsee>) -> Option<&CatalogEntry> {
         if self.online {
-            self.selected_online().map(|entry| &entry.details)
+            self.online_entries.get(index).map(|entry| &entry.details)
         } else {
-            self.entries.get(self.selected?)
+            search::visible_entry(
+                &self.entries,
+                index,
+                &self.query.read(cx).value(),
+                self.category,
+            )
         }
+    }
+
+    fn selected_details(&self, cx: &Context<Iarsee>) -> Option<&CatalogEntry> {
+        self.visible_entry(self.selection.index?, cx)
     }
 }
 
 impl Iarsee {
+    fn catalog_action_current(&self, rendered: Selection) -> bool {
+        self.overlay == Some(Overlay::Catalog)
+            && self.ws.results.is_none()
+            && !self.catalog.busy
+            && self.catalog.selection == rendered
+    }
+
     fn catalog_note(&self, text: impl Into<SharedString>) -> Div {
         div()
             .text_size(px(12.))
@@ -98,6 +129,8 @@ impl Iarsee {
     }
 
     pub(super) fn open_catalog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Retain the displayed review, but retire callbacks from the closed panel.
+        self.catalog.selection.replace(self.catalog.selection.index);
         if !self.catalog.online && !self.catalog.folder.read(cx).value().trim().is_empty() {
             self.refresh_catalog(window, cx);
         }
@@ -109,7 +142,8 @@ impl Iarsee {
         }
         self.catalog.online = false;
         let folder = self.catalog.folder.read(cx).value().trim().to_owned();
-        self.catalog.selected = None;
+        self.catalog.selection.replace(None);
+        self.catalog.screenshot = None;
         self.catalog.entries.clear();
         self.catalog.errors.clear();
         if folder.is_empty() {
@@ -147,7 +181,7 @@ impl Iarsee {
             return;
         }
         self.catalog.online = true;
-        self.catalog.selected = None;
+        self.catalog.selection.replace(None);
         self.catalog.screenshot = None;
         self.catalog.online_entries.clear();
         self.catalog.errors.clear();
@@ -181,8 +215,13 @@ impl Iarsee {
         .detach();
     }
 
-    fn preview_marketplace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.catalog.busy {
+    fn preview_marketplace(
+        &mut self,
+        rendered: Selection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.catalog_action_current(rendered) {
             return;
         }
         let Some(entry) = self.catalog.selected_online().cloned() else {
@@ -216,15 +255,20 @@ impl Iarsee {
         .detach();
     }
 
-    fn install_catalog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.catalog.busy {
+    fn install_catalog(
+        &mut self,
+        rendered: Selection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.catalog_action_current(rendered) {
             return;
         }
         let online = self.catalog.selected_online().cloned();
         if online.as_ref().is_some_and(|entry| !entry.can_install) {
             return;
         }
-        let Some(entry) = self.catalog.selected_details().cloned() else {
+        let Some(entry) = self.catalog.selected_details(cx).cloned() else {
             return;
         };
         let key = if let Some(key) = online.as_ref().and_then(|entry| entry.trusted_key.clone()) {
@@ -266,7 +310,7 @@ impl Iarsee {
                 this.catalog.busy = false;
                 this.docked = None;
                 this.ws.plugins.command("reload");
-                this.catalog.selected = None;
+                this.catalog.selection.replace(None);
                 this.catalog.screenshot = None;
                 this.catalog.entries.clear();
                 this.catalog.online_entries.clear();
@@ -295,8 +339,9 @@ impl Iarsee {
                 .hover(move |s| s.border_color(rgb(t.accent)))
                 .child(label)
         };
+        let rendered = self.catalog.selection;
         let online = self.catalog.selected_online();
-        if let Some(entry) = self.catalog.selected_details() {
+        if let Some(entry) = self.catalog.selected_details(cx) {
             let sample = entry.id == "maple" && entry.publisher == MAPLE_KEY;
             let pinned = online.is_some_and(|entry| entry.trusted_key.is_some()) && !sample;
             let can_install = online.is_none_or(|entry| entry.can_install);
@@ -326,9 +371,12 @@ impl Iarsee {
                 .when(!self.catalog.status.is_empty(),|s|s.child(self.catalog_note(self.catalog.status.clone()).text_color(rgb(t.warning))))
                 .child(row().gap_2()
                     .when(!self.catalog.busy, |s| s
-                        .child(button("catalog-back","Back").on_click(cx.listener(|this,_,w,cx| {
+                        .child(button("catalog-back","Back").on_click(cx.listener(move |this,_,w,cx| {
+                            if !this.catalog_action_current(rendered) {
+                                return;
+                            }
                             if this.catalog.online {
-                                this.catalog.selected = None;
+                                this.catalog.selection.replace(None);
                                 this.catalog.screenshot = None;
                                 this.catalog.status = "Select a release to review it.".into();
                                 cx.notify();
@@ -338,11 +386,11 @@ impl Iarsee {
                         })))
                         .when(online.is_some_and(|entry| entry.has_screenshot()) && self.catalog.screenshot.is_none(), |s| {
                             s.child(button("marketplace-screenshot", "Load screenshot")
-                                .on_click(cx.listener(|this, _, w, cx| this.preview_marketplace(w,cx))))
+                                .on_click(cx.listener(move |this, _, w, cx| this.preview_marketplace(rendered,w,cx))))
                         })
                         .when(can_install,|s|s.child(button("catalog-install", if online.is_some() { "Download & install" } else { "Install / update" })
                             .bg(rgb(t.accent)).text_color(rgb(t.bg))
-                            .on_click(cx.listener(|this,_,w,cx|this.install_catalog(w,cx)))))));
+                            .on_click(cx.listener(move |this,_,w,cx|this.install_catalog(rendered,w,cx)))))));
         }
         let mut panel =
             col()
@@ -355,16 +403,28 @@ impl Iarsee {
                             self.catalog_field("Local catalog folder", &self.catalog.folder),
                         ))
                         .child(button("catalog-refresh", "Refresh").mt_4().on_click(
-                            cx.listener(|this, _, window, cx| this.refresh_catalog(window, cx)),
+                            cx.listener(move |this, _, window, cx| {
+                                if this.catalog_action_current(rendered) {
+                                    this.refresh_catalog(window, cx);
+                                }
+                            }),
                         )),
                 ))
                 .child(self.catalog_note("Browse online contacts the official Ritz catalog on raw.githubusercontent.com only when requested."))
                 .when(!self.catalog.busy, |s| s.child(row().gap_2()
                     .when(self.catalog.online, |r| r.child(button("catalog-local", "Local browser").on_click(
-                        cx.listener(|this, _, w, cx| this.refresh_catalog(w, cx)),
+                        cx.listener(move |this, _, w, cx| {
+                            if this.catalog_action_current(rendered) {
+                                this.refresh_catalog(w, cx);
+                            }
+                        }),
                     )))
                     .child(button("catalog-online", if self.catalog.online { "Check releases" } else { "Browse online" }).on_click(
-                        cx.listener(|this, _, w, cx| this.check_marketplace(w, cx)),
+                        cx.listener(move |this, _, w, cx| {
+                            if this.catalog_action_current(rendered) {
+                                this.check_marketplace(w, cx);
+                            }
+                        }),
                     ))))
                 .child(self.catalog_note(self.catalog.status.clone()));
         for error in &self.catalog.errors {
@@ -390,6 +450,10 @@ impl Iarsee {
                             s.bg(rgb(t.accent)).text_color(rgb(t.bg))
                         })
                         .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.catalog.online || this.catalog.selection != rendered {
+                                return;
+                            }
+                            this.catalog.selection.replace(None);
                             this.catalog.category = category;
                             cx.notify();
                         })),
@@ -431,7 +495,10 @@ impl Iarsee {
                     .hover(move |s| s.border_color(rgb(t.accent)))
                     .bg(rgb(t.bg))
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        if this.catalog.busy || this.catalog.online != browsing_online {
+                        if !this.catalog_action_current(rendered)
+                            || this.catalog.online != browsing_online
+                            || this.catalog.visible_entry(index, cx).is_none()
+                        {
                             return;
                         }
                         this.catalog
@@ -439,7 +506,7 @@ impl Iarsee {
                             .update(cx, |s, cx| s.set_value("", window, cx));
                         this.catalog.status.clear();
                         this.catalog.screenshot = None;
-                        this.catalog.selected = Some(index);
+                        this.catalog.selection.replace(Some(index));
                         cx.notify();
                     }))
                     .child(self.icon(Glyph::Puzzle, 20., t.accent))
@@ -456,5 +523,33 @@ impl Iarsee {
         panel.child(self.catalog_note(
             "Use a key from a trusted source. Installing a package never enables it.",
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Selection;
+
+    #[test]
+    fn replacing_the_list_retires_row_callbacks_even_without_a_selection() {
+        let mut current = Selection::default();
+        let rendered = current;
+        current.replace(None);
+        assert_ne!(current, rendered);
+        assert_eq!(current.index, None);
+    }
+
+    #[test]
+    fn old_review_cannot_target_another_entry_or_a_reused_index() {
+        let mut current = Selection::default();
+        current.replace(Some(4));
+        let review = current;
+        current.replace(None);
+        assert_ne!(current, review);
+        current.replace(Some(2));
+        assert_ne!(current, review);
+        current.replace(Some(4));
+        assert_eq!(current.index, review.index);
+        assert_ne!(current, review);
     }
 }

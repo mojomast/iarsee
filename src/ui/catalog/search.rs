@@ -54,14 +54,8 @@ impl Fields<'_> {
     }
 }
 
-/// Original indices in scan order, including distinct entries with the same ID.
-/// Each whitespace-separated term must occur literally in at least one field.
-pub(super) fn local_indices(
-    entries: &[CatalogEntry],
-    query: &str,
-    category: Category,
-) -> Result<Vec<usize>, &'static str> {
-    let fields = entries.iter().map(|entry| Fields {
+fn fields(entry: &CatalogEntry) -> Fields<'_> {
+    Fields {
         text: [
             &entry.id,
             &entry.title,
@@ -71,8 +65,39 @@ pub(super) fn local_indices(
         ],
         runtime: &entry.runtime,
         permissions: &entry.permissions,
-    });
-    filter(fields, query, category)
+    }
+}
+
+/// Original indices in scan order, including distinct entries with the same ID.
+/// Each whitespace-separated term must occur literally in at least one field.
+pub(super) fn local_indices(
+    entries: &[CatalogEntry],
+    query: &str,
+    category: Category,
+) -> Result<Vec<usize>, &'static str> {
+    filter(entries.iter().map(fields), query, category)
+}
+
+/// Recheck the current input at click time, even before a queued change event.
+pub(super) fn visible_entry<'a>(
+    entries: &'a [CatalogEntry],
+    index: usize,
+    query: &str,
+    category: Category,
+) -> Option<&'a CatalogEntry> {
+    let entry = entries.get(index)?;
+    visible(index, fields(entry), query, category).then_some(entry)
+}
+
+fn visible(index: usize, entry: Fields<'_>, query: &str, category: Category) -> bool {
+    index < MAX_ENTRIES && terms(query).is_ok_and(|terms| entry.matches(category, &terms))
+}
+
+fn terms(query: &str) -> Result<Vec<String>, &'static str> {
+    if query.chars().nth(MAX_QUERY_CHARS).is_some() {
+        return Err("Use at most 128 characters for local search.");
+    }
+    Ok(query.split_whitespace().map(str::to_lowercase).collect())
 }
 
 fn filter<'a>(
@@ -80,10 +105,7 @@ fn filter<'a>(
     query: &str,
     category: Category,
 ) -> Result<Vec<usize>, &'static str> {
-    if query.chars().nth(MAX_QUERY_CHARS).is_some() {
-        return Err("Use at most 128 characters for local search.");
-    }
-    let terms: Vec<_> = query.split_whitespace().map(str::to_lowercase).collect();
+    let terms = terms(query)?;
     Ok(entries
         .take(MAX_ENTRIES)
         .enumerate()
@@ -137,6 +159,21 @@ mod tests {
         assert_eq!(search("channel.commands", Category::Native), [1]);
         assert_eq!(search("", Category::RequestsPermissions), [1]);
         assert!(search("commands", Category::WebAssembly).is_empty());
+    }
+
+    #[test]
+    fn selected_row_must_still_match_the_current_filter_and_scan_bounds() {
+        assert!(visible(3, sample(), "maple", Category::WebAssembly));
+        assert!(!visible(3, sample(), "other", Category::All));
+        assert!(!visible(3, sample(), "", Category::Native));
+        assert!(!visible(
+            3,
+            sample(),
+            &" ".repeat(MAX_QUERY_CHARS + 1),
+            Category::All
+        ));
+        assert!(!visible(MAX_ENTRIES, sample(), "", Category::All));
+        assert!(visible_entry(&[], 0, "", Category::All).is_none());
     }
 
     #[test]
