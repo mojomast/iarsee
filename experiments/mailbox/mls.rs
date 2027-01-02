@@ -12,79 +12,81 @@ pub struct Device {
     pin: Pin,
 }
 
+#[cfg(test)]
+use iarsee_private_store::{Error as StoreError, Store};
+#[cfg(test)]
+use zeroize::Zeroizing;
+
+#[cfg(test)]
+type Entries = Vec<(Vec<u8>, Vec<u8>)>;
+
+#[cfg(test)]
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Snapshot<T> {
+    version: u8,
+    pin: Pin,
+    entries: T,
+}
+
 // Disposable, locked-version fixture only. Never checkpoint an active group.
 #[cfg(test)]
-mod publication {
-    use super::{Device, OpenMlsProvider, OpenMlsRustCrypto, Pin, SUITE, SignatureKeyPair};
-    use iarsee_private_store::{Error, Store};
-    use zeroize::Zeroizing;
-
-    type Entries = Vec<(Vec<u8>, Vec<u8>)>;
-
-    #[derive(serde::Serialize, serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Snapshot<T> {
-        version: u8,
-        pin: Pin,
-        entries: T,
+impl Device {
+    pub(crate) fn publish_once(store: &mut Store) -> (Pin, Vec<u8>) {
+        let device = Self::new("bob");
+        let package = device.publish().unwrap();
+        let storage = device.provider.storage();
+        device.signer.store(storage).unwrap();
+        let values = storage.values.read().unwrap();
+        let snapshot = Snapshot {
+            version: 1,
+            pin: device.pin(),
+            entries: values.iter().collect::<Vec<_>>(),
+        };
+        let mut bytes = Zeroizing::new(Vec::new());
+        serde_json::to_writer(&mut *bytes, &snapshot).unwrap();
+        assert_eq!(store.commit(0, &bytes).unwrap(), 1);
+        (device.pin(), package)
     }
 
-    impl Device {
-        pub(crate) fn publish_once(store: &mut Store) -> (Pin, Vec<u8>) {
-            let device = Self::new("bob");
-            let package = device.publish().unwrap();
-            let storage = device.provider.storage();
-            device.signer.store(storage).unwrap();
-            let values = storage.values.read().unwrap();
-            let snapshot = Snapshot {
-                version: 1,
-                pin: device.pin(),
-                entries: values.iter().collect::<Vec<_>>(),
-            };
-            let mut bytes = Zeroizing::new(Vec::new());
-            serde_json::to_writer(&mut *bytes, &snapshot).unwrap();
-            assert_eq!(store.commit(0, &bytes).unwrap(), 1);
-            (device.pin(), package)
+    pub(crate) fn take_publication(store: &mut Store, pin: &Pin) -> Result<Self, StoreError> {
+        use StoreError as Error;
+        let (revision, bytes) = store.read()?.ok_or(Error::InvalidSnapshot)?;
+        let bytes = Zeroizing::new(bytes);
+        if revision != 1 {
+            return Err(Error::InvalidSnapshot);
         }
-
-        pub(crate) fn take_publication(store: &mut Store, pin: &Pin) -> Result<Self, Error> {
-            let (revision, bytes) = store.read()?.ok_or(Error::InvalidSnapshot)?;
-            let bytes = Zeroizing::new(bytes);
-            if revision != 1 {
-                return Err(Error::InvalidSnapshot);
-            }
-            // Only the winner may materialize a provider. Even a failed decode
-            // burns this publication. Restoring a database backup is out of scope.
-            store.commit(1, b"spent")?;
-            let saved: Snapshot<Entries> =
-                serde_json::from_slice(&bytes).map_err(|_| Error::InvalidSnapshot)?;
-            if saved.version != 1 || &saved.pin != pin {
-                return Err(Error::InvalidSnapshot);
-            }
-            let provider = OpenMlsRustCrypto::default();
-            let storage = provider.storage();
-            {
-                let mut values = storage.values.write().map_err(|_| Error::InvalidSnapshot)?;
-                for (key, value) in saved.entries {
-                    if values.insert(key, value).is_some() {
-                        return Err(Error::InvalidSnapshot);
-                    }
+        // Only the winner may materialize a provider. Even a failed decode
+        // burns this publication. Restoring a database backup is out of scope.
+        store.commit(1, b"spent")?;
+        let saved: Snapshot<Entries> =
+            serde_json::from_slice(&bytes).map_err(|_| Error::InvalidSnapshot)?;
+        if saved.version != 1 || &saved.pin != pin {
+            return Err(Error::InvalidSnapshot);
+        }
+        let provider = OpenMlsRustCrypto::default();
+        let storage = provider.storage();
+        {
+            let mut values = storage.values.write().map_err(|_| Error::InvalidSnapshot)?;
+            for (key, value) in saved.entries {
+                if values.insert(key, value).is_some() {
+                    return Err(Error::InvalidSnapshot);
                 }
             }
-            let signer =
-                SignatureKeyPair::read(storage, pin.signing_key(), SUITE.signature_algorithm())
-                    .ok_or(Error::InvalidSnapshot)?;
-            if signer.public() != pin.signing_key()
-                || signer.signature_scheme() != SUITE.signature_algorithm()
-            {
-                return Err(Error::InvalidSnapshot);
-            }
-            Ok(Self {
-                provider,
-                signer,
-                pin: saved.pin,
-            })
         }
+        let signer =
+            SignatureKeyPair::read(storage, pin.signing_key(), SUITE.signature_algorithm())
+                .ok_or(Error::InvalidSnapshot)?;
+        if signer.public() != pin.signing_key()
+            || signer.signature_scheme() != SUITE.signature_algorithm()
+        {
+            return Err(Error::InvalidSnapshot);
+        }
+        Ok(Self {
+            provider,
+            signer,
+            pin: saved.pin,
+        })
     }
 }
 
