@@ -1,4 +1,4 @@
-//! Serialize explicit device, protected copy and layout operations off the UI thread.
+//! Serialize device, protected copy, layout, outbox and definition storage.
 use super::outbox::OfflineReview;
 use crate::{
     native::Service,
@@ -12,6 +12,7 @@ use iarsee_workspaces::PersonalLayout;
 use tokio::{
     runtime::Handle,
     sync::oneshot::{self, Receiver, error::TryRecvError},
+    task::AbortHandle,
 };
 use zeroize::Zeroizing;
 
@@ -44,10 +45,17 @@ struct Pending {
     discarded: bool,
 }
 
+// Only Rooms requests deliver a result here. The other workers retain the
+// same slot until they exit, even if their requesting view has gone away.
+enum StorageJob {
+    Rooms(Pending),
+    CancelledOutbox(AbortHandle),
+    Definition(AbortHandle),
+}
+
 pub(super) struct Identity {
     runtime: Handle,
-    pending: Option<Pending>,
-    cancelled_outbox: Option<tokio::task::AbortHandle>,
+    pending: Option<StorageJob>,
     saved_pin: Option<[u8; 32]>,
     layout_result: Option<(u64, Option<PersonalLayout>)>,
     pub(super) offline_review: OfflineReview,
@@ -59,7 +67,6 @@ impl Identity {
         Self {
             runtime: runtime.clone(),
             pending: None,
-            cancelled_outbox: None,
             saved_pin: None,
             layout_result: None,
             offline_review: OfflineReview::default(),
@@ -67,9 +74,15 @@ impl Identity {
         }
     }
 
+    fn active_operation(&self) -> Option<Operation> {
+        match self.pending.as_ref()? {
+            StorageJob::Rooms(p) if !p.discarded => Some(p.operation),
+            _ => None,
+        }
+    }
+
     pub(super) fn busy(&self) -> Option<&'static str> {
-        let pending = self.pending.as_ref().filter(|p| !p.discarded)?;
-        Some(match pending.operation {
+        Some(match self.active_operation()? {
             Operation::Copy(..) => {
                 "Opening protected storage… Closing this view ignores the result. A save or deletion may still finish."
             }
@@ -91,17 +104,30 @@ impl Identity {
         })
     }
 
-    pub(super) fn track_cancelled_outbox(&mut self, task: tokio::task::AbortHandle) {
-        self.cancelled_outbox = Some(task);
+    pub(super) fn track_cancelled_outbox(&mut self, task: AbortHandle) {
+        debug_assert!(self.pending.is_none());
+        self.pending = Some(StorageJob::CancelledOutbox(task));
+    }
+
+    pub(super) fn reserve_definition_job(&mut self, job: AbortHandle) -> Result<(), String> {
+        if self.pending.is_some() {
+            return Err("Wait for the previous storage request to finish.".into());
+        }
+        self.pending = Some(StorageJob::Definition(job));
+        Ok(())
     }
 
     pub(super) fn background_notice(&self) -> Option<&'static str> {
-        if self.cancelled_outbox.is_some() {
-            return Some(
-                "Waiting for the previous outbox operation to finish. Its result will be ignored.",
-            );
-        }
-        let pending = self.pending.as_ref().filter(|p| p.discarded)?;
+        let pending = match self.pending.as_ref()? {
+            StorageJob::Definition(_) => return Some("Working with protected definition storage…"),
+            StorageJob::CancelledOutbox(_) => {
+                return Some(
+                    "Waiting for the previous outbox operation to finish. Its result will be ignored.",
+                );
+            }
+            StorageJob::Rooms(p) if p.discarded => p,
+            StorageJob::Rooms(_) => return None,
+        };
         Some(match pending.operation {
             Operation::Copy(..) => {
                 "The storage request is still running. Its result will be ignored."
@@ -123,7 +149,7 @@ impl Identity {
         self.layout_result = None;
         self.offline_review.forget();
         // Stopping the wait releases setup, but the OS call still owns the only vault slot.
-        if self.pending.is_some() || self.cancelled_outbox.is_some() {
+        if self.pending.is_some() {
             return Err(
                 "Wait for the previous storage request to finish before saving or restoring."
                     .into(),
@@ -168,20 +194,25 @@ impl Identity {
                 });
             }
         }
-        self.pending = Some(Pending {
+        self.pending = Some(StorageJob::Rooms(Pending {
             operation,
             result,
             discarded: false,
-        });
+        }));
         Ok(())
     }
 
+    pub(super) fn saved_owner(&self, service: &Service) -> Option<[u8; 32]> {
+        self.saved_pin
+            .filter(|&pin| service.device_pin() == Some(pin))
+    }
+
     pub(super) fn saved(&self, service: &Service) -> bool {
-        self.saved_pin.is_some() && self.saved_pin == service.device_pin()
+        self.saved_owner(service).is_some()
     }
 
     pub(super) fn active_copy(&self) -> Option<Slot> {
-        match self.pending.as_ref().filter(|p| !p.discarded)?.operation {
+        match self.active_operation()? {
             Operation::Copy(_, slot) => Some(slot),
             _ => None,
         }
@@ -193,8 +224,7 @@ impl Identity {
             self.offline_review.forget();
         }
         let pin = self
-            .saved_pin
-            .filter(|_| self.saved(service))
+            .saved_owner(service)
             .ok_or("Save or restore this device in LAN Rooms before using protected copies.")?;
         let slot = request.slot();
         self.storage_job(Operation::Copy(pin, slot), move || {
@@ -207,29 +237,27 @@ impl Identity {
         operation: Operation,
         work: impl FnOnce() -> Result<Outcome, String> + Send + 'static,
     ) -> Result<(), String> {
-        if self.pending.is_some() || self.cancelled_outbox.is_some() {
+        if self.pending.is_some() {
             return Err("Wait for the previous storage request to finish.".into());
         }
         let (send, result) = oneshot::channel();
         self.runtime.spawn_blocking(move || {
             let _ = send.send(work());
         });
-        self.pending = Some(Pending {
+        self.pending = Some(StorageJob::Rooms(Pending {
             operation,
             result,
             discarded: false,
-        });
+        }));
         Ok(())
     }
 
     fn layout_pin(&mut self, service: &Service) -> Result<[u8; 32], String> {
         self.layout_result = None;
-        self.saved_pin
-            .filter(|_| self.saved(service))
-            .ok_or_else(|| {
-                self.offline_review.forget();
-                "Save or restore this device in LAN Rooms before using saved layouts.".into()
-            })
+        self.saved_owner(service).ok_or_else(|| {
+            self.offline_review.forget();
+            "Save or restore this device in LAN Rooms before using saved layouts.".into()
+        })
     }
 
     pub(super) fn load_layout(&mut self, service: &Service) -> Result<(), String> {
@@ -264,7 +292,7 @@ impl Identity {
     pub(super) fn discard_result(&mut self) {
         self.layout_result = None;
         self.recovery = None;
-        if let Some(pending) = &mut self.pending {
+        if let Some(StorageJob::Rooms(pending)) = &mut self.pending {
             self.offline_review.forget();
             pending.discarded = true;
         }
@@ -283,15 +311,16 @@ impl Identity {
         if !saved {
             self.offline_review.forget();
         }
-        if let Some(task) = &self.cancelled_outbox {
-            if !task.is_finished() {
-                return false;
+        let pending = match &mut self.pending {
+            Some(StorageJob::Rooms(pending)) => pending,
+            Some(StorageJob::CancelledOutbox(task) | StorageJob::Definition(task)) => {
+                if !task.is_finished() {
+                    return false;
+                }
+                self.pending = None;
+                return true;
             }
-            self.cancelled_outbox = None;
-            return true;
-        }
-        let Some(pending) = &mut self.pending else {
-            return false;
+            None => return false,
         };
         // Reopening the view or switching back to the old pin cannot revive a result.
         pending.discarded |= !requesting_view_visible;
@@ -383,12 +412,96 @@ mod tests {
     fn waiting(operation: Operation) -> (Identity, oneshot::Sender<Result<Outcome, String>>) {
         let (send, result) = oneshot::channel();
         let mut identity = Identity::new(&Handle::current());
-        identity.pending = Some(Pending {
+        identity.pending = Some(StorageJob::Rooms(Pending {
             operation,
             result,
             discarded: false,
-        });
+        }));
         (identity, send)
+    }
+
+    #[tokio::test]
+    async fn definition_worker_holds_the_slot_until_exit_even_outside_rooms() {
+        let runtime = Handle::current();
+        let mut service = Service::new(&runtime);
+        let owner = service.device_pin().unwrap();
+        let mut identity = Identity::new(&runtime);
+        assert_eq!(identity.saved_owner(&service), None);
+        identity.saved_pin = Some(owner);
+        assert_eq!(identity.saved_owner(&Service::new(&runtime)), None);
+
+        let (started, ready) = oneshot::channel();
+        let (finish, wait) = oneshot::channel::<()>();
+        let worker = tokio::task::spawn_blocking(move || {
+            started.send(()).unwrap();
+            wait.blocking_recv()
+        });
+        identity
+            .reserve_definition_job(worker.abort_handle())
+            .unwrap();
+        ready.await.unwrap();
+        // Aborting a running blocking task cannot release its storage slot.
+        worker.abort();
+        identity.discard_result();
+        let mut status = Some("Other view".into());
+        assert!(!identity.poll(&mut service, &mut status, false));
+        assert_eq!(identity.saved_owner(&service), Some(owner));
+        assert!(identity.busy().is_none());
+        assert!(identity.background_notice().unwrap().contains("definition"));
+        assert!(
+            identity
+                .reserve_definition_job(worker.abort_handle())
+                .is_err()
+        );
+        assert!(
+            identity
+                .storage_job(Operation::LoadLayout(owner), || unreachable!())
+                .is_err()
+        );
+        finish.send(()).unwrap();
+        worker.await.unwrap().unwrap();
+        assert!(identity.poll(&mut service, &mut status, false));
+        assert!(identity.background_notice().is_none());
+        assert_eq!(status.as_deref(), Some("Other view"));
+        assert!(!identity.poll(&mut service, &mut status, true));
+    }
+
+    #[tokio::test]
+    async fn definition_reservation_never_replaces_running_or_cancelled_storage() {
+        let (mut identity, result) = waiting(Operation::Restore);
+        let mut service = Service::new(&Handle::current());
+        let worker = tokio::spawn(std::future::pending::<()>());
+        assert!(
+            identity
+                .reserve_definition_job(worker.abort_handle())
+                .is_err()
+        );
+        identity.discard_result();
+        assert!(
+            identity
+                .reserve_definition_job(worker.abort_handle())
+                .is_err()
+        );
+        drop(result);
+        assert!(identity.poll(&mut service, &mut None, false));
+
+        let outbox = tokio::spawn(std::future::pending::<()>());
+        identity.track_cancelled_outbox(outbox.abort_handle());
+        assert!(
+            identity
+                .reserve_definition_job(worker.abort_handle())
+                .is_err()
+        );
+        outbox.abort();
+        assert!(outbox.await.unwrap_err().is_cancelled());
+        assert!(identity.poll(&mut service, &mut None, false));
+        identity
+            .reserve_definition_job(worker.abort_handle())
+            .unwrap();
+        worker.abort();
+        assert!(worker.await.unwrap_err().is_cancelled());
+        assert!(identity.poll(&mut service, &mut None, false));
+        assert!(identity.pending.is_none());
     }
 
     #[tokio::test]

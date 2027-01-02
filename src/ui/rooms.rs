@@ -363,7 +363,45 @@ pub(super) struct Rooms {
     preset: BundledTemplate,
 }
 
+fn check_definition_access(
+    stage: &Stage,
+    protected_view_open: bool,
+    saved_owner: Option<[u8; 32]>,
+    owner: [u8; 32],
+) -> Result<(), String> {
+    if !matches!(stage, Stage::Home) || protected_view_open {
+        return Err("Finish the current LAN Rooms activity first.".into());
+    }
+    if saved_owner != Some(owner) {
+        return Err("Save or restore the matching device in LAN Rooms first.".into());
+    }
+    Ok(())
+}
+
 impl Rooms {
+    // The coordinator rechecks this on completion, including while its own
+    // worker still holds the storage slot.
+    pub(super) fn definition_owner(&self) -> Option<[u8; 32]> {
+        self.identity.saved_owner(&self.service)
+    }
+
+    // The caller keeps the blocking worker gated until reservation succeeds.
+    pub(super) fn reserve_definition_job(
+        &mut self,
+        owner: [u8; 32],
+        job: tokio::task::AbortHandle,
+    ) -> Result<(), String> {
+        check_definition_access(
+            &self.stage,
+            self.outbox.is_some()
+                || self.layout_review.is_some()
+                || self.identity.recovery.is_some(),
+            self.definition_owner(),
+            owner,
+        )?;
+        self.identity.reserve_definition_job(job)
+    }
+
     fn can_retry(&self) -> bool {
         matches!(
             self.stage,
@@ -1096,8 +1134,22 @@ mod tests {
     use super::{
         Action, BundledTemplate, CHAT_PAGE, ChatReview, Delivery, EndReason, LineSource, PRESETS,
         Panel, PreviousChat, RoomLine, Sharing, Snapshot, Source, Stage, Tool, WorkspacePanel,
-        can_queue_line, first_tool, record_delivery, retain_line, review_start,
+        can_queue_line, check_definition_access, first_tool, record_delivery, retain_line,
+        review_start,
     };
+
+    #[test]
+    fn definitions_require_an_idle_room_and_the_exact_saved_owner() {
+        let owner = [1; 32];
+        let check = |stage, open, saved| check_definition_access(&stage, open, saved, owner);
+        assert!(check(Stage::Home, false, Some(owner)).is_ok());
+        assert!(check(Stage::Home, false, None).is_err());
+        assert!(check(Stage::Home, false, Some([2; 32])).is_err());
+        assert!(check(Stage::Home, true, Some(owner)).is_err());
+        for stage in [Stage::Create, Stage::Connecting, Stage::Chat("peer".into())] {
+            assert!(check(stage, false, Some(owner)).is_err());
+        }
+    }
 
     #[test]
     fn incoming_backlog_keeps_outgoing_text_until_receipt_or_interruption() {
