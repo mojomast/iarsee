@@ -113,6 +113,8 @@ async fn interrupted_stop_prevents_one_sided_recovery() {
         }
         // Abort before the queued Stop reaches the peer.
         a.studio(id, Request::Stop).unwrap();
+        assert!(a.studio_pending());
+        assert!(a.studio(None, share()).is_err());
         a.session.as_ref().unwrap().task.abort();
         for peer in [&mut a, &mut b] {
             assert!(matches!(next(peer).await, Event::Ended(EndReason::Interrupted)));
@@ -127,5 +129,17 @@ async fn interrupted_stop_prevents_one_sided_recovery() {
         }
         a.studio(None, share()).unwrap();
         assert!(matches!(next(&mut b).await, Event::Studio(Some(s)) if s.phase == Phase::Review && Some(s.instance) != id));
+        let Event::Studio(Some(fresh)) = next(&mut a).await else { panic!() };
+        assert!(!a.studio_pending());
+        // Stop overtakes the queued approval. Neither its own result nor
+        // a crossed peer update may release the outstanding approval.
+        let fresh_id = Some(fresh.instance);
+        b.studio(fresh_id, Request::Approve).unwrap();
+        b.studio(fresh_id, Request::Stop).unwrap();
+        assert!(matches!(next(&mut b).await, Event::Studio(None)));
+        assert!(b.studio_pending());
+        assert!(b.studio(None, share()).is_err());
+        assert!(matches!(next(&mut b).await, Event::StudioError(_)));
+        assert!(!b.studio_pending());
     }).await.expect("interrupted Stop deadline");
 }

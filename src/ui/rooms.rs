@@ -1172,14 +1172,14 @@ impl Iarsee {
                     {
                         rooms.keyboard = Some(keys::Target::Button(Action::LiveStudio));
                     }
-                    rooms.studio_pending = false;
+                    rooms.studio_pending = rooms.service.studio_pending();
                     rooms.studio = snapshot.map(|state| *state);
                 }
                 (Event::StudioError(error), Stage::Chat(_)) => {
                     if visible && rooms.studio_open {
                         self.dialog_scroll.set_offset(point(px(0.), px(0.)));
                     }
-                    rooms.studio_pending = false;
+                    rooms.studio_pending = rooms.service.studio_pending();
                     rooms.status = Some(error);
                 }
                 (Event::Apps(snapshot), Stage::Chat(_)) => {
