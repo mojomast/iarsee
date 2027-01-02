@@ -10,9 +10,9 @@ only to its scenario. No initiative is release ready.
 | --- | --- | --- |
 | C11 · A1 reducer, A2 room, A3 reviews, A4 SDK | `473f768`, `4977f1a`, `dff3c9e`. Two loopback processes used a poll and counter, stopped, remixed and re-paired. A separate timeout run recovered values with reversed roles and explicit consent. | Graphical two-person journey, keyboard walkthrough and independent restart. |
 | C12 · W1 activation, W2 inspection, W3 transfer, W4 naming | `594eeb4`. Two processes exchanged layouts, made independent app decisions and edited a shared board. Synthetic file selection covered fresh-profile re-export separately. | Native picker journey, graphical joint use and saved placement across displays. Theme and widgets are still suggestions. |
-| C13 · G1 policy, G2 persistence, G3 recovery, G4 status | EXPERIMENTAL `c74625a`, `59bb51a`. Encrypted policy reopen against supplied authority and bounded catch-up status. | Desktop groups BLOCKED on independent authority, ordering, freshness and crash-safe ratchet state. |
+| C13 · G1 policy, G2 persistence, G3 recovery, G4 status | EXPERIMENTAL `8b0d2a9`. Reconciliation checks the supplied policy head, device, group, protected record revision and roles. Missing authority stops recovery. | Desktop groups BLOCKED on independent authority, ordering, freshness and crash-safe ratchet state. An older valid database cannot establish its own freshness. |
 | C14 · M1 listener, M2 queue, M3 client, M4 operations | EXPERIMENTAL `1c48d42`, `165b326`. One-shot pinned loopback service with restart and [operator instructions](../experiments/mailbox/service.md). Separate [four-process request and reply](../experiments/mailbox/README.md#four-sequential-client-processes). | Combine independent clients with the service and repeat lost ACKs in both directions. Production provisioning, durable private KeyPackages and interrupted Opening remain blocked. |
-| C15 · R1 restart, R2 retry, R3 lifecycle, R4 app recovery | `1547d67`, `dff3c9e`, `69abbdf`. Eight sequential protected-delivery launches, explicit one-item TLS schedule, receipt labels, Studio history replay and explicit outbox unlock. | Retry timing is caller-managed. No unattended connection. Recheck macOS lock contention on hosted runners. |
+| C15 · R1 restart, R2 retry, R3 lifecycle, R4 app recovery | `cf8298d`. A scheduled host can distinguish a disconnect between frames after sending from a truncated reply. An observed ACK blocks another attempt. Eight sequential protected-delivery launches and Studio history replay have separate coverage. | Retry timing is caller-managed. No unattended connection. Recheck macOS lock contention on hosted runners. |
 | C16 · Q1 Windows, Q2 Linux, Q3 macOS, Q4 physical | `6211e37`, `689ad64`, `b2b93d9`, `a19b592`. Package validators and [operator matrix](platform-qualification.md). Windows tests use synthetic profiles. | Run exact-head candidates, verify disposable credentials, native pickers, mixed DPI, X11/Wayland, Keychain and physical offline LAN. |
 
 ## Process evidence
@@ -29,6 +29,9 @@ only to its scenario. No initiative is release ready.
   two-member roster and exchange another authenticated request and reply.
   Alice remains offline, so this run cannot demonstrate a failed decryption
   by a removed member. Trust and ordering still come from the fixture.
+- `84ab7a5` · two one-way loopback services use the same clients in reversed
+  roles. Both routes reject wrong-role operations and independently acknowledge
+  their envelopes across service restarts. This test retains both client devices.
 - `6a3d61e` · `nonoverlapping_clients_deliver_one_prekey_message`: three
   sequential children publish, deposit and receive. The parent holds storage
   wrapping keys and orchestrates exits. A disposable one-use prepublication
