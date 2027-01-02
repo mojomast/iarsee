@@ -48,19 +48,21 @@ def main():
     folder = "iarsee-windows-dev" if development else NAME
     dest = (Path("target") if development else Path()) / (folder + ".zip")
     sources = list(files())
-    names = set()
+    # Detect Windows path collisions case-insensitively. Keep exact archive
+    # spellings for the SDK manifests and other required portable resources.
+    windows_names = set()
     for name, src in sources:
-        if not src.is_file() or src.is_symlink() or name.lower() in names:
+        if not src.is_file() or src.is_symlink() or name.lower() in windows_names:
             raise ValueError(f"Missing, linked or duplicate release file: {src}")
         if name.endswith(".exe"):
             data = src.read_bytes().lower().replace(b"\\", b"/")
             home = Path.home().as_posix().lower()
             if home.encode() in data or home.encode("utf-16le") in data:
                 raise ValueError(f"Local build paths in {name}; run build_preview.py")
-        names.add(name.lower())
+        windows_names.add(name.lower())
     required = {
         *(f"sdk/{leaf}" for leaf in (
-            "Cargo.toml", "Cargo.lock", "src/lib.rs", "src/shared.rs",
+            "Cargo.toml", "Cargo.lock", "README.md", "src/lib.rs", "src/shared.rs",
             "src/shared/poll.rs", "src/shared/pixel_board.rs", "src/shared/checklist.rs",
             "src/shared/sequencer.rs", "examples/shared_poll.rs", "examples/shared_sequencer.rs",
             "tests/shared.rs", "tests/checkpoints.rs")),
@@ -71,17 +73,17 @@ def main():
            "poll", "spark", "beacon")),
         *(f"catalog/maple/{leaf}" for leaf in ("plugin.toml", "package.toml", "maple.wat")),
     }
-    missing = required - names
+    missing = required - {name for name, _ in sources}
     if missing:
         raise ValueError(f"Missing release resources: {sorted(missing)}")
-    if any(name.startswith("plugins/maple/") for name in names):
+    if any(name.startswith("plugins/maple/") for name in windows_names):
         raise ValueError("Maple must remain an optional catalog package")
     with ZipFile(dest, "w", compression=ZIP_DEFLATED, compresslevel=9) as archive:
         for name, src in sources:
             archive.write(src, f"{folder}/{name}")
     checksum = sha256(dest.read_bytes()).hexdigest()
     dest.with_suffix(".zip.sha256").write_text(f"{checksum}  {dest.name}\n", encoding="ascii")
-    print(f"{dest}: {len(names)} files, SHA-256 {checksum}")
+    print(f"{dest}: {len(sources)} files, SHA-256 {checksum}")
 
 
 if __name__ == "__main__":
