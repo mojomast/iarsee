@@ -1,13 +1,21 @@
-//! Explicit, single-operation loopback service. Only the private operator
+//! One fresh invitation per operation. Only the private operator
 //! channel provisions the route. Client requests contain no role or pin.
+//!
+//! `mailbox run DIR [--bind IPv4]` reopens a provisioned directory. Write
+//! the two 32-byte keys (config then queue, no delimiter) to private stdin.
+//! After `ready`, send newline-terminated `sender`, `recipient`, `health`
+//! or `stop`. Drain private stdout continuously. Each role request emits
+//! one invitation followed by `replied` or `interrupted`. Only the client's
+//! authenticated reply establishes the operation result. Keep invitations
+//! out of logs. Stop or EOF drains the current exchange and emits `stopped`.
 use crate::{mls::Pin, queue::Broker, transport};
 use iarsee_direct::{Device, Host, fingerprint};
 use iarsee_private_store::Store;
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, OpenOptions},
-    io::{self, IsTerminal, Read, Write},
-    net::Ipv4Addr,
+    io::{self, BufRead, IsTerminal, Read, Write},
+    net::{IpAddr, Ipv4Addr},
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -16,8 +24,7 @@ use zeroize::Zeroizing;
 const CONFIG_LIMIT: usize = 16 * 1024;
 const INPUT: &str = "Use private pipes with separate keys and verified route data.";
 const STORAGE: &str = "Protected mailbox unavailable. Preserve both databases and check the keys.";
-const USAGE: &str =
-    "mailbox init DIR | health DIR | serve DIR sender|recipient (private pipes required)";
+const USAGE: &str = "mailbox init DIR | health DIR | serve DIR sender|recipient | run DIR [--bind IPv4] (private pipes required)";
 
 #[derive(Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -117,10 +124,19 @@ fn reserve(path: &Path) -> Result<(), &'static str> {
 }
 
 pub(crate) async fn run(args: &[String]) -> Result<(), &'static str> {
-    let (operation, directory, role) = match args {
-        [op, dir] if matches!(op.as_str(), "init" | "health") => (op.as_str(), dir, None),
+    let (operation, directory, role, bind) = match args {
+        [op, dir] if matches!(op.as_str(), "init" | "health" | "run") => {
+            (op.as_str(), dir, None, Ipv4Addr::LOCALHOST)
+        }
         [op, dir, role] if op == "serve" && matches!(role.as_str(), "sender" | "recipient") => {
-            (op.as_str(), dir, Some(role.as_str()))
+            (op.as_str(), dir, Some(role.as_str()), Ipv4Addr::LOCALHOST)
+        }
+        [op, dir, flag, address] if op == "run" && flag == "--bind" => {
+            let ip = address.parse::<Ipv4Addr>().map_err(|_| USAGE)?;
+            if !Operator::allows_address(ip.into()) {
+                return Err(USAGE);
+            }
+            (op.as_str(), dir, None, ip)
         }
         _ => return Err(USAGE),
     };
@@ -138,9 +154,11 @@ pub(crate) async fn run(args: &[String]) -> Result<(), &'static str> {
         let mut pipe = io::stdin().lock();
         pipe.read_exact(&mut *config_key).map_err(|_| INPUT)?;
         pipe.read_exact(&mut *queue_key).map_err(|_| INPUT)?;
-        pipe.take(CONFIG_LIMIT as u64 + 1)
-            .read_to_end(&mut supplied)
-            .map_err(|_| INPUT)?;
+        if operation != "run" {
+            pipe.take(CONFIG_LIMIT as u64 + 1)
+                .read_to_end(&mut supplied)
+                .map_err(|_| INPUT)?;
+        }
     }
     if operation == "init" {
         return output(&Operator::provision(
@@ -156,6 +174,11 @@ pub(crate) async fn run(args: &[String]) -> Result<(), &'static str> {
     // The original CLI uses the manager's private directory and key pair as
     // its binding. Embedded hosts must also supply the reviewed public route.
     let mut operator = Operator::load(dir, &config_key, &queue_key, None)?;
+    drop(config_key);
+    drop(queue_key);
+    if operation == "run" {
+        return supervise(&mut operator, bind).await;
+    }
     let role = match role {
         None => {
             let crate::client::Health { pending, bytes } = operator.health()?;
@@ -168,6 +191,55 @@ pub(crate) async fn run(args: &[String]) -> Result<(), &'static str> {
     let listener = operator.listen(role).await?;
     output(&listener.invitation())?;
     listener.serve().await
+}
+
+/// Private local CLI input only. Never parse a role from a remote connection.
+/// A truncated command must not open a listener, even at EOF.
+fn command(input: &mut impl BufRead) -> Result<Option<RoleCommand>, &'static str> {
+    let mut line = Zeroizing::new(Vec::with_capacity(16));
+    input
+        .take(16)
+        .read_until(b'\n', &mut line)
+        .map_err(|_| INPUT)?;
+    match line.as_slice() {
+        b"" | b"stop\n" | b"stop\r\n" => Ok(None),
+        b"health\n" | b"health\r\n" => Ok(Some(RoleCommand::Health)),
+        b"sender\n" | b"sender\r\n" => Ok(Some(RoleCommand::Listen(Role::Sender))),
+        b"recipient\n" | b"recipient\r\n" => Ok(Some(RoleCommand::Listen(Role::Recipient))),
+        _ => Err(INPUT),
+    }
+}
+
+enum RoleCommand {
+    Listen(Role),
+    Health,
+}
+
+/// Run on the CLI's dedicated thread. The manager drains stdout and issues
+/// one command at a time. Stop/EOF drains the current bounded exchange first.
+async fn supervise(operator: &mut Operator, bind: Ipv4Addr) -> Result<(), &'static str> {
+    output("ready")?;
+    loop {
+        let next = command(&mut io::stdin().lock())?;
+        match next {
+            None => return output("stopped"),
+            Some(RoleCommand::Health) => {
+                let crate::client::Health { pending, bytes } = operator.health()?;
+                output(&format!("pending={pending} bytes={bytes}"))?;
+            }
+            Some(RoleCommand::Listen(role)) => {
+                let listener = operator.listen_on(role, bind).await?;
+                output(&listener.invitation())?;
+                // A reply may itself be a refusal. An interrupted exchange
+                // might already have committed. Never automatically retry.
+                output(if listener.serve().await.is_ok() {
+                    "replied"
+                } else {
+                    "interrupted"
+                })?;
+            }
+        }
+    }
 }
 
 /// Local operator for one protected, directed queue. Construct and run it
@@ -322,11 +394,30 @@ impl Operator {
 
     /// Explicit loopback start. Only one invitation can borrow this operator.
     pub async fn listen(&mut self, role: Role) -> Result<Listener<'_>, &'static str> {
+        self.listen_on(role, Ipv4Addr::LOCALHOST).await
+    }
+
+    /// Eligible mailbox addresses. Client hosts must additionally approve
+    /// the exact private address and verify both invitation fingerprints.
+    pub fn allows_address(ip: IpAddr) -> bool {
+        matches!(ip, IpAddr::V4(v4) if v4.is_loopback() || v4.is_private())
+    }
+
+    /// Explicitly select one loopback or RFC1918 interface. The direct TLS
+    /// host allocates a fresh port and invitation for this single exchange.
+    pub async fn listen_on(
+        &mut self,
+        role: Role,
+        bind: Ipv4Addr,
+    ) -> Result<Listener<'_>, &'static str> {
+        if !Self::allows_address(bind.into()) {
+            return Err("Use loopback or an explicit private IPv4 address.");
+        }
         let endpoint = match role {
             Role::Sender => &self.route.sender,
             Role::Recipient => &self.route.recipient,
         };
-        let host = Host::bind(&self.identity, Ipv4Addr::LOCALHOST, &endpoint.card)
+        let host = Host::bind(&self.identity, bind, &endpoint.card)
             .await
             .map_err(|_| "Listener unavailable.")?;
         Ok(Listener {
