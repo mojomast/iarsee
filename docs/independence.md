@@ -223,6 +223,44 @@ and macOS results. No signed Independence installer or public release.
   `host-box-interrupted.png` and `guest-box-received.png` in `target/team-pair`.
   The other two runs verified fresh reconnect, draft and receipt isolation,
   Pixel Board consent and drawing, plus independent offline copy recovery.
+- C4 unsigned Windows development ZIP at `148350815645426c3ba82cb72db672fae9475537`
+  (desktop code `77db4b1`): `target/iarsee-windows-dev.zip`, 139 files,
+  29,778,673 bytes, SHA-256
+  `e8443bb0547742a23bd260430b543bce3a752054d438f1e83d4d7120d1eea91d`.
+  Extracted `target/Independence-E8443BB0/iarsee-windows-dev/iarsee.exe`,
+  SHA-256 `b991fe6d2bb814a4d38e26cae37c92f936833f97b9b7b655db7c683fc5a7c708`.
+  Verified archive contents, eight Wasm workers, signed plugin install,
+  wrong key and tamper rejection, update, Windows caption hit targets and
+  scrolling at 840 × 560 logical pixels. The extracted preview responded
+  in its own window. The two earlier previews remained open.
+
+One [local-lab trial](independence-baseline.md) with a fresh profile
+measured 0.921 s to a visible responsive window. External connectivity
+was not independently blocked or measured. These values describe one
+launch and Windows message dispatch; they cannot establish typical
+startup or input-to-paint latency.
+
+```json
+{
+  "mode": "local-lab",
+  "archive_bytes": 29778673,
+  "unpacked_bytes": 74198537,
+  "sha256": "e8443bb0547742a23bd260430b543bce3a752054d438f1e83d4d7120d1eea91d",
+  "pid": 112228,
+  "visible_responsive_seconds": 0.9212165998760611,
+  "first_wm_null_ms": 14.213199960067868,
+  "idle_sample_seconds": 10.000546999974176,
+  "idle_cpu_percent_one_core": 0.9374487215573517,
+  "working_set_bytes": 127303680,
+  "private_bytes": 100347904,
+  "wm_null_ms": [
+    0.08679996244609356, 0.028299866244196892, 0.02150004729628563,
+    0.021399930119514465, 0.012999866157770157, 0.011299969628453255,
+    0.01109996810555458, 0.011299969628453255, 0.011299969628453255,
+    0.01109996810555458
+  ]
+}
+```
 
 ### Reproducing paired desktop checks
 
