@@ -1,6 +1,8 @@
 //! One reviewed definition per tool and saved device. No startup vault access.
 use super::*;
 use crate::peers::identity::definitions::{self, Definition, Kind};
+use iarsee_studio::{Project, review};
+use iarsee_workspaces::{Application, Panel, Permission, Resource, Template, Widget};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -31,9 +33,106 @@ pub(super) struct Storage {
 }
 
 impl Storage {
+    pub(super) fn notice(&self) -> Option<&str> {
+        self.notice.as_deref()
+    }
+
     pub(super) fn blocking(&self) -> bool {
         self.busy || self.review.is_some()
     }
+
+    fn completed(
+        owner: [u8; 32],
+        kind: Kind,
+        candidate: Option<Definition>,
+        writing: bool,
+        result: Result<(u64, Option<Definition>), String>,
+    ) -> Self {
+        let mut state = Self::default();
+        match result {
+            Err(error) => state.notice = Some(error),
+            Ok((revision, _)) if writing => {
+                state.notice = Some(format!("Protected storage updated · revision {revision}."))
+            }
+            Ok((revision, stored)) => {
+                state.review = Some(Review {
+                    owner,
+                    kind,
+                    revision,
+                    stored,
+                    candidate,
+                    confirm: None,
+                })
+            }
+        }
+        state
+    }
+}
+
+fn studio_details(
+    stored: &Project,
+    current: Option<&Project>,
+    confirm: Option<Op>,
+) -> Result<String, String> {
+    let (heading, report) = match (current, confirm) {
+        (None, _) | (_, Some(Op::Clear)) => ("Stored project", review::inspect(stored)?),
+        (Some(active), Some(Op::Open)) => (
+            "Current → Stored (resume)",
+            review::compare(active, stored)?,
+        ),
+        (Some(active), _) => ("Stored → Current", review::compare(stored, active)?),
+    };
+    Ok(format!("{heading}\n{report}"))
+}
+
+fn workspace_details(template: &Template) -> String {
+    // Validated templates bound each region to eight panels, help to three
+    // topics and permission requests to two. Preserve the order of each list.
+    fn list(items: Vec<&str>) -> String {
+        if items.is_empty() {
+            "None".into()
+        } else {
+            items.join(", ")
+        }
+    }
+    let panels = |region: &[Panel]| {
+        list(
+            region
+                .iter()
+                .map(|panel| match panel {
+                    Panel::Chat => "Chat",
+                    Panel::Widget(Widget::ChannelList) => "Channel list",
+                    Panel::Widget(Widget::MemberList) => "Member list",
+                    Panel::Application(Application::PixelBoard) => "Pixel Board",
+                    Panel::Application(Application::Checklist) => "Checklist",
+                })
+                .collect(),
+        )
+    };
+    let shared = template.shared();
+    let help = shared.resources.iter().map(|resource| match resource {
+        Resource::ChatHelp => "Chat",
+        Resource::PixelBoardHelp => "Pixel Board",
+        Resource::ChecklistHelp => "Checklist",
+    });
+    let requests = shared.permission_requests.iter().map(|request| {
+        match (request.application, request.permission) {
+            (Application::PixelBoard, Permission::EditSharedContent) => {
+                "Pixel Board: edit shared content"
+            }
+            (Application::Checklist, Permission::EditSharedContent) => {
+                "Checklist: edit shared content"
+            }
+        }
+    });
+    format!(
+        "{:?} theme\nPrimary: {}\nSecondary: {}\nBundled help: {}\nPermission requests: {}",
+        shared.theme,
+        panels(&shared.layout.primary),
+        panels(&shared.layout.secondary),
+        list(help.collect()),
+        list(requests.collect()),
+    )
 }
 
 fn describe(value: Option<&Definition>) -> String {
@@ -45,12 +144,7 @@ fn describe(value: Option<&Definition>) -> String {
             p.controls.len(),
             p.revision
         ),
-        Some(Definition::Workspace(t)) => format!(
-            "{:?} · {} panels · {} permission requests",
-            t.shared().theme,
-            t.shared().layout.panels().count(),
-            t.shared().permission_requests.len()
-        ),
+        Some(Definition::Workspace(t)) => workspace_details(t),
     }
 }
 
@@ -92,6 +186,10 @@ impl Iarsee {
                         return;
                     }
                     this.creator_storage.token = Arc::new(());
+                    if op == Op::Read {
+                        this.workspace_manager.invalidate();
+                        window.focus(&this.panel_focus, cx);
+                    }
                     if let Err(error) = this.definition_action(op, window, cx) {
                         this.creator_storage = Storage {
                             notice: Some(error),
@@ -103,9 +201,6 @@ impl Iarsee {
                 }))
         };
         let mut panel = col().gap_2().flex_none();
-        if let Some(text) = &state.notice {
-            panel = panel.child(self.panel_note(text.clone()));
-        }
         if state.busy {
             return panel.child(self.panel_note(
                 "Using protected storage. Closing ignores the result. A write may still finish.",
@@ -136,6 +231,16 @@ impl Iarsee {
             .flex_wrap()
             .gap_2()
             .child(button("Cancel", Op::Cancel));
+        if let Some(Definition::Studio(stored)) = &review.stored {
+            // Include a read-only project in the comparison without making it savable.
+            let current = self.app_studio.current_project();
+            let Ok(report) = studio_details(stored, current, review.confirm) else {
+                return panel
+                    .child(self.panel_note("Could not verify the project details. Review again."))
+                    .child(row);
+            };
+            panel = panel.child(Label::new(report).selectable(true));
+        }
         if let Some(operation) = review.confirm {
             return panel.child(self.panel_note(match operation {
                 Op::Open=>"Replace the active Studio project with the saved definition? Unsaved changes and preview state will be lost.",
@@ -251,33 +356,104 @@ impl Iarsee {
                 if !Arc::ptr_eq(&this.creator_storage.token, &token) {
                     return;
                 }
-                let mut state = Storage::default();
-                if this.rooms.definition_owner() == Some(owner)
+                this.creator_storage = if this.rooms.definition_owner() == Some(owner)
                     && this.definition_candidate() == Some((kind, candidate.clone()))
                 {
-                    match result {
-                        Err(error) => state.notice = Some(error),
-                        Ok((revision, _)) if writing => {
-                            state.notice =
-                                Some(format!("Protected storage updated · revision {revision}."))
-                        }
-                        Ok((revision, stored)) => {
-                            state.review = Some(Review {
-                                owner,
-                                kind,
-                                revision,
-                                stored,
-                                candidate,
-                                confirm: None,
-                            })
-                        }
-                    }
-                }
-                this.creator_storage = state;
+                    Storage::completed(owner, kind, candidate, writing, result)
+                } else {
+                    Storage::default()
+                };
+                this.dialog_scroll.set_offset(point(px(0.), px(0.)));
                 cx.notify();
             });
         })
         .detach();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Definition, Kind, Op, Storage, describe, studio_details};
+    use iarsee_studio::{Control, bundled_project};
+    use iarsee_workspaces::{
+        Application, BundledTemplate, Permission, PermissionRequest, Template,
+    };
+
+    #[test]
+    fn read_completion_keeps_the_exact_owner_revision_and_definitions_for_review() {
+        let owner = [7; 32];
+        let stored = Some(Definition::Workspace(BundledTemplate::Classic.template()));
+        let current = Some(Definition::Workspace(BundledTemplate::Friends.template()));
+        let state = Storage::completed(
+            owner,
+            Kind::Workspace,
+            current.clone(),
+            false,
+            Ok((23, stored.clone())),
+        );
+        assert!(state.blocking());
+        assert!(state.notice().is_none());
+        let review = state.review.unwrap();
+        assert_eq!(review.owner, owner);
+        assert_eq!(review.revision, 23);
+        assert_eq!(review.stored, stored);
+        assert_eq!(review.candidate, current);
+        assert!(review.confirm.is_none());
+    }
+
+    #[test]
+    fn write_completion_exposes_the_outcome_and_retires_the_review() {
+        let finish = |result| Storage::completed([1; 32], Kind::Studio, None, true, result);
+        let conflict = finish(Err("Revision changed. Review again.".into()));
+        assert_eq!(conflict.notice(), Some("Revision changed. Review again."));
+        assert!(!conflict.blocking());
+        let saved = finish(Ok((12, None)));
+        assert!(saved.notice().unwrap().contains("revision 12"));
+        assert!(!saved.blocking());
+    }
+
+    #[test]
+    fn same_revision_poll_edits_compare_in_the_confirmed_direction() {
+        let stored = bundled_project();
+        let mut current = stored.clone();
+        let Control::Poll { options, .. } = &mut current.controls[2] else {
+            panic!("expected bundled poll");
+        };
+        options[0] = "History".into();
+        let report = |op| studio_details(&stored, Some(&current), Some(op)).unwrap();
+        let save = report(Op::Replace);
+        assert!(save.contains("- option 1: \"Art\""));
+        assert!(save.contains("+ option 1: \"History\""));
+        let resume = report(Op::Open);
+        assert!(resume.contains("- option 1: \"History\""));
+        assert!(resume.contains("+ option 1: \"Art\""));
+        let clear = report(Op::Clear);
+        assert_eq!(clear, studio_details(&stored, None, None).unwrap());
+        assert!(clear.contains("option 1: \"Art\""));
+        assert!(!clear.contains("History"));
+    }
+
+    #[test]
+    fn equal_workspace_counts_still_show_layout_help_and_permission_changes() {
+        let mut shared = BundledTemplate::CreativeStudio.template().shared().clone();
+        shared.permission_requests.push(PermissionRequest {
+            application: Application::Checklist,
+            permission: Permission::EditSharedContent,
+        });
+        let details = |s| describe(Some(&Definition::Workspace(Template::new(s).unwrap())));
+        let stored = details(shared.clone());
+        shared.layout.primary.reverse();
+        shared.resources.reverse();
+        shared.permission_requests[0].application = Application::PixelBoard;
+        let current = details(shared);
+        assert!(stored.contains("Primary: Chat, Pixel Board"));
+        assert!(current.contains("Primary: Pixel Board, Chat"));
+        assert!(current.contains("Secondary: Channel list, Checklist"));
+        assert!(stored.contains("Bundled help: Chat, Pixel Board, Checklist"));
+        assert!(current.contains("Bundled help: Checklist, Pixel Board, Chat"));
+        assert!(stored.contains("Permission requests: Checklist: edit shared content"));
+        assert!(current.contains("Permission requests: Pixel Board: edit shared content"));
+        assert_eq!(current.lines().count(), 5);
     }
 }

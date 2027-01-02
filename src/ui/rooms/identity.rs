@@ -110,6 +110,11 @@ impl Identity {
     }
 
     pub(super) fn reserve_definition_job(&mut self, job: AbortHandle) -> Result<(), String> {
+        // The creator can receive its result before the next Rooms poll.
+        // Leave Rooms results and outbox cleanup to their regular poll.
+        if matches!(&self.pending, Some(StorageJob::Definition(task)) if task.is_finished()) {
+            self.pending = None;
+        }
         if self.pending.is_some() {
             return Err("Wait for the previous storage request to finish.".into());
         }
@@ -467,6 +472,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn completed_definition_can_be_replaced_before_the_next_rooms_poll() {
+        let mut identity = Identity::new(&Handle::current());
+        let read = tokio::task::spawn_blocking(|| ());
+        identity
+            .reserve_definition_job(read.abort_handle())
+            .unwrap();
+        read.await.unwrap();
+
+        let write = tokio::spawn(std::future::pending::<()>());
+        identity
+            .reserve_definition_job(write.abort_handle())
+            .unwrap();
+        assert!(
+            identity
+                .reserve_definition_job(write.abort_handle())
+                .is_err()
+        );
+        write.abort();
+        assert!(write.await.unwrap_err().is_cancelled());
+    }
+
+    #[tokio::test]
     async fn definition_reservation_never_replaces_running_or_cancelled_storage() {
         let (mut identity, result) = waiting(Operation::Restore);
         let mut service = Service::new(&Handle::current());
@@ -483,6 +510,11 @@ mod tests {
                 .is_err()
         );
         drop(result);
+        assert!(
+            identity
+                .reserve_definition_job(worker.abort_handle())
+                .is_err()
+        );
         assert!(identity.poll(&mut service, &mut None, false));
 
         let outbox = tokio::spawn(std::future::pending::<()>());
