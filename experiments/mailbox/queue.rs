@@ -133,7 +133,7 @@ impl Mailbox {
     }
 }
 
-fn valid_size(envelope: &Envelope) -> bool {
+pub(crate) fn valid_size(envelope: &Envelope) -> bool {
     !envelope.welcome.is_empty()
         && !envelope.message.is_empty()
         && envelope.size() <= MAX_ITEM_BYTES

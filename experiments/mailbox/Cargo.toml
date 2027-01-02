@@ -6,6 +6,9 @@ publish = false
 
 [workspace]
 
+[lib]
+path = "lib.rs"
+
 [[bin]]
 name = "mailbox"
 path = "main.rs"

@@ -249,6 +249,50 @@ impl Service {
 }
 
 #[tokio::test]
+async fn client_checks_pins_before_connecting_and_peek_preserves_the_head() {
+    use crate::client::{Client, Health};
+
+    let sender = Endpoint::new("sender");
+    let recipient = Endpoint::new("recipient");
+    let service = Service::init(&sender, &recipient);
+    let wire = sender.seal(&recipient, b"Pending");
+    assert!(matches!(
+        service.request(&sender, Request::Put(wire.clone())).await,
+        Reply::Stored
+    ));
+    let client = Client::new(&recipient.direct, &service.card).unwrap();
+    assert!(Client::new(&recipient.direct, &recipient.direct.card()).is_err());
+    let start = || {
+        Process::start(
+            service.dir.path(),
+            "recipient",
+            &service.keys[..],
+            Vec::new(),
+        )
+    };
+    let listener = start();
+    let invite = listener.read().unwrap();
+    let wrong_card = sender.direct.card();
+    let wrong = Client::new(&recipient.direct, &wrong_card).unwrap();
+    assert!(wrong.peek(&invite).await.is_err());
+    let other = Client::new(&sender.direct, &service.card).unwrap();
+    assert!(other.peek(&invite).await.is_err());
+    let pending = client.peek(&invite).await.unwrap().unwrap();
+    listener.finish();
+    assert_eq!((pending.id(), pending.bytes()), (wire.id, wire.size()));
+
+    let listener = start();
+    assert_eq!(
+        client.health(&listener.read().unwrap()).await.unwrap(),
+        Health {
+            pending: 1,
+            bytes: wire.size()
+        }
+    );
+    listener.finish();
+}
+
+#[tokio::test]
 async fn delivery_across_one_shot_service_restarts() {
     let sender = Endpoint::new("sender");
     let recipient = Endpoint::new("recipient");
