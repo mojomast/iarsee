@@ -8,7 +8,9 @@ use crate::{
         Delivery, Error, Grant, Permission, Replica, SharedApp, Status, VERSION,
         checklist::Checklist, pixel_board::PixelBoard, poll::Poll, sequencer::Sequencer,
     },
-    transfer::{Direction, GameScore, Payload, Quota, Request, Review, Source},
+    transfer::{
+        self, Direction, GameScore, Payload, PolicyAccess, PolicyReview, Quota, Request, Source,
+    },
 };
 use std::sync::{Arc, Mutex};
 
@@ -17,23 +19,15 @@ use std::sync::{Arc, Mutex};
 /// even if every field in the request stayed identical. Each issuance has a
 /// distinct allocation, so no counter rollover or identifier reuse is possible.
 #[derive(Debug)]
-pub struct Consent {
-    side: Direction,
-    target: Request,
-    live: Option<Arc<()>>,
-}
+pub struct Consent(Option<transfer::Consent>);
 
 impl Consent {
     pub fn issue(side: Direction, target: Request) -> Self {
-        Self {
-            side,
-            target,
-            live: Some(Arc::new(())),
-        }
+        Self(Some(transfer::Consent::issue(side, target)))
     }
 
     pub fn withdraw(&mut self) {
-        self.live = None;
+        self.0 = None;
     }
 }
 
@@ -42,8 +36,7 @@ impl Consent {
 #[derive(Clone, Debug)]
 pub struct Access {
     mapped: Request,
-    export: std::sync::Weak<()>,
-    import: std::sync::Weak<()>,
+    policy: PolicyAccess,
 }
 
 impl Access {
@@ -52,32 +45,14 @@ impl Access {
     }
 
     pub fn lookup(mapped: Request, export: Option<&Consent>, import: Option<&Consent>) -> Self {
-        let lookup = |record: Option<&Consent>, side| {
-            record
-                .filter(|c| c.side == side && c.target == mapped)
-                .and_then(|c| c.live.as_ref())
-                .map(Arc::downgrade)
-                .unwrap_or_default()
-        };
         Self {
             mapped,
-            export: lookup(export, Direction::Export),
-            import: lookup(import, Direction::Import),
+            policy: PolicyAccess::exact(
+                mapped,
+                export.and_then(|c| c.0.as_ref()),
+                import.and_then(|c| c.0.as_ref()),
+            ),
         }
-    }
-
-    fn same(&self, other: &Self) -> bool {
-        self.mapped == other.mapped
-            && self.export.ptr_eq(&other.export)
-            && self.import.ptr_eq(&other.import)
-    }
-
-    fn allows(&self, side: Direction, target: &Request) -> bool {
-        let policy = match side {
-            Direction::Export => &self.export,
-            Direction::Import => &self.import,
-        };
-        self.mapped == *target && policy.upgrade().is_some()
     }
 }
 
@@ -165,8 +140,7 @@ pub struct Ticket(Arc<()>);
 
 struct Pending {
     id: Arc<()>,
-    access: Access,
-    review: Review,
+    review: PolicyReview,
     export: Response,
     import: Response,
 }
@@ -262,16 +236,12 @@ impl<A: Producer> Host<A> {
             return Err(Error::Capacity);
         }
         let quota = self.budget.0.lock().map_err(|_| Error::Capacity)?;
-        let review = Review::prepare(
-            access.mapped,
-            A::source(&self.source),
-            &quota,
-            |side, target| access.allows(side, target),
-        )?;
+        let review = access
+            .policy
+            .prepare(access.mapped, A::source(&self.source), &quota)?;
         let id = Arc::new(());
         let pending = self.pending.insert(Pending {
             id: id.clone(),
-            access: access.clone(),
             review,
             export: input(&mut self.sender, access.mapped.producer)?,
             import: input(&mut self.receiver, access.mapped.consumer)?,
@@ -297,9 +267,6 @@ impl<A: Producer> Host<A> {
         let pending = self.pending.take().ok_or(Error::Unauthorized)?;
         let current = access.mapped;
         self.check(current)?;
-        if !access.same(&pending.access) {
-            return Err(Error::Unauthorized);
-        }
         let mut quota = self.budget.0.lock().map_err(|_| Error::Capacity)?;
         self.sender
             .authorize_effect(current.producer, pending.export)
@@ -307,11 +274,11 @@ impl<A: Producer> Host<A> {
         self.receiver
             .authorize_effect(current.consumer, pending.import)
             .map_err(|_| Error::Unauthorized)?;
-        let payload = pending.review.approve().deliver(
+        let payload = pending.review.approve().deliver_checked(
             current,
             A::source(&self.source),
             &mut quota,
-            |side, target| access.allows(side, target),
+            &access.policy,
         )?;
         self.delivered = Some((access.clone(), payload));
         Ok(())
@@ -322,9 +289,8 @@ impl<A: Producer> Host<A> {
         self.check(access.mapped)?;
         let (target, value) = self.delivered.as_ref().ok_or(Error::Unauthorized)?;
         if self.receiver.state() != lifecycle::State::Active
-            || !access.same(target)
-            || !access.allows(Direction::Export, &target.mapped)
-            || !access.allows(Direction::Import, &target.mapped)
+            || access.mapped != target.mapped
+            || !access.policy.authorizes(&target.policy)
         {
             return Err(Error::Unauthorized);
         }

@@ -163,6 +163,30 @@ fn withdrawal_and_renewal_invalidate_cached_and_pending_effects() {
 }
 
 #[test]
+fn pending_reviews_neither_keep_entries_alive_nor_authorize_a_new_revision() {
+    for side in [Direction::Export, Direction::Import] {
+        let (mut host, mut registry) = setup::<Poll>(DASHBOARD, None, Budget::new(1, 2));
+        let mut mapped = registry.mapped();
+        let ticket = host.review(&registry).unwrap().0;
+        let cached = registry.access.clone();
+        match side {
+            Direction::Export => registry.export = Consent::issue(side, mapped),
+            Direction::Import => registry.import = Consent::issue(side, mapped),
+        }
+        assert_eq!(host.confirm(ticket, &cached), Err(Error::Unauthorized));
+        assert!(matches!(host.review(&cached), Err(Error::Unauthorized)));
+
+        mapped.revision = host.commit(mapped, Some(Choice::Morning)).unwrap();
+        let stale = Access::lookup(mapped, Some(&registry.export), Some(&registry.import));
+        assert!(matches!(host.review(&stale), Err(Error::Unauthorized)));
+        let fresh = authorized(mapped);
+        let ticket = host.review(&fresh).unwrap().0;
+        host.confirm(ticket, &fresh).unwrap();
+        assert!(host.view(&fresh).is_ok());
+    }
+}
+
+#[test]
 fn exact_mapping_and_latest_ticket_required() {
     let (mut host, access) = setup::<Poll>(DASHBOARD, None, Budget::new(1, 2));
     for change in [

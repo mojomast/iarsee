@@ -3,7 +3,7 @@
 //! Serialize delivery with grant/policy changes. A package signature conveys
 //! no permission. Neither a review nor a delivery is a plugin wire object.
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use crate::shared::{
     Error, Grant, Id, Participant, Permission, Replica, SharedApp, Status,
@@ -266,21 +266,28 @@ impl Approved {
     }
 }
 
-// Each live direction has its own allocation. Holding a generation through
-// delivery prevents address reuse even after withdrawal or ledger replacement.
-struct Consent {
-    producer: Grant,
-    consumer: Grant,
-    resource: Id,
+// Only the issuing registry owns the allocation. Weak lookups prevent address
+// reuse without extending consent beyond withdrawal or registry replacement.
+#[derive(Debug)]
+pub(crate) struct Consent {
+    target: Request,
     direction: Direction,
     generation: Arc<()>,
 }
 
 impl Consent {
+    pub(crate) fn issue(direction: Direction, target: Request) -> Self {
+        Self {
+            target,
+            direction,
+            generation: Arc::new(()),
+        }
+    }
+
     fn matches(&self, request: &Request, direction: Direction) -> bool {
-        self.producer == request.producer
-            && self.consumer == request.consumer
-            && self.resource == request.resource
+        self.target.producer == request.producer
+            && self.target.consumer == request.consumer
+            && self.target.resource == request.resource
             && self.direction == direction
     }
 }
@@ -309,7 +316,7 @@ impl Policy {
             .position(|g| g.matches(request, direction));
         if let Some(index) = index {
             if allowed {
-                self.grants[index].generation = Arc::new(());
+                self.grants[index] = Consent::issue(direction, *request);
             } else {
                 self.grants.swap_remove(index);
             }
@@ -317,22 +324,14 @@ impl Policy {
             if self.grants.len() >= Self::LIMIT {
                 return Err(Error::Capacity);
             }
-            self.grants.push(Consent {
-                producer: request.producer,
-                consumer: request.consumer,
-                resource: request.resource,
-                direction,
-                generation: Arc::new(()),
-            });
+            self.grants.push(Consent::issue(direction, *request));
         }
         Ok(())
     }
 
-    fn generation(&self, request: &Request, direction: Direction) -> Option<&Arc<()>> {
-        self.grants
-            .iter()
-            .find(|g| g.matches(request, direction))
-            .map(|g| &g.generation)
+    fn lookup(&self, request: &Request) -> PolicyAccess {
+        let lookup = |direction| self.grants.iter().find(|g| g.matches(request, direction));
+        PolicyAccess::new(lookup(Direction::Export), lookup(Direction::Import))
     }
 
     /// Capture both generations before exposing a preview to the trusted UI.
@@ -342,18 +341,75 @@ impl Policy {
         source: Source<'_>,
         quota: &Quota,
     ) -> Result<PolicyReview, Error> {
-        let generation = |direction| {
-            self.generation(&request, direction)
-                .cloned()
-                .ok_or(Error::Unauthorized)
+        let access = self.lookup(&request);
+        if !access.live(Direction::Export) || !access.live(Direction::Import) {
+            return Err(Error::Unauthorized);
+        }
+        access.prepare(request, source, quota)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PolicyAccess {
+    export: Weak<()>,
+    import: Weak<()>,
+}
+
+impl PolicyAccess {
+    fn new(export: Option<&Consent>, import: Option<&Consent>) -> Self {
+        let weak = |grant: Option<&Consent>| {
+            grant
+                .map(|g| Arc::downgrade(&g.generation))
+                .unwrap_or_default()
         };
-        let export = generation(Direction::Export)?;
-        let import = generation(Direction::Import)?;
-        let review = Review::prepare(request, source, quota, |_, _| true)?;
+        Self {
+            export: weak(export),
+            import: weak(import),
+        }
+    }
+
+    /// Host registry entries are narrower than resource policy: they also
+    /// require explicit consent for this exact committed revision.
+    pub(crate) fn exact(
+        mapped: Request,
+        export: Option<&Consent>,
+        import: Option<&Consent>,
+    ) -> Self {
+        Self::new(
+            export.filter(|g| g.direction == Direction::Export && g.target == mapped),
+            import.filter(|g| g.direction == Direction::Import && g.target == mapped),
+        )
+    }
+
+    fn live(&self, direction: Direction) -> bool {
+        match direction {
+            Direction::Export => self.export.strong_count() != 0,
+            Direction::Import => self.import.strong_count() != 0,
+        }
+    }
+
+    fn unchanged(&self, previous: &Self, side: Direction) -> bool {
+        let same = match side {
+            Direction::Export => self.export.ptr_eq(&previous.export),
+            Direction::Import => self.import.ptr_eq(&previous.import),
+        };
+        same && self.live(side)
+    }
+
+    pub(crate) fn authorizes(&self, previous: &Self) -> bool {
+        self.unchanged(previous, Direction::Export) && self.unchanged(previous, Direction::Import)
+    }
+
+    pub(crate) fn prepare(
+        &self,
+        request: Request,
+        source: Source<'_>,
+        quota: &Quota,
+    ) -> Result<PolicyReview, Error> {
+        let review = Review::prepare(request, source, quota, |side, _| self.live(side))?;
         Ok(PolicyReview {
             review,
-            export,
-            import,
+            access: self.clone(),
         })
     }
 }
@@ -361,8 +417,7 @@ impl Policy {
 /// A one-shot review bound to the issuing ledger's bilateral consent.
 pub struct PolicyReview {
     review: Review,
-    export: Arc<()>,
-    import: Arc<()>,
+    access: PolicyAccess,
 }
 
 impl PolicyReview {
@@ -387,22 +442,23 @@ impl PolicyApproval {
         quota: &mut Quota,
         policy: &Policy,
     ) -> Result<Payload, Error> {
+        self.deliver_checked(current, source, quota, &policy.lookup(&current))
+    }
+
+    pub(crate) fn deliver_checked(
+        self,
+        current: Request,
+        source: Source<'_>,
+        quota: &mut Quota,
+        access: &PolicyAccess,
+    ) -> Result<Payload, Error> {
         let PolicyReview {
             review,
-            export,
-            import,
+            access: reviewed,
         } = self.0;
-        review
-            .approve()
-            .deliver(current, source, quota, |direction, request| {
-                let expected = match direction {
-                    Direction::Export => &export,
-                    Direction::Import => &import,
-                };
-                policy
-                    .generation(request, direction)
-                    .is_some_and(|g| Arc::ptr_eq(g, expected))
-            })
+        review.approve().deliver(current, source, quota, |side, _| {
+            access.unchanged(&reviewed, side)
+        })
     }
 }
 
