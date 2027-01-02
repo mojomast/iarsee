@@ -9,6 +9,7 @@ use openmls::prelude::{ContentType, MlsMessageIn, ProtocolMessage, tls_codec::De
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+mod self_update;
 mod service;
 mod transport;
 pub use service::Operator;
@@ -149,7 +150,8 @@ impl View {
         {
             return Err(Error::Conflict);
         }
-        if self.role(step.actor()) != Some(Role::Admin) {
+        let role = self.role(step.actor()).ok_or(Error::Removed)?;
+        if change.action != Action::SelfUpdated && role != Role::Admin {
             return Err(Error::NotAdmin);
         }
         change.check_wire(self)?;
@@ -160,6 +162,16 @@ impl View {
         }
         let target = &change.subject;
         match change.action {
+            Action::SelfUpdated => {
+                if target != &step.actor {
+                    return Err(Error::WrongDevice);
+                }
+                // Membership::advance_epoch reserves the terminal counters.
+                if next.epoch == u64::MAX || next.revision == u64::MAX {
+                    return Err(Error::Capacity);
+                }
+                // Preserve every pin, role and admission position.
+            }
             Action::Admitted => next
                 .members
                 .push((target.clone(), Role::Member, step.revision)),
@@ -209,9 +221,17 @@ impl Proposal {
             commit: vec![],
         }
     }
-    /// Only an encrypted, standalone OpenMLS Add or Remove Commit belongs here.
+    /// A proposal-free encrypted Commit from the pinned actor itself.
+    pub fn self_update(actor: Pin, commit: Vec<u8>) -> Result<Self, Error> {
+        Self::membership(actor, Action::SelfUpdated, commit)
+    }
+    /// Only an encrypted, standalone OpenMLS Add, Remove or self-update Commit.
     pub fn membership(subject: Pin, action: Action, commit: Vec<u8>) -> Result<Self, Error> {
-        if !matches!(action, Action::Admitted | Action::Removed) || commit.is_empty() {
+        if !matches!(
+            action,
+            Action::Admitted | Action::Removed | Action::SelfUpdated
+        ) || commit.is_empty()
+        {
             return Err(Error::Invalid);
         }
         if commit.len() > MAX_COMMIT {
@@ -223,19 +243,24 @@ impl Proposal {
             commit,
         })
     }
+    fn message(&self) -> Result<ProtocolMessage, Error> {
+        MlsMessageIn::tls_deserialize_exact(&self.commit)
+            .map_err(|_| Error::Invalid)?
+            .try_into_protocol_message()
+            .map_err(|_| Error::Invalid)
+    }
     fn check_wire(&self, base: &View) -> Result<(), Error> {
         if matches!(self.action, Action::RoleChanged(_)) && self.commit.is_empty() {
             return Ok(());
         }
-        if !matches!(self.action, Action::Removed | Action::Admitted)
-            || self.commit.len() > MAX_COMMIT
+        if !matches!(
+            self.action,
+            Action::Removed | Action::Admitted | Action::SelfUpdated
+        ) || self.commit.len() > MAX_COMMIT
         {
             return Err(Error::Invalid);
         }
-        let msg = MlsMessageIn::tls_deserialize_exact(&self.commit)
-            .map_err(|_| Error::Invalid)?
-            .try_into_protocol_message()
-            .map_err(|_| Error::Invalid)?;
+        let msg = self.message()?;
         if !matches!(msg, ProtocolMessage::PrivateMessage(_))
             || msg.content_type() != ContentType::Commit
             || msg.group_id().as_slice() != base.group_id()

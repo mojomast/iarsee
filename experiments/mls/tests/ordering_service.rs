@@ -2,6 +2,7 @@
 
 use iarsee_direct::Device;
 use iarsee_private_store::Store;
+use irc_mls_feasibility::active::verified_roster;
 use irc_mls_feasibility::authority::{
     Current, Refusal, ReviewedAuthority, ReviewedRecord, Unconfirmed,
 };
@@ -11,6 +12,9 @@ use irc_mls_feasibility::membership::{
     Roster, VERSION,
 };
 use irc_mls_feasibility::ordering::*;
+use openmls::prelude::{self as mls, tls_codec::Deserialize as _};
+use openmls_basic_credential::SignatureKeyPair;
+use openmls_rust_crypto::OpenMlsRustCrypto;
 use std::{net::Ipv4Addr, num::NonZeroU64};
 use zeroize::Zeroizing;
 
@@ -176,7 +180,7 @@ struct Review {
 
 impl ReviewedAuthority for Review {
     fn reviewed(&mut self, group: &[u8], local: &Pin) -> Result<ReviewedRecord<'_>, Unconfirmed> {
-        if group != GROUP || local != &self.local {
+        if group != self.head.group_id() || local != &self.local {
             return Err(Unconfirmed::Conflicting);
         }
         Ok(ReviewedRecord {
@@ -368,12 +372,15 @@ async fn no_implicit_pairing_or_offline_fallback() {
     );
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn successor_orders_encrypted_creator_removal_then_fresh_admission() {
-    use irc_mls_feasibility::active::verified_roster;
-    use openmls::prelude::{self as mls, tls_codec::Deserialize as _};
-    use openmls_basic_credential::SignatureKeyPair;
-    use openmls_rust_crypto::OpenMlsRustCrypto;
+struct Peer {
+    provider: OpenMlsRustCrypto,
+    signer: SignatureKeyPair,
+    credential: mls::CredentialWithKey,
+    pin: Pin,
+    group: mls::MlsGroup,
+}
+
+fn pair() -> (Peer, Peer) {
     const SUITE: mls::Ciphersuite = mls::Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
     let participant = |name: &[u8]| {
         let signer = SignatureKeyPair::new(SUITE.signature_algorithm()).unwrap();
@@ -392,7 +399,7 @@ async fn successor_orders_encrypted_creator_removal_then_fresh_admission() {
         .build();
     let mut creator = mls::MlsGroup::new(&pb, &sb, &config, cb.clone()).unwrap();
     let package = mls::KeyPackage::builder()
-        .build(SUITE, &pa, &sa, ca)
+        .build(SUITE, &pa, &sa, ca.clone())
         .unwrap();
     let (_, welcome, _) = creator
         .add_members(&pb, &sb, &[package.key_package().clone()])
@@ -408,10 +415,234 @@ async fn successor_orders_encrypted_creator_removal_then_fresh_admission() {
     let config = mls::MlsGroupJoinConfig::builder()
         .use_ratchet_tree_extension(true)
         .build();
-    let mut group = mls::StagedWelcome::new_from_welcome(&pa, &config, welcome, None)
+    let group = mls::StagedWelcome::new_from_welcome(&pa, &config, welcome, None)
         .unwrap()
         .into_group(&pa)
         .unwrap();
+    (
+        Peer {
+            provider: pa,
+            signer: sa,
+            credential: ca,
+            pin: alice_pin,
+            group,
+        },
+        Peer {
+            provider: pb,
+            signer: sb,
+            credential: cb,
+            pin: bob_pin,
+            group: creator,
+        },
+    )
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn member_self_updates_catch_up_and_reconcile_after_restart() {
+    let (mut writer, mut reader) = pair();
+    let approved = vec![(writer.pin.clone(), Member), (reader.pin.clone(), Admin)];
+    let active = verified_roster(&reader.group, &reader.pin).unwrap();
+    let mut policy = Membership::new(VERSION, active, &approved).unwrap();
+    let base = View::initial(&policy.head(), &approved).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("operator");
+    let mut local = Store::open(&dir.path().join("local"), [7; 32]).unwrap();
+    let original = Zeroizing::new(
+        policy
+            .encode_checkpoint(&verified_roster(&reader.group, &reader.pin).unwrap())
+            .unwrap(),
+    );
+    local.commit(0, &original).unwrap();
+    let (host, a, b) = (device(), device(), device());
+    let mut service = Operator::provision(
+        Store::open(&path, [6; 32]).unwrap(),
+        &host,
+        base.clone(),
+        &[
+            (writer.pin.clone(), a.fingerprint()),
+            (reader.pin.clone(), b.fingerprint()),
+        ],
+    )
+    .unwrap();
+    let mut alice = Client::new(
+        a.clone(),
+        host.fingerprint(),
+        base.group_id(),
+        writer.pin.clone(),
+        1,
+    )
+    .unwrap();
+    let mut bob = Client::new(
+        b.clone(),
+        host.fingerprint(),
+        base.group_id(),
+        reader.pin.clone(),
+        1,
+    )
+    .unwrap();
+    rpc!(service, host, b, bob, register, &base, 1).unwrap();
+    let mut cursor = base.clone();
+    let mut wires = vec![];
+    for _ in 0..2 {
+        let update = writer
+            .group
+            .self_update(
+                &writer.provider,
+                &writer.signer,
+                mls::LeafNodeParameters::default(),
+            )
+            .unwrap();
+        let wire = update.commit().to_bytes().unwrap();
+        let wrong = Proposal::self_update(reader.pin.clone(), wire.clone()).unwrap();
+        assert_eq!(
+            rpc!(service, host, a, alice, select, &cursor, wrong).err(),
+            Some(Error::WrongDevice)
+        );
+        let proposal = Proposal::self_update(writer.pin.clone(), wire.clone()).unwrap();
+        let win = rpc!(service, host, a, alice, select, &cursor, proposal.clone()).unwrap();
+        assert_eq!(win.outcome, Outcome::Applied);
+        assert_eq!(win.current.epoch(), cursor.epoch() + 1);
+        assert_eq!(win.current.revision(), cursor.revision() + 1);
+        assert!(win.current.approved() == approved);
+        let retry = rpc!(service, host, a, alice, select, &cursor, proposal.clone()).unwrap();
+        assert_eq!(retry.outcome, Outcome::Replayed);
+        assert_eq!(retry.generation, win.generation);
+        assert_eq!(
+            alice.select("", &win.current, proposal).await.err(),
+            Some(Error::Invalid)
+        );
+        writer.group.merge_pending_commit(&writer.provider).unwrap();
+        wires.push(wire);
+        cursor = win.current;
+    }
+    let floor = service.generation();
+    drop(service);
+    let mut service = Operator::resume(
+        Store::open_existing(&path, [6; 32]).unwrap(),
+        &host,
+        base.group_id(),
+        floor,
+    )
+    .unwrap();
+    let catchup = rpc!(service, host, b, bob, since, &base).unwrap();
+    assert_eq!(catchup.suffix.len(), 2);
+    assert!(catchup.current == cursor);
+    let mut installed = base;
+    for (step, wire) in catchup.suffix.iter().zip(wires) {
+        assert_eq!(step.action(), Action::SelfUpdated);
+        assert!(step.actor() == &writer.pin && step.subject() == step.actor());
+        assert_eq!(step.commit(), wire);
+        installed = installed
+            .apply_self_update(
+                step,
+                &mut policy,
+                (&mut reader.group, &reader.provider),
+                &reader.pin,
+                step.revision(),
+            )
+            .unwrap();
+        assert!(installed.matches_public_head(&policy.head()));
+    }
+    assert!(installed == cursor);
+    assert!(
+        policy.head()
+            == Head::from_roster(&verified_roster(&writer.group, &writer.pin).unwrap(), 2)
+    );
+    let active = || verified_roster(&reader.group, &reader.pin).unwrap();
+    let mut review = Review {
+        head: policy.head(),
+        approved,
+        local: reader.pin.clone(),
+        exact: Zeroizing::new(policy.encode_checkpoint(&active()).unwrap()),
+    };
+    assert_eq!(
+        rpc!(
+            service,
+            host,
+            b,
+            bob,
+            reopen,
+            &mut review,
+            active(),
+            (1, &original)
+        )
+        .err(),
+        Some(ReopenError::Ordering(Error::StaleRecord))
+    );
+    let revision = local.commit(1, &review.exact).unwrap();
+    rpc!(service, host, b, bob, register, &installed, revision).unwrap();
+    let (revision, bytes) = local.read().unwrap().unwrap();
+    let bytes = Zeroizing::new(bytes);
+    let mut restored = rpc!(
+        service,
+        host,
+        b,
+        bob,
+        reopen,
+        &mut review,
+        active(),
+        (revision, &bytes)
+    )
+    .unwrap();
+    assert!(restored.head() == policy.head());
+    assert_eq!(restored.role(&writer.pin), Some(Member));
+    assert_eq!(restored.history().len(), 2);
+    assert!(
+        restored
+            .history()
+            .iter()
+            .all(|e| e.action == Action::SelfUpdated
+                && e.actor == writer.pin
+                && e.subject == writer.pin)
+    );
+
+    // A dishonest member could label an encrypted Remove as a self-update.
+    // The operator cannot see the proposal. The receiver must stop before merge.
+    let (remove, _, _) = writer
+        .group
+        .remove_members(
+            &writer.provider,
+            &writer.signer,
+            &[reader.group.own_leaf_index()],
+        )
+        .unwrap();
+    let disguised = Proposal::self_update(writer.pin.clone(), remove.to_bytes().unwrap()).unwrap();
+    rpc!(service, host, a, alice, select, &installed, disguised).unwrap();
+    let bad = rpc!(service, host, b, bob, since, &installed).unwrap();
+    assert_eq!(
+        installed
+            .apply_self_update(
+                &bad.suffix[0],
+                &mut restored,
+                (&mut reader.group, &reader.provider),
+                &reader.pin,
+                3
+            )
+            .err(),
+        Some(Error::Invalid)
+    );
+    assert!(restored.head() == policy.head());
+    assert_eq!(reader.group.epoch().as_u64(), installed.epoch());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn successor_orders_encrypted_creator_removal_then_fresh_admission() {
+    let (
+        Peer {
+            provider: pa,
+            signer: sa,
+            pin: alice_pin,
+            mut group,
+            ..
+        },
+        Peer {
+            provider: pb,
+            signer: sb,
+            credential: cb,
+            pin: bob_pin,
+            group: creator,
+        },
+    ) = pair();
     let head = Head::from_roster(&verified_roster(&group, &alice_pin).unwrap(), 0);
     let base = View::initial(
         &head,
