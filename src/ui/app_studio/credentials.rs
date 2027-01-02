@@ -346,7 +346,7 @@ impl Panel<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Change, ROUTE, Rc, Settings, Step, valid_endpoint};
 
     #[test]
     fn only_exact_provider_routes_reach_review() {
