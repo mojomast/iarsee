@@ -1,6 +1,6 @@
 use iarsee_workspaces::{
-    Application, BundledTemplate, Error, Panel, Permission, RecipePosition, Template, Theme,
-    Widget, WorkspaceRecipe, MAX_TEMPLATE_BYTES,
+    Application, BundledTemplate, Error, Panel, Permission, PixelBoard, RecipePosition, Template,
+    Theme, Widget, WorkspaceRecipe, MAX_TEMPLATE_BYTES,
 };
 use serde_json::json;
 
@@ -221,4 +221,94 @@ fn duplicates_have_fresh_state_and_separate_app_reviews() {
     assert!(recipe.revert());
     assert_eq!(first.export_json().unwrap(), bytes);
     assert_eq!(second.export_json().unwrap(), bytes);
+}
+
+#[test]
+fn sprite_v1_round_trip_contains_only_numeric_pixels_and_version() {
+    let mut pixels = [[0; 16]; 16];
+    for color in 0..PixelBoard::PALETTE_SIZE {
+        pixels[3][usize::from(color)] = color;
+    }
+    pixels[15][0] = 11;
+    let bytes = PixelBoard::export_sprite_json(&pixels).unwrap();
+    let document: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(document, json!({"version": 1, "pixels": pixels}));
+    assert_eq!(PixelBoard::import_sprite_json(&bytes).unwrap(), pixels);
+    assert!(WorkspaceRecipe::import_json(&bytes).is_err());
+    let template = BundledTemplate::CreativeStudio
+        .template()
+        .export_json()
+        .unwrap();
+    assert!(PixelBoard::import_sprite_json(&template).is_err());
+}
+
+#[test]
+fn sprite_size_limit_includes_whitespace_and_trailing_bytes() {
+    let pixels = [[15; 16]; 16];
+    let mut bytes = PixelBoard::export_sprite_json(&pixels).unwrap();
+    assert!(bytes.len() < PixelBoard::MAX_SPRITE_BYTES);
+    bytes.push(b'!');
+    assert!(PixelBoard::import_sprite_json(&bytes).is_err());
+    bytes.pop();
+    bytes.resize(PixelBoard::MAX_SPRITE_BYTES, b' ');
+    assert_eq!(PixelBoard::import_sprite_json(&bytes).unwrap(), pixels);
+    bytes.push(b' ');
+    assert!(PixelBoard::import_sprite_json(&bytes).is_err());
+}
+
+#[test]
+fn sprite_rejects_wrong_dimensions_and_invalid_palette_indices() {
+    for (rows, columns) in [(15, 16), (17, 16), (16, 15), (16, 17), (8, 32)] {
+        let document = json!({"version": 1, "pixels": vec![vec![0; columns]; rows]});
+        assert!(PixelBoard::import_sprite_json(&serde_json::to_vec(&document).unwrap()).is_err());
+    }
+    let mut pixels = [[0; 16]; 16];
+    let mut document = json!({"version": 1, "pixels": pixels});
+    for color in [PixelBoard::PALETTE_SIZE, u8::MAX] {
+        pixels[15][15] = color;
+        assert!(PixelBoard::export_sprite_json(&pixels).is_err());
+    }
+    for invalid in [
+        json!(16),
+        json!(255),
+        json!(-1),
+        json!(0.5),
+        json!("1"),
+        json!(null),
+    ] {
+        document["pixels"][15][15] = invalid;
+        assert!(PixelBoard::import_sprite_json(&serde_json::to_vec(&document).unwrap()).is_err());
+    }
+}
+
+#[test]
+fn sprite_import_rejects_metadata_and_ambiguous_documents() {
+    let pixels = [[0; 16]; 16];
+    let base = json!({"version": 1, "pixels": pixels});
+    for key in [
+        "name",
+        "origin",
+        "text",
+        "url",
+        "id",
+        "permissions",
+        "room",
+        "other",
+    ] {
+        let mut document = base.clone();
+        document[key] = json!("private-sentinel");
+        let bytes = serde_json::to_vec(&document).unwrap();
+        let error = PixelBoard::import_sprite_json(&bytes).unwrap_err();
+        assert!(!format!("{error:?} {error}").contains("private-sentinel"));
+    }
+    for document in [
+        json!({"version": 2, "pixels": pixels}),
+        json!({"pixels": pixels}),
+        json!({"version": 1}),
+        json!([1, pixels]),
+    ] {
+        assert!(PixelBoard::import_sprite_json(&serde_json::to_vec(&document).unwrap()).is_err());
+    }
+    let duplicate = format!(r#"{{"version":1,"version":1,"pixels":{}}}"#, base["pixels"]);
+    assert!(PixelBoard::import_sprite_json(duplicate.as_bytes()).is_err());
 }

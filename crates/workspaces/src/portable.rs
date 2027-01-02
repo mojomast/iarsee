@@ -1,5 +1,6 @@
-use crate::{BundledTemplate, Error, Panel, SharedSuggestions, Template, Theme};
-use std::collections::VecDeque;
+use crate::{BundledTemplate, Error, Panel, PixelBoard, SharedSuggestions, Template, Theme};
+use serde::{Deserialize, Serialize};
+use std::{collections::VecDeque, fmt};
 
 /// A zero-based position in a shared layout, after removing the panel being moved.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,5 +113,90 @@ impl WorkspaceRecipe {
     #[cfg(not(target_family = "wasm"))]
     pub fn duplicate(&self) -> Result<crate::Launcher, crate::LaunchError> {
         crate::Launcher::new(&self.current)
+    }
+}
+
+/// Standalone palette indices in row-major order: `pixels[y][x]`.
+pub type SpritePixels = [[u8; PixelBoard::SIDE]; PixelBoard::SIDE];
+
+/// Safe to display without including any input text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpriteError {
+    TooLarge,
+    InvalidDocument,
+    UnsupportedVersion,
+    InvalidColor,
+}
+
+impl fmt::Display for SpriteError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::TooLarge => "sprite exceeds the byte limit",
+            Self::InvalidDocument => "invalid sprite document",
+            Self::UnsupportedVersion => "unsupported sprite version",
+            Self::InvalidColor => "sprite color outside the palette",
+        })
+    }
+}
+
+impl std::error::Error for SpriteError {}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SpriteDocument {
+    version: u32,
+    pixels: SpritePixels,
+}
+
+impl SpriteDocument {
+    const VERSION: u32 = 1;
+
+    fn validate(&self) -> Result<(), SpriteError> {
+        if self.version != Self::VERSION {
+            return Err(SpriteError::UnsupportedVersion);
+        }
+        if self
+            .pixels
+            .iter()
+            .flatten()
+            .any(|&c| c >= PixelBoard::PALETTE_SIZE)
+        {
+            return Err(SpriteError::InvalidColor);
+        }
+        Ok(())
+    }
+}
+
+impl PixelBoard {
+    /// Allows whitespace around a 16×16 grid. Hosts can cap reads at this limit plus one.
+    pub const MAX_SPRITE_BYTES: usize = 4096;
+
+    /// Encode only the version and numeric palette indices of a personal drawing.
+    pub fn export_sprite_json(pixels: &SpritePixels) -> Result<Vec<u8>, SpriteError> {
+        let sprite = SpriteDocument {
+            version: SpriteDocument::VERSION,
+            pixels: *pixels,
+        };
+        sprite.validate()?;
+        let bytes = serde_json::to_vec(&sprite).map_err(|_| SpriteError::InvalidDocument)?;
+        if bytes.len() > Self::MAX_SPRITE_BYTES {
+            return Err(SpriteError::TooLarge);
+        }
+        Ok(bytes)
+    }
+
+    /// Validate a standalone drawing for preview without modifying any editor state.
+    pub fn import_sprite_json(bytes: &[u8]) -> Result<SpritePixels, SpriteError> {
+        if bytes.len() > Self::MAX_SPRITE_BYTES {
+            return Err(SpriteError::TooLarge);
+        }
+        // Serde also accepts positional arrays for structs; require a named JSON object.
+        if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+            return Err(SpriteError::InvalidDocument);
+        }
+        let sprite: SpriteDocument =
+            serde_json::from_slice(bytes).map_err(|_| SpriteError::InvalidDocument)?;
+        sprite.validate()?;
+        Ok(sprite.pixels)
     }
 }
