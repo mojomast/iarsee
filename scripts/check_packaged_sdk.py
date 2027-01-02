@@ -22,7 +22,7 @@ FILES = {
     "src/lib.rs", "src/shared.rs", "src/shared/poll.rs", "src/shared/checklist.rs",
     "src/shared/pixel_board.rs", "src/shared/sequencer.rs",
     "src/lifecycle.rs", "src/transfer.rs", "examples/shared_boards.rs",
-    "examples/shared_decisions.rs",
+    "examples/shared_decisions.rs", "examples/lifecycle_review.rs",
     "examples/poll.rs", "examples/spark.rs", "examples/shared_poll.rs",
     "examples/shared_sequencer.rs", "examples/shared_dashboard.rs",
     "tests/shared.rs", "tests/checkpoints.rs",
@@ -188,7 +188,8 @@ def check(sdk, target):
                RUSTUP_AUTO_INSTALL="0")
     options = ["--locked", "-j1", "--manifest-path", str(sdk / "Cargo.toml")]
     cargo(sdk, env, "test", *options, "--all-targets")
-    for example in ("shared_poll", "shared_sequencer", "shared_dashboard", "shared_boards", "shared_decisions"):
+    for example in ("shared_poll", "shared_sequencer", "shared_dashboard", "shared_boards",
+                    "shared_decisions", "lifecycle_review"):
         cargo(sdk, env, "run", *options, "--example", example)
     check_starter(sdk, dict(env, CARGO_TARGET_DIR=str(target / "starter")))
 
