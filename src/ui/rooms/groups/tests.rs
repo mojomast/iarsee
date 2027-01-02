@@ -33,13 +33,15 @@ fn private(text: &str) -> Private {
 fn index() -> Projection {
     Projection::Index {
         local: LOCAL,
-        card: private("card"),
+        card: Some(private("card")),
+        allow_setup: true,
         saved: vec![entry()],
     }
 }
 fn member(device: Fingerprint) -> Member {
     Member {
         device,
+        identity: device.to_vec(),
         role: Role::Member,
         name: "Same label".into(),
         change_role: true,
@@ -53,6 +55,7 @@ fn room(status: GroupStatus) -> Projection {
         members: vec![member(LOCAL), member(PEER)],
         invite: true,
         leave: true,
+        write: true,
         recent: vec![],
         truncated: false,
     })
@@ -261,7 +264,7 @@ fn stale_confirmations_and_late_events_are_inert() {
     let mut m = Model::resumed(Current(Online));
     m.click(Click::Show(Page::Confirm(Change::Leave)));
     let stale = Op::Act(m.generation, Click::Apply(Change::Leave));
-    m.invalidate();
+    m.invalidate(Refusal::Changed);
     assert!(!m.allows(stale));
     let req = m.click(Click::Load).unwrap();
     m.close();
@@ -296,9 +299,13 @@ fn creation_requires_valid_name_then_authoritative_room_and_distinct_paging_acti
     r.recent = (0..=2 * PAGE)
         .map(|_| Message {
             sender: PEER,
+            sender_identity: PEER.to_vec(),
             name: "Same label".into(),
             body: private("message"),
-            source: Source::Recovered,
+            source: Source {
+                recovered: true,
+                unconfirmed: false,
+            },
         })
         .collect();
     m.reply(req, Projection::Room(r));

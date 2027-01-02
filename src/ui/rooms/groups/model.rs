@@ -18,7 +18,6 @@ pub struct Pin {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Role {
-    Owner,
     Admin,
     Member,
 }
@@ -26,7 +25,6 @@ pub enum Role {
 impl Role {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Owner => "Owner",
             Self::Admin => "Administrator",
             Self::Member => "Member",
         }
@@ -35,9 +33,11 @@ impl Role {
 
 pub struct Member {
     pub name: String,
+    /// Exact BasicCredential identity, independent of the display label.
+    pub identity: Vec<u8>,
     pub device: Fingerprint,
     pub role: Role,
-    // Per-target hints, already filtered for self, owner and last admin.
+    // Per-target hints, already filtered for self and last admin.
     pub change_role: bool,
     pub remove: bool,
 }
@@ -49,15 +49,15 @@ pub struct Entry {
 
 pub struct Message {
     pub sender: Fingerprint,
+    pub sender_identity: Vec<u8>,
     pub name: String,
     pub body: Private,
     pub source: Source,
 }
 
-pub enum Source {
-    Live,
-    Recovered,
-    LocalUnconfirmed,
+pub struct Source {
+    pub recovered: bool,
+    pub unconfirmed: bool,
 }
 
 pub struct Room {
@@ -66,6 +66,7 @@ pub struct Room {
     pub members: Vec<Member>,
     pub invite: bool,
     pub leave: bool,
+    pub write: bool,
     /// Bounded, authenticated, newest first. Include original author pins.
     pub recent: Vec<Message>,
     pub truncated: bool,
@@ -89,7 +90,8 @@ pub struct Review {
 pub enum Projection {
     Index {
         local: Fingerprint,
-        card: Private,
+        card: Option<Private>,
+        allow_setup: bool,
         saved: Vec<Entry>,
     },
     Review(Review),
@@ -162,6 +164,7 @@ pub enum Refusal {
     Expired,
     Offline,
     Gap,
+    Removed,
     UnknownOutcome,
     Busy,
 }
@@ -170,7 +173,7 @@ impl Refusal {
     pub fn message(&self) -> &'static str {
         match self {
             Self::Unavailable => {
-                "Group service unavailable. Enable the group backend and retry. Direct LAN rooms are still separate."
+                "Group host unavailable. Reopening requires an unlocked MLS vault, independent checkpoint review and a paired live ordering service. Direct LAN rooms remain available."
             }
             Self::Locked => "Unlock your saved device, then reload groups.",
             Self::Changed => "The group or device changed. Reload and compare fingerprints again.",
@@ -190,6 +193,9 @@ impl Refusal {
             }
             Self::Gap => {
                 "History has a gap. Reopen and catch up, or request a new session if history is unavailable."
+            }
+            Self::Removed => {
+                "This device is no longer a member. Request a fresh invitation and verify both devices again."
             }
             Self::UnknownOutcome => {
                 "Outcome unknown. Do not repeat the action. Reopen and check history and membership first."
@@ -377,10 +383,22 @@ impl Model {
                     Apply(change),
                 );
             }
-            (Some(Projection::Index { saved, .. }), _) => {
-                add("Create a group", Edit(Form::Create));
-                add("Copy group card", Copy);
-                add("Join with invitation", Edit(Form::Join));
+            (
+                Some(Projection::Index {
+                    saved,
+                    card,
+                    allow_setup,
+                    ..
+                }),
+                _,
+            ) => {
+                if *allow_setup {
+                    add("Create a group", Edit(Form::Create));
+                    add("Join with invitation", Edit(Form::Join));
+                }
+                if card.is_some() {
+                    add("Copy group card", Copy);
+                }
                 if self.saved > 0 {
                     add("Previous group", Saved(self.saved - 1));
                 }
@@ -409,7 +427,9 @@ impl Model {
             }
             (Some(Projection::Room(room)), Page::Main) => {
                 if room.status.can_send() {
-                    add("Write message", Edit(Form::Compose));
+                    if room.write {
+                        add("Write message", Edit(Form::Compose));
+                    }
                     if room.invite {
                         add("Invite a device", Edit(Form::Invite));
                     }
@@ -439,10 +459,7 @@ impl Model {
                 if i + 1 < room.members.len() {
                     add("Next member", Show(Page::Members(i + 1)));
                 }
-                if room.status.can_send()
-                    && m.device != room.entry.pin.local
-                    && m.role != Role::Owner
-                {
+                if room.status.can_send() && m.device != room.entry.pin.local {
                     if m.change_role {
                         let (label, role) = match m.role {
                             Role::Admin => ("Make member…", Role::Member),
@@ -493,10 +510,8 @@ impl Model {
         self.notice = Some(reason.message());
     }
 
-    pub fn invalidate(&mut self) {
-        if self.open {
-            self.refuse(Refusal::Changed);
-        }
+    pub fn invalidate(&mut self, reason: Refusal) {
+        self.refuse(reason);
     }
 
     pub fn receive(&mut self, event: Event) -> bool {
@@ -601,7 +616,12 @@ impl Model {
             }
             (
                 Click::Copy,
-                Some(Projection::Index { card: code, .. } | Projection::Invitation { code, .. }),
+                Some(
+                    Projection::Index {
+                        card: Some(code), ..
+                    }
+                    | Projection::Invitation { code, .. },
+                ),
             ) => {
                 self.notice = Some(
                     "Clipboard history may retain a copy. Share only through a trusted channel.",
@@ -618,10 +638,7 @@ impl Model {
                 let Page::Form(form) = self.page else {
                     return None;
                 };
-                if input.trim().is_empty()
-                    || input.len() > form.limit()
-                    || input.contains(char::is_control)
-                {
+                if !iarsee_room_core::printable(&input, form.limit()) {
                     self.notice = Some("Enter one non-empty line within the size limit.");
                     return None;
                 }
