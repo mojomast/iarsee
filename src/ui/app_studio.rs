@@ -3,7 +3,7 @@
 use super::*;
 use iarsee_studio::{
     Action as Simulation, Control, Editor, MAX_PACKAGE_BYTES, Project, Session, bundled_project,
-    decode, export,
+    decode, explorer::Explorer, export,
 };
 use std::rc::Rc;
 
@@ -915,6 +915,13 @@ impl Panel<'_> {
         } else {
             header = header.child(tag("Remove a control to add another.", t.warning));
         }
+        let diagnostics = match Explorer::new(editor.project()) {
+            Ok(explorer) => explorer.diagnostics(),
+            Err(_) => {
+                header = header.child(tag("Draft hints unavailable.", t.muted));
+                Vec::new()
+            }
+        };
         let hint = "Changes apply immediately and clear both simulations. Undo and Redo use the full draft history. Back returns to labels, steps and choices.";
         col()
             .gap_2()
@@ -941,7 +948,19 @@ impl Panel<'_> {
                 if count > 1 {
                     item = item.child(self.button("Remove…", i, Op::ReviewRemoval(i)));
                 }
-                item
+                let mut hints = diagnostics
+                    .iter()
+                    .filter(|d| d.entry.position == i + 1)
+                    .map(|d| self.ui.panel_note(d.hint));
+                match hints.next() {
+                    Some(first) => col()
+                        .flex_none()
+                        .gap_1()
+                        .child(item)
+                        .child(first)
+                        .children(hints),
+                    None => item,
+                }
             }))
     }
 
