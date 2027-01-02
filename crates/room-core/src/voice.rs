@@ -2,6 +2,7 @@
 //! authenticated peer separately from signaling, and ordered local input.
 //! Disconnect on room closure or loss of the peer binding.
 
+pub mod devices;
 pub mod levels;
 pub mod timing;
 
@@ -147,6 +148,18 @@ impl VoiceCall {
     /// Mute affects only local transmission. Deafen blocks both directions.
     pub fn may_play(&self, source: MemberId, session: InstanceId) -> bool {
         self.check(source, session).is_ok() && self.phase == Phase::Answered && !self.deafened
+    }
+
+    /// Recheck once per output frame. Never fall back to the system default.
+    pub fn playback_target(
+        &self,
+        source: MemberId,
+        session: InstanceId,
+        inventory: &devices::Inventory<'_>,
+    ) -> Option<devices::EndpointId> {
+        inventory
+            .selected_output()
+            .filter(|_| self.may_play(source, session))
     }
 
     /// Update local permission, focus and input mute. A held button
@@ -296,6 +309,33 @@ mod tests {
         call.push_to_talk(false);
         call.push_to_talk(true);
         assert!(call.may_transmit(PEER, CALL));
+    }
+
+    #[test]
+    fn playback_requires_both_current_consent_and_a_selected_output() {
+        use devices::{Direction, Endpoint, EndpointId, Inventory};
+        let sink = EndpointId(7);
+        let outputs = [Endpoint {
+            id: sink,
+            direction: Direction::Output,
+            label: "Test output",
+            is_default: true,
+        }];
+        let mut inventory = Inventory::default();
+        inventory.refresh(&outputs).unwrap();
+        let mut call = VoiceCall::incoming(&room(), PEER, CALL).unwrap();
+        call.controls(true, true, false);
+        call.answer(PEER, CALL).unwrap();
+        assert_eq!(call.playback_target(PEER, CALL, &inventory), None);
+        inventory.select_output(sink).unwrap();
+        assert_eq!(call.playback_target(PEER, CALL, &inventory), Some(sink));
+        assert_eq!(call.playback_target(PEER, OTHER, &inventory), None);
+        call.set_deafened(true);
+        assert_eq!(call.playback_target(PEER, CALL, &inventory), None);
+        inventory.refresh(&[]).unwrap();
+        inventory.refresh(&outputs).unwrap();
+        call.set_deafened(false);
+        assert_eq!(call.playback_target(PEER, CALL, &inventory), None);
     }
 
     #[test]
