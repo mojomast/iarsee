@@ -1,7 +1,8 @@
-//! Bounded, inert project descriptions and an offline synthetic simulator.
+//! Inert project descriptions and bounded local and shared control state.
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+pub mod live;
 pub mod review;
 pub mod simulation;
 pub mod source_edit;
@@ -447,7 +448,7 @@ pub struct View {
     pub controls: Vec<ViewControl>,
 }
 
-/// State belongs to this instance only; no participant or action leaves the process.
+/// Local reducer. The host supplies scoped actor names and transports edits separately.
 pub struct Session {
     project: Project,
     counters: BTreeMap<String, i32>,
