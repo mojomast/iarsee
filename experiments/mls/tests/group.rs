@@ -88,15 +88,38 @@ impl Device {
     }
 
     fn receive(&self, group: &mut MlsGroup, wire: &[u8], sender: &Self, text: &[u8]) {
-        let ProtocolMessage::PrivateMessage(message) = protocol_message(wire) else {
-            panic!("expected encrypted application message");
-        };
-        let processed = group.process_message(&self.provider, message).unwrap();
-        assert!(pinned_sender(group, &processed, &[&sender.credential]));
+        let payload = self
+            .open_application(group, wire, &sender.credential)
+            .unwrap();
+        assert_eq!(payload, text);
+    }
+
+    fn open_application(
+        &self,
+        group: &mut MlsGroup,
+        wire: &[u8],
+        expected: &CredentialWithKey,
+    ) -> Result<Vec<u8>, Rejection> {
+        let message = decode(wire)?;
+        // The sender index must refer to the very roster we check below.
+        if message.group_id() != group.group_id() || message.epoch() != group.epoch() {
+            return Err(Rejection::WrongGroupOrEpoch);
+        }
+        if message.content_type() != ContentType::Application
+            || !matches!(message, ProtocolMessage::PrivateMessage(_))
+        {
+            return Err(Rejection::InvalidMessage);
+        }
+        let processed = group
+            .process_message(&self.provider, message)
+            .map_err(|_| Rejection::InvalidMessage)?;
+        if !pinned_sender(group, &processed, &[expected]) {
+            return Err(Rejection::UnpinnedSender);
+        }
         let ProcessedMessageContent::ApplicationMessage(message) = processed.into_content() else {
-            panic!("expected application payload");
+            return Err(Rejection::InvalidMessage);
         };
-        assert_eq!(message.into_bytes(), text);
+        Ok(message.into_bytes())
     }
 
     fn apply_commit(
@@ -104,36 +127,44 @@ impl Device {
         group: &mut MlsGroup,
         wire: &[u8],
         pins: &[&CredentialWithKey],
-    ) -> Result<(), CommitRejection> {
-        let message = protocol_message(wire);
+    ) -> Result<(), Rejection> {
+        let message = decode(wire)?;
         if message.group_id() != group.group_id() || message.epoch() != group.epoch() {
-            return Err(CommitRejection::WrongGroupOrEpoch);
+            return Err(Rejection::WrongGroupOrEpoch);
         }
-        let processed = group.process_message(&self.provider, message).unwrap();
+        if message.content_type() != ContentType::Commit {
+            return Err(Rejection::InvalidMessage);
+        }
+        let processed = group
+            .process_message(&self.provider, message)
+            .map_err(|_| Rejection::InvalidMessage)?;
         if !pinned_sender(group, &processed, pins) {
-            return Err(CommitRejection::UnpinnedSender);
+            return Err(Rejection::UnpinnedSender);
         }
         let sender_credential = processed.credential().clone();
         let ProcessedMessageContent::StagedCommitMessage(commit) = processed.into_content() else {
-            panic!("expected staged Commit");
+            return Err(Rejection::InvalidMessage);
         };
         // This fixture handles inline adds/removes and self-updates. It has no
         // policy for accepting separately proposed updates or changing pins.
-        assert!(commit.update_proposals().next().is_none());
+        if commit.update_proposals().next().is_some() {
+            return Err(Rejection::UnsupportedProposal);
+        }
         if let Some(leaf) = commit.update_path_leaf_node()
             && (leaf.credential() != &sender_credential
                 || !is_pinned(pins, leaf.credential(), leaf.signature_key().as_slice()))
         {
-            return Err(CommitRejection::UnpinnedLeaf);
+            return Err(Rejection::UnpinnedLeaf);
         }
         for add in commit.add_proposals() {
             let leaf = add.add_proposal().key_package().leaf_node();
             if !is_pinned(pins, leaf.credential(), leaf.signature_key().as_slice()) {
-                return Err(CommitRejection::UnpinnedLeaf);
+                return Err(Rejection::UnpinnedLeaf);
             }
         }
-        group.merge_staged_commit(&self.provider, *commit).unwrap();
-        Ok(())
+        group
+            .merge_staged_commit(&self.provider, *commit)
+            .map_err(|_| Rejection::MergeFailed)
     }
 }
 
@@ -159,7 +190,10 @@ fn pinned_sender(
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum CommitRejection {
+enum Rejection {
+    InvalidMessage,
+    UnsupportedProposal,
+    MergeFailed,
     WrongGroupOrEpoch,
     UnpinnedSender,
     UnpinnedLeaf,
@@ -183,7 +217,9 @@ impl CommitLog {
     }
 
     fn accept(&mut self, wire: &[u8]) -> bool {
-        let message = protocol_message(wire);
+        let Ok(message) = decode(wire) else {
+            return false;
+        };
         if message.content_type() != ContentType::Commit
             || message.group_id() != &self.group_id
             || message.epoch().as_u64() != self.first_epoch + self.commits.len() as u64
@@ -202,10 +238,14 @@ impl CommitLog {
 }
 
 fn protocol_message(wire: &[u8]) -> ProtocolMessage {
+    decode(wire).unwrap()
+}
+
+fn decode(wire: &[u8]) -> Result<ProtocolMessage, Rejection> {
     MlsMessageIn::tls_deserialize_exact(wire)
-        .unwrap()
+        .map_err(|_| Rejection::InvalidMessage)?
         .try_into_protocol_message()
-        .unwrap()
+        .map_err(|_| Rejection::InvalidMessage)
 }
 
 fn three_member_group(
@@ -340,7 +380,7 @@ fn offline_creator_replays_ordered_commits_and_rejoins_the_exchange() {
     assert_eq!(alice_group.epoch(), offline_epoch);
     assert_eq!(
         alice.apply_commit(&mut alice_group, &remove, &pins),
-        Err(CommitRejection::WrongGroupOrEpoch)
+        Err(Rejection::WrongGroupOrEpoch)
     );
     assert!(
         alice_group
@@ -362,7 +402,7 @@ fn offline_creator_replays_ordered_commits_and_rejoins_the_exchange() {
     }
     assert_eq!(
         alice.apply_commit(&mut alice_group, &add, &pins),
-        Err(CommitRejection::WrongGroupOrEpoch)
+        Err(Rejection::WrongGroupOrEpoch)
     );
     alice.receive(&mut alice_group, &wire, &bob, removed);
 
@@ -408,15 +448,79 @@ fn valid_mls_commit_does_not_authorize_an_unpinned_signing_key() {
     let old_pins = [&alice.credential, &bob.credential, &carol.credential];
     assert_eq!(
         alice.apply_commit(&mut alice_group, &change, &old_pins),
-        Err(CommitRejection::UnpinnedLeaf)
+        Err(Rejection::UnpinnedLeaf)
     );
     // Carol has independently re-paired. The signing key of the old leaf is
     // stale even though the proposed replacement matches her current pin.
     let new_pins = [&alice.credential, &new_bob.credential, &carol.credential];
     assert_eq!(
         carol.apply_commit(&mut carol_group, &change, &new_pins),
-        Err(CommitRejection::UnpinnedSender)
+        Err(Rejection::UnpinnedSender)
     );
     assert_eq!(alice_group.epoch(), before);
     assert_eq!(carol_group.epoch(), before);
+}
+
+#[test]
+fn peers_replace_a_lost_creator_and_reject_the_superseded_pin() {
+    let alice = Device::new("alice");
+    let bob = Device::new("bob");
+    let carol = Device::new("carol");
+    let (mut lost, mut b, mut c) = three_member_group(&alice, &bob, &carol);
+    let mut log = CommitLog::new(&b);
+    let delayed = alice.send(&mut lost, b"before device loss");
+
+    let (remove, _, _) = b
+        .remove_members(&bob.provider, &bob.signer, &[lost.own_leaf_index()])
+        .unwrap();
+    assert!(log.accept(&remove.to_bytes().unwrap()));
+    b.merge_pending_commit(&bob.provider).unwrap();
+    let survivors = [&bob.credential, &carol.credential];
+    let selected = log.next(&c).unwrap();
+    carol.apply_commit(&mut c, selected, &survivors).unwrap();
+    let private = bob.send(&mut b, b"between memberships");
+    carol.receive(&mut c, &private, &bob, b"between memberships");
+
+    // Independent re-pairing supplies a fresh key for the same fixture label.
+    let replacement = Device::new("alice");
+    let pins = [&replacement.credential, &bob.credential, &carol.credential];
+    let (add, welcome, _) = c
+        .add_members(
+            &carol.provider,
+            &carol.signer,
+            &[replacement.key_package_for(&carol)],
+        )
+        .unwrap();
+    assert!(log.accept(&add.to_bytes().unwrap()));
+    c.merge_pending_commit(&carol.provider).unwrap();
+    let selected = log.next(&b).unwrap();
+    bob.apply_commit(&mut b, selected, &pins).unwrap();
+    let mut fresh = replacement.join(&welcome.to_bytes().unwrap(), &pins);
+    assert_eq!(fresh.members().count(), 3);
+    assert!(
+        fresh
+            .process_message(&replacement.provider, protocol_message(&private))
+            .is_err()
+    );
+    assert_eq!(
+        bob.open_application(&mut b, &delayed, &replacement.credential),
+        Err(Rejection::WrongGroupOrEpoch)
+    );
+    let current = replacement.send(&mut fresh, b"new device");
+    assert_eq!(
+        bob.open_application(&mut b, &current, &alice.credential),
+        Err(Rejection::UnpinnedSender)
+    );
+    carol.receive(&mut c, &current, &replacement, b"new device");
+    assert_eq!(
+        carol.open_application(&mut c, &current, &replacement.credential),
+        Err(Rejection::InvalidMessage)
+    );
+    let reply = carol.send(&mut c, b"welcome back");
+    bob.receive(&mut b, &reply, &carol, b"welcome back");
+    replacement.receive(&mut fresh, &reply, &carol, b"welcome back");
+    assert!(
+        lost.process_message(&alice.provider, protocol_message(&reply))
+            .is_err()
+    );
 }

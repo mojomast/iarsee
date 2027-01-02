@@ -18,12 +18,11 @@ cargo fetch --locked --manifest-path experiments/mls/Cargo.toml
 cargo test --offline --locked -j 1 --manifest-path experiments/mls/Cargo.toml
 ```
 
-The fetch step populates Cargo's dependency cache. The test itself uses independent in-memory device providers and passes serialized MLS KeyPackages, Welcomes, Commits, and application ciphertext as byte buffers. Alice starts a three-member group; Bob sends to both peers. With Alice offline, Carol sends to Bob, Bob adds Dana, and Dana sends to both online peers. Carol then removes Dana. The test checks that Dana cannot process an earlier epoch's message on joining or a fresh message after removal, and that the remaining online members still exchange messages. Alice stays on the roster; the test does not verify her reconnect, delayed messages, persistence, or transport.
+The fetch step populates Cargo's dependency cache. Tests pass serialized MLS KeyPackages, Welcomes, Commits and application ciphertext between independent device providers. All names are synthetic. The fixture supplies preverified credential and public signing key pairs.
 
-The expanded test then replays the two missing membership Commits to Alice
-and verifies three-way messaging at the new epoch. An in-memory sequencer
-chooses one Commit per epoch. Device keys are pinned by the fixture.
-Network reconnection, persistent delivery and application history are open.
+- **Offline creator:** Alice starts a three-member group. Bob adds Dana while Alice is offline; Carol discards a competing Commit and later removes Dana. Dana cannot read messages from before admission or after removal. Alice replays both ordered Commits, compares her roster and epoch authenticator with both peers and resumes three-way messaging.
+- **Lost creator:** Bob removes Alice. Carol admits a freshly paired device with the same label and a new key. The replacement cannot read the intervening message. The lost device cannot read a fresh reply. A stale sender pin, a delayed prior-epoch frame and a duplicate application ciphertext are rejected.
+- **Sender validation:** OpenMLS processes messages before the fixture checks the authenticated sender against the current leaf and expected pin. The fixture only accepts current-epoch private application messages. A valid signature alone cannot authorize a changed signing key or a Commit from a superseded sender.
 
 ## Threat model and integration constraints
 
