@@ -52,6 +52,14 @@ advance an integration gate. Each worker owns its listed paths only.
 | C4 restart | `f2133b9`, `team-restart-qa`, `crates/native/tests/exchange.rs` | exchange API → two restored devices and encrypted stores | VERIFIED `601736d` (worker `da323ce`), six integration tests | test receipt loss, receive-only and mismatched bindings |
 | C4 desktop | `f2133b9`, coordinator, `src/ui/rooms*`, IRC guards, root lock, docs and isolated `target/team-pair` | saved devices and live verified session → explicit creation, offline queue and reviewed exchange | VERIFIED on loopback `0fc30f8`, `77db4b1`, fixture `392bfdf` | no automatic traffic, display pending and received text separately |
 | C4 review | `0fc30f8` code, two read-only reviewers, Rooms UI and docs | verify cancellation, retention, keyboard review and current product claims | COMPLETE | retain uncertain writes, serialize cancelled vault work, clarify restart scope |
+| C5 messaging | `e011e1f`, `team-c5-messages`, `src/ui/rooms.rs` and `src/ui/rooms/` | C4 → room navigation, unread indicator and message states | ACTIVE | no silent delivery, background vault reads or new grants |
+| C5 groups | `e011e1f`, `team-c5-mls`, `experiments/mls/` | OpenMLS → protected headless recovery and removal | ACTIVE | verify authenticated participants, document external freshness assumptions |
+| C5 SDK | `e011e1f`, `team-c5-sdk`, `sdk/` library, examples and tests | shared app contract → poll starter and simulation | ACTIVE | scope, gap recovery, revocation and convergence |
+| C5 layouts | `e011e1f`, `team-c5-layout`, `crates/workspaces/` | local layout and reviewed templates → Creative Studio and Friends | ACTIVE | personal state stays local, fresh identities, no transferred permissions |
+| C5 asynchronous delivery | `e011e1f`, `team-c5-mail`, `experiments/mailbox/` | local encrypted mailbox → non-overlapping uptime | ACTIVE | bounded retention, metadata disclosure, no service deployment |
+| C5 platform | `e011e1f`, `team-c5-vault`, outbox storage tests and `docs/outbox-verification.md` | isolated vault probe and failure recovery | ACTIVE | explicit opt-in, disposable profile, cleanup |
+| C5 Studio | `e011e1f`, `team-c5-studio`, `crates/studio/` | local declarative app project → inspection, edit, preview and remix | ACTIVE | never execute received code or inherit grants |
+| C5 integration | `e011e1f`, coordinator, shared UI outside Rooms, CI, verification, acceptance harness, docs and PR #5 | assemble reviewed commits and verify on the integration branch | ACTIVE | distinguish desktop, loopback and headless tests; HOLD distribution |
 
 Checkpoint order: **A** two encrypted headless clients, **B** two LAN
 desktops, **C** protected restart and catch-up, **D** group without

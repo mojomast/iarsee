@@ -3,7 +3,10 @@
 ## Private LAN rooms
 
 Use the **0.2.0 Independence development build** on both devices.
-Start with `/rooms` or **Chat → Private LAN rooms**. No IRC connection,
+Start with `/rooms` or **Chat → Private LAN rooms**. On the welcome
+screen, **Device & saved messages** opens the same controls. Use the
+arrow keys and Enter to select a choice, or type `/start` to return.
+Opening this panel does not read saved credentials. No IRC connection,
 account, public relay or internet service is required. The devices must
 be reachable over IPv4. A firewall or guest Wi-Fi isolation can prevent
 this. To try two separate profiles on one machine, enter `127.0.0.1`.

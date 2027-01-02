@@ -27,7 +27,7 @@ impl Iarsee {
             ),
             (
                 "LAN rooms",
-                "/rooms native private chat",
+                "/rooms native private chat saved restore device identity recover draft outbox messages workspace return",
                 Choice::Room(rooms::Action::Home),
             ),
             (
@@ -306,6 +306,7 @@ impl Iarsee {
                                 | Overlay::Unread
                                 | Overlay::Shortcuts
                                 | Overlay::Rooms
+                                | Overlay::Welcome
                         )
                     )
                 {
@@ -417,19 +418,7 @@ impl Iarsee {
         match panel {
             Overlay::Welcome => (
                 Glyph::Mark,"Welcome to iarsee", format!("{}  /  {}",crate::VERSION,crate::CODENAME),
-                col().gap_2()
-                    .child(self.panel_note("Your conversations. Your applications. Your rules."))
-                    .children([
-                        ("01","Create room","Invite one verified guest on your LAN.",Choice::Room(rooms::Action::Create)),
-                        ("02","Join room","Share your public device card and preview a host’s invitation.",Choice::Room(rooms::Action::Join)),
-                        ("03","Connect to IRC","Set up TLS, a nickname and an optional saved login.",Choice::Open(Overlay::Connect)),
-                        ("04","Explore the Lab","Try chat and apps in the offline #lounge.",Choice::Run("/demo".into())),
-                    ].into_iter().enumerate().map(|(i,(number,title,hint,action))|self.tap(title,action,cx)
-                        .p_3().gap_3().border_1().border_color(rgb(if self.choice==i{self.ws.theme.accent}else{self.ws.theme.border})).bg(rgb(self.ws.theme.bg))
-                        .child(self.display(number,self.ws.theme.accent,16.))
-                        .child(col().flex_1().child(tag(title,self.ws.theme.text)).child(self.panel_note(hint)))
-                        .child(self.icon(Glyph::ChevronRight,13.,self.ws.theme.secondary))))
-                    .into_any_element(),
+                self.welcome_panel(cx).into_any_element(),
                 self.panel_action("What's new",Choice::Open(Overlay::About),true,cx).into_any_element()
             ),
             Overlay::Rooms => (

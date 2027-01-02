@@ -1,6 +1,7 @@
 ## iarsee 0.2.0 · Independence — unreleased
 
-The integration branch adds a four-choice welcome panel, private direct
+The integration branch adds a welcome panel with a shortcut to saved
+messages and device management, private direct
 LAN rooms, an independent device identity and two consent-based room apps.
 If a connection breaks while both clients are open, the same two devices can
 [reconnect](GUIDE.md#reconnect-after-an-interruption) with a fresh invitation.

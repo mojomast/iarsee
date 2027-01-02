@@ -44,6 +44,7 @@ mod phosphor;
 mod pixel_icons;
 mod shell;
 mod timeline;
+mod welcome;
 
 pub mod menu_actions {
     gpui_kit::actions!(
@@ -1157,22 +1158,11 @@ impl Iarsee {
             (false, "up" | "down" | "tab")
                 if self.overlay == Some(Overlay::Welcome) && !k.modifiers.control =>
             {
-                self.choice = (self.choice
-                    + if key == "up" || (key == "tab" && k.modifiers.shift) {
-                        3
-                    } else {
-                        1
-                    })
-                    % 4;
+                self.move_welcome_selection(key == "up" || (key == "tab" && k.modifiers.shift));
                 Choice::Dismiss
             }
             (false, "enter" | "space") if self.overlay == Some(Overlay::Welcome) => {
-                match self.choice {
-                    0 => Choice::Room(rooms::Action::Create),
-                    1 => Choice::Room(rooms::Action::Join),
-                    2 => Choice::Open(Overlay::Connect),
-                    _ => Choice::Run("/demo".into()),
-                }
+                self.welcome_action()
             }
             (_, "f10") => Choice::Menu(Menu::Iarsee),
             (_, "f1") => Choice::Open(Overlay::About),

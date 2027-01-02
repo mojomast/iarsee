@@ -2,7 +2,7 @@ name: Desktop checks
 on:
   push:
     branches: [feature/vermont, feature/ritz, integration/independence]
-    paths: ['src/**', 'crates/**', 'experiments/mls/**', 'sdk/**', 'themes/**', 'catalog/**', 'marketplace/**', 'plugins/**', 'assets/**', 'Cargo.*', 'build.rs', 'verify_portable.py', 'portable.py', '.github/workflows/**', 'scripts/**', 'packaging/linux/**', '*_macos.py', 'check_desktop.py']
+    paths: ['src/**', 'crates/**', 'experiments/**', 'sdk/**', 'themes/**', 'catalog/**', 'marketplace/**', 'plugins/**', 'assets/**', 'Cargo.*', 'build.rs', 'verify_portable.py', 'portable.py', '.github/workflows/**', 'scripts/**', 'packaging/linux/**', '*_macos.py', 'check_desktop.py']
   workflow_dispatch:
 
 permissions:
@@ -13,6 +13,19 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  independence:
+    if: github.ref == 'refs/heads/integration/independence'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Standalone protocols, applications and workspace tests
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustup override set stable
+          python3 -B scripts/check_independence.py
   verify:
     strategy:
       fail-fast: false

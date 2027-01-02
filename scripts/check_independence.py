@@ -16,9 +16,10 @@ REQUIRED = (
     "crates/room-core",
     "crates/studio",
     "crates/workspaces",
+    "crates/delivery",
     "experiments/mls",
+    "sdk",
 )
-OPTIONAL = "crates/delivery"
 
 
 def main():
@@ -30,9 +31,6 @@ def main():
     args = parser.parse_args()
 
     crates = [ROOT / name for name in REQUIRED]
-    optional = ROOT / OPTIONAL
-    if optional.exists():
-        crates.append(optional)
     missing = [str(path.relative_to(ROOT)) for crate in crates
                for path in (crate / "Cargo.toml", crate / "Cargo.lock") if not path.is_file()]
     if missing:
@@ -52,9 +50,6 @@ def main():
     print(f"Repository: {ROOT}\nTarget directory: {env['CARGO_TARGET_DIR']}\n"
           f"Offline: {args.offline or env.get('CARGO_NET_OFFLINE', '').lower() in ('true', '1')}",
           flush=True)
-    if not optional.exists():
-        print(f"Optional {OPTIONAL} absent; skipping.", flush=True)
-
     for crate in crates:
         manifest = crate / "Cargo.toml"
         commands = (
