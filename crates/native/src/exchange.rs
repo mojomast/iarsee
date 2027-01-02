@@ -76,6 +76,7 @@ pub enum HostFailure {
 // may still finish, so only report a save after the worker confirms it.
 #[derive(Default, Clone, Copy)]
 struct Progress {
+    listening: bool,
     offered: bool,
     incoming: Option<InboundStatus>,
     matching_receipt: bool,
@@ -88,6 +89,12 @@ struct Progress {
 pub struct Observation(watch::Receiver<Progress>);
 
 impl Observation {
+    /// The one-use listener is still waiting for a peer. A stopped task
+    /// closes its progress channel even if accept was cancelled mid-flight.
+    pub fn listening(&self) -> bool {
+        self.0.has_changed().is_ok() && self.0.borrow().listening
+    }
+
     /// Only populated on an error returned by a scheduled host. Missing
     /// evidence (including an aborted task) must never enable a retry.
     pub fn host_failure(&self) -> Option<HostFailure> {
@@ -643,10 +650,12 @@ impl Exchange {
                 .await
                 .map_err(|_| STOPPED)?;
             store.check()?;
+            progress.send_modify(|p| p.listening = true);
             invitation.send(host.invitation()).map_err(|_| STOPPED)?;
             store.check()?;
             // Direct bounds both accept and TLS by the invitation's 120 s deadline.
             let channel = host.accept().await.map_err(|_| STOPPED)?;
+            progress.send_modify(|p| p.listening = false);
             transfer(channel, true, review, store, &progress).await
         })
         .await;

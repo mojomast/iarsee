@@ -469,6 +469,14 @@ struct HostJob {
 }
 
 impl HostJob {
+    fn available_code(&self) -> Option<&str> {
+        self.code.as_deref().filter(|_| {
+            self.observation
+                .as_ref()
+                .is_some_and(Observation::listening)
+        })
+    }
+
     fn prepare(
         runtime: &tokio::runtime::Handle,
         mut retry: Retry,
@@ -598,7 +606,7 @@ impl Scheduled {
         match &self.phase {
             HostPhase::Waiting { due: true, .. } => Some(Op::PrepareAgain),
             HostPhase::Attempt(job) if job.confirm.is_some() => Some(Op::ConfirmHost(self.number)),
-            HostPhase::Attempt(job) if job.code.is_some() => Some(Op::CopyInvitation),
+            HostPhase::Attempt(job) if job.available_code().is_some() => Some(Op::CopyInvitation),
             _ => None,
         }
     }
@@ -612,6 +620,10 @@ impl Scheduled {
             }
             HostPhase::Attempt(job) => job,
         };
+        let retired = job.code.is_some() && job.available_code().is_none();
+        if retired {
+            job.code = None;
+        }
         match job.result.try_recv() {
             Ok(Ok((mut retry, notice))) => {
                 let schedule = retry.schedule()?;
@@ -651,7 +663,7 @@ impl Scheduled {
                     job.invitation = None;
                     return Ok(true);
                 }
-                Ok(false)
+                Ok(retired)
             }
         }
     }
@@ -841,6 +853,10 @@ impl Rooms {
                             }
                             Some(match job.result.try_recv() {
                                 Ok(Ok((_, notice))) | Ok(Err(notice)) => notice,
+                                _ if job.observation.is_none() && plan.number == 1 =>
+                                    "Preparation cancelled. This attempt sent nothing.".into(),
+                                _ if job.observation.is_none() =>
+                                    "Preparation cancelled. This attempt sent nothing. Earlier delivery remains unconfirmed.".into(),
                                 _ => job
                                     .observation
                                     .as_ref()
@@ -964,9 +980,11 @@ impl Rooms {
                     }
                 }
                 (CopyInvitation, HostPhase::Attempt(job)) => {
-                    let code = job.code.as_ref().ok_or(INVALID)?;
+                    let code = job
+                        .available_code()
+                        .ok_or("Invitation no longer available.")?;
                     inspect_invite(code)?;
-                    cx.write_to_clipboard(ClipboardItem::new_string(code.clone()));
+                    cx.write_to_clipboard(ClipboardItem::new_string(code.to_owned()));
                     self.status = Some("Copied one-use invitation. Share privately.".into());
                 }
                 (PrepareAgain, HostPhase::Waiting { retry, due: true }) => {
@@ -1311,7 +1329,12 @@ impl Rooms {
                 return false;
             };
             return match plan.poll() {
-                Ok(changed) => changed,
+                Ok(changed) => {
+                    if changed && plan.action() != Some(Op::CopyInvitation) {
+                        self.status = None;
+                    }
+                    changed
+                }
                 Err(notice) => {
                     self.close_outbox(window, cx);
                     self.status = Some(notice);
@@ -1538,7 +1561,7 @@ mod tests {
             let HostPhase::Attempt(job) = &mut plan.phase else {
                 panic!()
             };
-            let invite = job.code.take().unwrap();
+            let invite = job.available_code().unwrap().to_owned();
             assert!(job.invitation.is_none());
             let (queue, lease) = receiver().unwrap();
             let review = queue.checkpoint().unwrap();
@@ -1552,9 +1575,15 @@ mod tests {
             let report = client.join(invite).await.unwrap();
             assert!(report.received && !report.sent && !report.duplicate);
 
-            // The next UI change must close the plan on the durable receipt.
-            // Another invitation or a retry button would instead return Ok.
-            let notice = next_change(&mut plan).await.unwrap_err();
+            // The listener can retire before the receipt worker completes.
+            assert!(plan.action().is_none());
+            let notice = match next_change(&mut plan).await {
+                Ok(()) => {
+                    assert!(plan.action().is_none());
+                    next_change(&mut plan).await.unwrap_err()
+                }
+                Err(notice) => notice,
+            };
             assert!(notice.contains("Receipt confirmed for #1"));
             assert!(plan.action().is_none());
             let HostPhase::Attempt(job) = &mut plan.phase else {

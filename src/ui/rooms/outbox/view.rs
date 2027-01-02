@@ -240,13 +240,13 @@ impl Iarsee {
                         .when(*due, |p| p.child(button("Prepare another attempt", PrepareAgain, false))),
                     HostPhase::Attempt(job) if job.confirm.is_some() => panel
                         .when(plan.number > 1, |p| p.child(note("Previous delivery is unconfirmed. This sends the same message again.")))
-                        .child(note("Check both fingerprints, the address and text. Confirmation opens a temporary LAN listener, shares your address and accepts up to one incoming message. Confirm within two minutes."))
+                        .child(note("Check both fingerprints, the address and text before this attempt expires. Confirmation opens a temporary LAN listener, shares your address and accepts up to one incoming message."))
                         .child(button("Confirm · Host, send and receive", ConfirmHost(plan.number), true)),
                     HostPhase::Attempt(job) if job.observation.is_none() => panel
                         .child(note("Checking the original outbox. No connection has started.")),
                     HostPhase::Attempt(job) => panel
                         .child(note("Hosting or checking receipts. Cancelling cannot recall a message."))
-                        .when_some(job.code.as_deref(), |p, code| p
+                        .when_some(job.available_code(), |p, code| p
                             .child(self.panel_note(inspect_invite(code).unwrap_or_else(|error| error)))
                             .child(note("Share this fresh invitation privately. It expires in 120 seconds and may remain in clipboard history."))
                             .child(button("Copy exchange invitation", CopyInvitation, true))),
