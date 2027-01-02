@@ -1,6 +1,80 @@
 //! Local, read-only projections. The room owns the only strong reference to
 //! each window's lifetime token, including while GPUI is opening the window.
 use super::*;
+use std::cell::Cell;
+
+// A bounds event needs no host redraw. Keep only logical rectangles here.
+#[derive(Default)]
+pub(super) struct Placements([Cell<Option<Bounds<Pixels>>>; 2]);
+
+impl Placements {
+    fn remember(&self, panel: Panel, current: bool, bounds: WindowBounds) {
+        if current
+            && let WindowBounds::Windowed(rect) = bounds
+            && valid(&rect)
+        {
+            self.0[panel as usize].set(Some(rect));
+        }
+    }
+
+    fn get(&self, panel: Panel) -> Option<Bounds<Pixels>> {
+        self.0[panel as usize].get()
+    }
+}
+
+fn valid(rect: &Bounds<Pixels>) -> bool {
+    let Bounds { origin, size } = rect;
+    [origin.x, origin.y, size.width, size.height]
+        .into_iter()
+        .all(|v| f32::from(v).is_finite())
+        && size.width > px(0.)
+        && size.height > px(0.)
+}
+
+fn overlap(a: Bounds<Pixels>, b: Bounds<Pixels>) -> f32 {
+    let right = (a.origin.x + a.size.width).min(b.origin.x + b.size.width);
+    let bottom = (a.origin.y + a.size.height).min(b.origin.y + b.size.height);
+    let width = (right - a.origin.x.max(b.origin.x)).max(px(0.));
+    let height = (bottom - a.origin.y.max(b.origin.y)).max(px(0.));
+    f32::from(width) * f32::from(height)
+}
+
+fn placement<D: Eq>(
+    panel: Panel,
+    saved: Option<Bounds<Pixels>>,
+    preferred: Option<D>,
+    displays: impl IntoIterator<Item = (D, Bounds<Pixels>)>,
+) -> Option<(D, Bounds<Pixels>)> {
+    // Prefer the host display on ties, including when a monitor disappeared.
+    let (id, area, coverage, _) = displays
+        .into_iter()
+        .filter(|(_, area)| valid(area))
+        .map(|(id, area)| {
+            let host = preferred.as_ref() == Some(&id);
+            let coverage = saved.map_or(0., |rect| overlap(rect, area));
+            (id, area, coverage, host)
+        })
+        .max_by(|a, b| a.2.total_cmp(&b.2).then(a.3.cmp(&b.3)))?;
+    let wanted = saved.map_or(size(px(360.), px(430.)), |rect| rect.size);
+    let width = wanted.width.max(px(270.)).min(area.size.width);
+    let height = wanted.height.max(px(280.)).min(area.size.height);
+    let dx = area.size.width - width;
+    let dy = area.size.height - height;
+    let origin = if let Some(rect) = saved.filter(|_| coverage > 0.) {
+        point(
+            rect.origin.x.clamp(area.origin.x, area.origin.x + dx),
+            rect.origin.y.clamp(area.origin.y, area.origin.y + dy),
+        )
+    } else {
+        let mut x = area.origin.x + px(f32::from(dx) / 2.);
+        if saved.is_none() && area.size.width >= px(780.) {
+            x += px(if panel == Panel::Board { -186. } else { 186. });
+        }
+        point(x, area.origin.y + px(f32::from(dy) / 2.))
+    };
+    let size = size(width, height);
+    Some((id, Bounds { origin, size }))
+}
 
 struct Companion {
     host: WeakEntity<Iarsee>,
@@ -15,24 +89,34 @@ struct Companion {
 pub(super) fn open(
     panel: Panel,
     instance: [u8; 16],
+    placements: &Placements,
     window: &Window,
     cx: &mut Context<Iarsee>,
 ) -> Entity<()> {
     let host = cx.weak_entity();
     let token = cx.new(|_| ());
     let lifetime = token.downgrade();
-    let display = window.display(cx);
-    let display_id = display.as_ref().map(|d| d.id());
-    let mut bounds = Bounds::centered(display_id, size(px(360.), px(430.)), cx);
-    if display.is_some_and(|d| d.bounds().size.width >= px(780.)) {
-        bounds.origin.x += px(if panel == Panel::Board { -186. } else { 186. });
-    }
+    let preferred = window
+        .display(cx)
+        .or_else(|| cx.primary_display())
+        .map(|d| d.id());
+    let placed = placement(
+        panel,
+        placements.get(panel),
+        preferred,
+        cx.displays().into_iter().map(|d| (d.id(), d.bounds())),
+    );
     let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(bounds)),
-        window_min_size: Some(size(px(270.), px(280.))),
+        window_bounds: placed.map(|(_, bounds)| WindowBounds::Windowed(bounds)),
+        window_min_size: placed.map(|(_, bounds)| {
+            size(
+                bounds.size.width.min(px(270.)),
+                bounds.size.height.min(px(280.)),
+            )
+        }),
         // Wait for the first validated frame before activating the window.
         focus: false,
-        display_id,
+        display_id: placed.map(|(id, _)| id),
         ..Default::default()
     };
     open_window(options, cx, move |window, cx| {
@@ -40,6 +124,17 @@ pub(super) fn open(
         cx.new(|cx: &mut Context<Companion>| {
             if let (Some(owner), Some(token)) = (host.upgrade(), lifetime.upgrade()) {
                 cx.observe(&owner, |_, _, cx| cx.notify()).detach();
+                cx.observe_window_bounds(window, |this, window, cx| {
+                    if let Some(owner) = this.host.upgrade() {
+                        let host = owner.read(cx);
+                        host.rooms.apps.placements.remember(
+                            this.panel,
+                            this.current(host),
+                            window.window_bounds(),
+                        );
+                    }
+                })
+                .detach();
                 // Release also closes minimized windows and retires a replaced view.
                 cx.observe_release_in(&token, window, |_, _, window, _| window.remove_window())
                     .detach();
@@ -105,16 +200,28 @@ fn scroll_target(
 }
 
 impl Companion {
-    fn body(&self, host: &Iarsee, window: &Window) -> Option<Div> {
+    fn current(&self, host: &Iarsee) -> bool {
         let apps = &host.rooms.apps;
-        if !matches_view(
+        matches_view(
             host.room_visible(),
             &host.rooms.stage,
-            self.lifetime.upgrade().is_some(),
+            self.lifetime
+                .upgrade()
+                .is_some_and(|token| apps.owns_companion(self.panel, &token)),
             self.instance,
             apps.active_instance(self.panel),
-        ) {
+        )
+    }
+
+    fn body(&self, host: &Iarsee, window: &Window) -> Option<Div> {
+        if !self.current(host) {
             return None;
+        }
+        let apps = &host.rooms.apps;
+        // An untouched window may close without ever sending a bounds change.
+        if self.focus_on_open {
+            apps.placements
+                .remember(self.panel, true, window.window_bounds());
         }
         let t = &host.ws.theme;
         let (title, content) = match self.panel {
@@ -234,7 +341,76 @@ impl Render for Companion {
 
 #[cfg(test)]
 mod tests {
-    use super::{EndReason, Modifiers, Panel, Stage, matches_view, px, scroll_target};
+    use super::{
+        Bounds, EndReason, Modifiers, Panel, Pixels, Placements, Stage, WindowBounds, matches_view,
+        placement, point, px, scroll_target, size,
+    };
+
+    fn rect(x: f32, y: f32, width: f32, height: f32) -> Bounds<Pixels> {
+        Bounds {
+            origin: point(px(x), px(y)),
+            size: size(px(width), px(height)),
+        }
+    }
+
+    #[test]
+    fn only_current_normal_windows_change_their_own_host_placement() {
+        let saved = Placements::default();
+        let board = rect(-850., 10., 400., 500.);
+        let list = rect(80., 40., 360., 430.);
+        saved.remember(Panel::Board, true, WindowBounds::Windowed(board));
+        saved.remember(Panel::List, true, WindowBounds::Windowed(list));
+        let chat = Stage::Chat("peer".into());
+        for (owned, active) in [(false, [1; 16]), (true, [2; 16])] {
+            let current = matches_view(true, &chat, owned, [1; 16], Some(active));
+            saved.remember(Panel::Board, current, WindowBounds::Windowed(list));
+        }
+        for bounds in [
+            WindowBounds::Maximized(board),
+            WindowBounds::Fullscreen(board),
+            WindowBounds::Windowed(rect(0., 0., 0., 100.)),
+            WindowBounds::Windowed(rect(f32::NAN, 0., 400., 400.)),
+        ] {
+            saved.remember(Panel::List, true, bounds);
+        }
+        assert_eq!(saved.get(Panel::Board), Some(board));
+        assert_eq!(saved.get(Panel::List), Some(list));
+        assert_eq!(Placements::default().get(Panel::Board), None);
+    }
+
+    #[test]
+    fn reopen_uses_the_largest_overlap_and_fits_negative_displays() {
+        let displays = [
+            (1, rect(0., 0., 900., 700.)),
+            (2, rect(-800., -50., 800., 600.)),
+        ];
+        let saved = rect(-320., 200., 400., 500.);
+        assert_eq!(
+            placement(Panel::Board, Some(saved), Some(1), displays),
+            Some((2, rect(-400., 50., 400., 500.)))
+        );
+        let inside = rect(-740.5, -10., 360., 430.);
+        assert_eq!(
+            placement(Panel::Board, Some(inside), Some(1), displays),
+            Some((2, inside))
+        );
+    }
+
+    #[test]
+    fn missing_monitor_recenters_on_host_and_small_displays_bound_the_size() {
+        let saved = Some(rect(-1600., 0., 400., 500.));
+        let displays = [
+            (1, rect(0., 0., 800., 600.)),
+            (2, rect(800., 0., 900., 700.)),
+        ];
+        assert_eq!(
+            placement(Panel::List, saved, Some(1), displays),
+            Some((1, rect(200., 50., 400., 500.)))
+        );
+        let tiny = (3, rect(10., -20., 250., 240.));
+        assert_eq!(placement(Panel::List, saved, None, [tiny]), Some(tiny));
+        assert_eq!(placement(Panel::List, saved, Some(1), []), None);
+    }
 
     #[test]
     fn checklist_scroll_keys_clamp_and_leave_unhandled_keys_alone() {

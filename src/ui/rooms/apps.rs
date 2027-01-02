@@ -46,6 +46,8 @@ pub(super) struct Apps {
     list_consent: Consent,
     pub(super) contents: Snapshot,
     companions: [Option<Entity<()>>; 2],
+    // Personal geometry survives room resets, but only for this host's lifetime.
+    pub(super) placements: companion::Placements,
     color: u8,
     swatch: u8,
     pixel: (u8, u8),
@@ -80,6 +82,12 @@ impl Apps {
 
     pub(super) fn close_companions(&mut self) {
         self.companions = [None, None];
+    }
+
+    pub(super) fn owns_companion(&self, panel: Panel, token: &Entity<()>) -> bool {
+        self.companions[panel as usize]
+            .as_ref()
+            .is_some_and(|current| current.entity_id() == token.entity_id())
     }
 
     pub(super) fn label_field(&self) -> &Entity<InputState> {
@@ -143,6 +151,7 @@ impl Apps {
             list_consent: Consent::Off,
             contents: Snapshot::default(),
             companions: [None, None],
+            placements: companion::Placements::default(),
             color: 1,
             swatch: 1,
             pixel: (0, 0),
@@ -215,8 +224,13 @@ impl Apps {
         match action {
             Action::Tab(tab) => self.tab = tab,
             Action::Companion(panel, instance) if self.companion_action() == Some(action) => {
-                self.companions[panel as usize] =
-                    Some(companion::open(panel, instance, window, cx));
+                self.companions[panel as usize] = Some(companion::open(
+                    panel,
+                    instance,
+                    &self.placements,
+                    window,
+                    cx,
+                ));
             }
             Action::Allow(panel, enable) if self.tab == Some(panel) => {
                 let consent = match panel {
