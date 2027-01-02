@@ -129,6 +129,21 @@ identities and confirm the exact durable receipt before acknowledging.
 The supervisor supplies registration data and wrapping keys. The disposable
 MLS checkpoint and the gap between acceptance and reply still apply.
 
+Two additional service runs restart the recipient after durable acceptance.
+If the ACK was withheld, the new client checks the same envelope and route
+against its receipt before sending the ACK. If the ACK completed but its
+result was discarded, the new client checks for the original receipt and
+an empty queue without sending another ACK. An empty queue alone could
+also mean expiry. Neither restart receives a private MLS publication key.
+
+### Native client library
+
+`irc_mailbox::client::Client::new` borrows a local TLS device and a separately
+verified service card. It opens no connection. Each `health` or `peek` call
+requires a fresh loopback invitation matching both pins. `peek` returns
+bounded, unverified envelope metadata. It cannot authorize an ACK.
+The [CLI](main.rs) still runs the demonstration with no arguments.
+
 ### Version 3 receive lifecycle
 
 For the first delivery into a new inbox, each numbered step is one
