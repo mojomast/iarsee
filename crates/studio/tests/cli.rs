@@ -305,6 +305,32 @@ fn compare_ignores_formatting_but_reports_replaced_controls_and_altered_claims()
 }
 
 #[test]
+fn compare_exposes_a_license_only_change_and_rejects_terminal_controls() {
+    let dir = directory();
+    let mut project = iarsee_studio::bundled_project();
+    fs::write(dir.join("a.json"), iarsee_studio::export(&project).unwrap()).unwrap();
+    let mut compare_license = |license: &str| {
+        project.lineage[0].license = license.into();
+        fs::write(dir.join("b.json"), serde_json::to_vec(&project).unwrap()).unwrap();
+        cli(&dir, &["compare", "a.json", "b.json"], "")
+    };
+
+    let changed = compare_license("CC0-1.0\u{200b}");
+    assert!(changed.status.success());
+    let text = output(&changed);
+    assert!(!text.contains("No project changes."));
+    assert!(text.contains("Controls: unchanged"));
+    assert!(text.contains(r#"- license: "CC0-1.0""#));
+    assert!(text.contains(r#"+ license: "CC0-1.0\u{200b}""#));
+    assert!(!text.contains('\u{200b}'));
+
+    let invalid = compare_license("CC0-1.0\x1b[2K");
+    assert!(!invalid.status.success());
+    assert!(invalid.stdout.is_empty());
+    assert_eq!(invalid.stderr, b"b.json: invalid attribution\n");
+}
+
+#[test]
 fn compare_bounds_output_even_for_disjoint_full_projects() {
     let dir = directory();
     for prefix in ["a", "b"] {
