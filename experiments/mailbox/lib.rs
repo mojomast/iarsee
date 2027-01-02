@@ -1,6 +1,7 @@
 //! Experimental one-operation loopback mailbox. No automatic connections.
 pub mod client;
 mod mls;
+pub mod persistent;
 mod queue;
 mod receipt;
 mod service;
