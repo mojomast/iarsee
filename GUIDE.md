@@ -47,7 +47,10 @@ Wi-Fi isolation can prevent pairing. For two profiles on one machine, use `127.0
    keys, Page Up/Down or Home/End. Hiding Rooms closes both extra windows.
    Reopening one manually during this launch reuses its last normal position
    and size, adjusted to fit a connected display.
-   Either person can revoke sharing. A new grant starts with blank state.
+   **Revoke & clear** on either device closes that app's window and
+   clears both approvals. To start again, wait until both devices show
+   **Allow sharing**. Approve on both, then reopen the window manually.
+   The app starts blank.
    Rooms retain up to 128 chat lines in memory. Unconfirmed outgoing lines
    take priority over older incoming and delivered messages. At 64 unconfirmed
    messages, sending pauses and your draft stays in place until you try again.
@@ -147,7 +150,7 @@ remembered open fails. This option never connects or approves a send.
    If the outbox will not open, **Forget in-memory copy…** on the Rooms
    home screen offers a separate confirmation without displaying the text
    or accessing the vault. This can discard the only copy of an unsaved
-   message. Forgetting cannot undo a completed save.
+   message. A pending save may still finish after you forget the copy.
    After restarting, check the queue before typing the message again.
 4. Both people open their outboxes. By default each only receives. To send,
    choose **Include first message**. Queue or clear unsaved text first.
@@ -169,11 +172,11 @@ Up to 64 outgoing messages of 4,096 UTF-8 bytes each can wait locally.
 Text leaves the queue when the sender saves the matching receipt. If saving
 fails, the original item may still be pending. Only the last 64 incoming messages are
 kept. Deleting the outbox removes the local queue, received messages and
-key after confirmation. Retrying a missing save or confirming deletion
-checks both the revision and the contents of the reviewed queue. This
-check lasts only while that review is in memory. Your peer and backups
-may retain copies. Replacing
-one side with an old backup can disrupt delivery. Start a fresh outbox on
+key after confirmation. Before retrying a save, starting an exchange or
+deleting the outbox, iarsee checks the reviewed revision and contents.
+These checks last only while that review is in memory. Your peer and
+backups may retain copies. Replacing one side with an old backup can
+disrupt delivery. Start a fresh outbox on
 both devices if their histories disagree.
 
 ### Save a personal room layout
@@ -189,9 +192,11 @@ discards live chat and the current draft.
 2. Choose **Review save…** and then **Confirm save**. This replaces the
    profile's encrypted layout after checking the revision you reviewed.
 3. Choose **Use saved layout this launch** to apply it. After restarting,
-   restore your device and repeat this step in **Personal layout**. You can
+   choose **Restore identity**, then **Personal layout** and repeat this step. You can
    override the starting view during setup. Reconnect uses Classic.
-   Both people must approve an app before you can reopen its window manually.
+   For example, choose Developer or open the Checklist tab after pairing.
+   Approve sharing on both devices, then choose **Open read-only window**.
+   This restores the position and size. Your old checklist entries stay cleared.
 4. To remove the saved settings, choose **Clear saved layout…** and
    **Confirm clear**. This writes an empty record. The database, separate
    vault key and current launch settings remain. Backups may retain older
@@ -226,7 +231,8 @@ text or save it for the [workspace example](crates/workspaces/README.md).
 To use a suggestion, copy the JSON and choose **Review template from
 clipboard** in your own setup. Check the proposed starting view. Choose
 **Keep current view** to go back unchanged or **Use for this setup** to
-select it once. LAN rooms accept only the four built-in templates, up
+select it once. Esc cancels the entire setup and clears the entered details.
+LAN rooms accept only the four built-in templates, up
 to 8 KiB. The desktop uses only the starting view. Your theme, saved layout
 and window positions stay local. Pairing, fingerprint verification and each
 app approval are separate steps. Reconnect always starts in Classic.

@@ -186,7 +186,11 @@ iarsee-sdk = { path = "../sdk" }
 
 1. Copy [shared_poll.rs](examples/shared_poll.rs) over `meeting-demo/src/main.rs`.
    Run `cargo run --offline --manifest-path meeting-demo/Cargo.toml` from the
-   parent folder. The first run creates the new project's own lockfile.
+   parent folder. Use this command in place of the example command at the
+   top of the copied file. The first run creates the project's own lockfile.
+   To prepare it before a locked build, run
+   `cargo generate-lockfile --offline --manifest-path meeting-demo/Cargo.toml`.
+   Keep that lockfile: the starter can resolve different versions from the SDK.
 2. To customize the model, copy [poll.rs](src/shared/poll.rs) to
    `meeting-demo/src/poll.rs`. Replace its `use super::{...};` line with
    `use iarsee_sdk::shared::{Error, Participant, SharedApp};`. Give `PACKAGE`
