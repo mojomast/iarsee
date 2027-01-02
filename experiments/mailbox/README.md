@@ -1,4 +1,4 @@
-# Local offline mailbox
+# Experimental local mailbox
 
 Run from the repository root with the locked dependencies cached, including
 those of [iarsee-private-store](../../crates/private-store) for native tests.
@@ -10,6 +10,10 @@ cargo test --manifest-path experiments/mailbox/Cargo.toml --offline --locked -j1
 cargo clippy --manifest-path experiments/mailbox/Cargo.toml --offline --locked -j1 --all-targets -- -D warnings
 cargo fmt --manifest-path experiments/mailbox/Cargo.toml --check
 ```
+
+With no arguments the binary runs the original offline demo. For the separate
+one-operation loopback service see the [operator guide](service.md). Neither
+mode configures a desktop client.
 
 Bob publishes a serialized OpenMLS KeyPackage and goes idle. Alice validates
 the package, creates a fresh two-member MLS group, and queues its Welcome and
@@ -23,8 +27,10 @@ expiry and ACKs in process. The [demo](main.rs) uses real OpenMLS messages
 and an in-memory queue. Pairing, connectivity changes, elapsed time and
 lost replies are simulated. Native tests add real encrypted SQLite files
 and child processes. The harness supplies keys and retains any broker
-session needed to delete a message. There is no running broker service,
-network transport or session reauthentication.
+session needed to delete a message. The [listener test](service_tests.rs)
+starts an independent service process per operation with private operator
+pipes. It verifies role-specific TLS access across restarts. Both endpoint
+providers and the two service keys stay with the parent test.
 
 ## Protected queue restart (native tests only)
 

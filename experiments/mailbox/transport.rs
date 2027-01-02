@@ -3,7 +3,9 @@ use crate::{
     mls::{Envelope, Pin},
     queue::{Broker, MAX_ITEM_BYTES, Status},
 };
-use iarsee_direct::{Device, Host, fingerprint, inspect, join};
+#[cfg(test)]
+use iarsee_direct::{Device, fingerprint, join};
+use iarsee_direct::{Host, inspect};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::{
@@ -144,6 +146,7 @@ pub(crate) async fn serve(
         .map_err(|_| INTERRUPTED)?
 }
 
+#[cfg(test)]
 pub(crate) async fn call(
     device: &Device,
     service_card: &str,

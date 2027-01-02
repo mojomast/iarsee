@@ -12,8 +12,7 @@ pub struct Device {
     pin: Pin,
 }
 
-#[derive(Clone)]
-#[cfg_attr(test, derive(serde::Serialize, serde::Deserialize, PartialEq))]
+#[derive(Clone, serde::Serialize, serde::Deserialize, PartialEq)]
 pub struct Pin(CredentialWithKey);
 
 // Trusted in-process caller identity, issued by a device or its test session.
@@ -33,6 +32,16 @@ impl Session {
 }
 
 impl Pin {
+    pub(crate) fn signing_key(&self) -> &[u8] {
+        self.0.signature_key.as_slice()
+    }
+
+    // Only for the route endpoint selected by the operator and authenticated
+    // by the single-use TLS listener. Never take this pin from a request.
+    pub(crate) fn bound_caller(&self) -> Caller<'_> {
+        Caller(&self.0)
+    }
+
     fn matches(&self, credential: &Credential, key: &[u8]) -> bool {
         &self.0.credential == credential && self.0.signature_key.as_slice() == key
     }
@@ -42,12 +51,8 @@ impl Pin {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
-#[cfg_attr(
-    test,
-    derive(serde::Serialize, serde::Deserialize),
-    serde(deny_unknown_fields)
-)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Envelope {
     pub id: u64,
     pub welcome: Box<[u8]>,
