@@ -1,0 +1,9 @@
+{
+  "version": 1, "name": "After Hours", "artwork": "ritz",
+  "bg": "#0b1020", "surface": "#141b31", "raised": "#232e49",
+  "border": "#677da5", "text": "#f5f2ea", "muted": "#a3b2d1",
+  "accent": "#ffbd75", "secondary": "#94baff",
+  "danger": "#ff8794", "warning": "#ffe277",
+  "nicks": ["$accent", "$secondary", "#e1abff", "#7fdfc8", "#ff9dbb", "#c4da86"],
+  "font_size": 16, "radius": 5, "motion_ms": 200
+}

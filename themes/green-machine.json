@@ -1,0 +1,9 @@
+{
+  "version": 1, "name": "Green Machine", "artwork": "classic",
+  "bg": "#010904", "surface": "#06180b", "raised": "#0b2b16",
+  "border": "#438858", "text": "#b7ffc0", "muted": "#80c68e",
+  "accent": "#44ff68", "secondary": "#c1ff48",
+  "danger": "#ff9373", "warning": "#ffdc64",
+  "nicks": ["$accent", "$secondary", "#57ffd1", "#e8ffcb", "#89de71", "#8dc9b1"],
+  "font_size": 16, "radius": 0, "motion_ms": 0
+}

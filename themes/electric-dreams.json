@@ -1,0 +1,9 @@
+{
+  "version": 1, "name": "Electric Dreams", "artwork": "classic",
+  "bg": "#100623", "surface": "#1e0e39", "raised": "#341751",
+  "border": "#9965da", "text": "#fff2ff", "muted": "#c6a9e6",
+  "accent": "#ff65ea", "secondary": "#32f8ff",
+  "danger": "#ff768a", "warning": "#ffdf49",
+  "nicks": ["$secondary", "$accent", "#b9ff52", "#b4a1ff", "#ff9b56", "#4bffbf", "#78baff"],
+  "font_size": 16, "radius": 9, "motion_ms": 150
+}

@@ -1,0 +1,9 @@
+{
+  "version": 1, "name": "Mainframe", "artwork": "classic",
+  "bg": "#101416", "surface": "#191f22", "raised": "#263035",
+  "border": "#728188", "text": "#e4ebee", "muted": "#a0b0b7",
+  "accent": "#5ddac9", "secondary": "#b9a6ff",
+  "danger": "#ff8383", "warning": "#efc36a",
+  "nicks": ["$accent", "$secondary", "#80bfff", "#dfa0bc", "#b8d881", "#ffa978"],
+  "font_size": 15, "radius": 2, "motion_ms": 0
+}

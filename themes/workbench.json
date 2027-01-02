@@ -1,0 +1,9 @@
+{
+  "version": 1, "name": "Workbench", "artwork": "classic",
+  "bg": "#102885", "surface": "#0a1c63", "raised": "#193b99",
+  "border": "#8da5ee", "text": "#fffdf0", "muted": "#bccbf8",
+  "accent": "#ffb34e", "secondary": "#86edff",
+  "danger": "#ffa8a2", "warning": "#fff16b",
+  "nicks": ["$accent", "$secondary", "#e1b9ff", "#95ffaa", "#ffb6de", "#fff590"],
+  "font_size": 17, "radius": 0, "motion_ms": 60
+}

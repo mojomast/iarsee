@@ -1,0 +1,9 @@
+{
+  "version": 1, "name": "Candy", "artwork": "classic",
+  "bg": "#fff7fc", "surface": "#dcfbff", "raised": "#efdbff",
+  "border": "#896695", "text": "#34163e", "muted": "#674e72",
+  "accent": "#a50064", "secondary": "#00616a",
+  "danger": "#ae1030", "warning": "#884100",
+  "nicks": ["$accent", "$secondary", "#6031ab", "#154fa5", "#93350b", "#176032"],
+  "font_size": 16, "radius": 16, "motion_ms": 180
+}

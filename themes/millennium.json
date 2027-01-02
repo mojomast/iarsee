@@ -1,0 +1,9 @@
+{
+  "version": 1, "name": "Millennium", "artwork": "classic",
+  "bg": "#ffffff", "surface": "#deded9", "raised": "#c9cece",
+  "border": "#686e73", "text": "#101019", "muted": "#414753",
+  "accent": "#000080", "secondary": "#005452",
+  "danger": "#920019", "warning": "#673600",
+  "nicks": ["$accent", "$secondary", "#740078", "#305000", "#773321", "#00457a"],
+  "font_size": 15, "radius": 0, "motion_ms": 0
+}
