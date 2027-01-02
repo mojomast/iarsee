@@ -2,6 +2,7 @@
 
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
+from importlib.util import module_from_spec, spec_from_file_location
 import os
 from pathlib import Path
 import subprocess
@@ -9,10 +10,9 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-if __package__:
-    from . import check_portable_core as checker
-else:
-    import check_portable_core as checker
+spec = spec_from_file_location("check_portable_core", Path(__file__).with_name("check_portable_core.py"))
+checker = module_from_spec(spec)
+spec.loader.exec_module(checker)
 
 
 LINUX = "x86_64-unknown-linux-gnu"
