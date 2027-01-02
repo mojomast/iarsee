@@ -17,6 +17,16 @@ only to its scenario. No initiative is release ready.
 
 ## Process evidence
 
+- `e3e8f6a` adds a restart case withholding the independent witness after
+  creator removal. The supervisor still supplies ordering and freshness.
+- `63604c3` · the [mailbox library](../experiments/mailbox/README.md#native-client-library)
+  seals once, retries identical bytes, accepts into a protected inbox and
+  recovers an ACK from a matching receipt. All 64 mailbox tests passed on
+  Windows Rust 1.101.0. Typed private publication restoration remains test-only.
+- `2e669a9` · a confirmed manual host sent only the reviewed first message
+  to a receive-only loopback client. The consumed invitation became unavailable.
+  Physical LAN and graphical retry qualification remain open.
+
 - `56c93eb` · `peers_continue_after_creator_exit`: the creator's process
   exits before the other two members exchange messages, advance the epoch
   and exchange messages again. Both survivors share a process. Ordering is
