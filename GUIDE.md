@@ -144,7 +144,10 @@ remembered open fails. This option never connects or approves a send.
    copy stays in memory until confirmation, **Forget unsaved copy**, a
    device change, or exit. A changed queue blocks a conflicting retry and
    opens read-only. A different outbox cannot display the retained text.
-   Forgetting cannot undo a completed save.
+   If the outbox will not open, **Forget in-memory copy…** on the Rooms
+   home screen offers a separate confirmation without displaying the text
+   or accessing the vault. This can discard the only copy of an unsaved
+   message. Forgetting cannot undo a completed save.
    After restarting, check the queue before typing the message again.
 4. Both people open their outboxes. By default each only receives. To send,
    choose **Include first message**. Queue or clear unsaved text first.
@@ -164,7 +167,10 @@ Up to 64 outgoing messages of 4,096 UTF-8 bytes each can wait locally.
 Text leaves the queue when the sender saves the matching receipt. If saving
 fails, the original item may still be pending. Only the last 64 incoming messages are
 kept. Deleting the outbox removes the local queue, received messages and
-key after confirmation. Your peer and backups may retain copies. Replacing
+key after confirmation. Retrying a missing save or confirming deletion
+checks both the revision and the contents of the reviewed queue. This
+check lasts only while that review is in memory. Your peer and backups
+may retain copies. Replacing
 one side with an old backup can disrupt delivery. Start a fresh outbox on
 both devices if their histories disagree.
 

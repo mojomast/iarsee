@@ -64,8 +64,13 @@ pub(crate) fn open(
 
 /// Blocking. Call only after confirmation of the reviewed checkpoint,
 /// with the caller's delivery handle and lease already released.
-pub(crate) fn delete(local: [u8; 32], expected: Binding, revision: u64) -> Result<(), String> {
-    with_slot(local, |slot| slot.delete(expected, revision))
+pub(crate) fn delete(
+    local: [u8; 32],
+    expected: Binding,
+    revision: u64,
+    digest: [u8; 32],
+) -> Result<(), String> {
+    with_slot(local, |slot| slot.delete(expected, revision, digest))
 }
 
 // Never unlink the empty marker: all instances must lock the same file,
@@ -125,13 +130,15 @@ impl Slot<'_> {
         Ok((delivery, lease))
     }
 
-    fn delete(&self, expected: Binding, revision: u64) -> Result<(), String> {
+    fn delete(&self, expected: Binding, revision: u64, digest: [u8; 32]) -> Result<(), String> {
         self.validate(expected)?;
         let (store, _lease) = self.store(Access::Delete)?;
         let delivery = Delivery::open(store, expected, false).map_err(|_| INVALID)?;
-        if delivery.checkpoint().map_err(|_| INVALID)?.revision != revision {
+        let state = delivery.checkpoint().map_err(|_| INVALID)?;
+        if state.revision != revision || state.content_digest().map_err(|_| INVALID)? != digest {
             return Err("The outbox changed. Review it again before deleting.".into());
         }
+        drop(state);
         drop(delivery);
         let directory = &self.profile.directory;
         if has_sidecars(directory, FILE)? {
@@ -281,12 +288,14 @@ mod tests {
         delivery
             .enqueue(initial.next_sequence, [7; 16], TEXT, false)
             .unwrap();
-        let revision = delivery.checkpoint().unwrap().revision;
+        let current = delivery.checkpoint().unwrap();
+        let revision = current.revision;
+        let digest = current.content_digest().unwrap();
         drop(delivery);
         let reopened = profile(&device.directory).unwrap();
         let second = slot(&vault, &reopened);
         assert_eq!(second.open(SESSION, false).err().as_deref(), Some(BUSY));
-        assert_eq!(second.delete(SESSION, revision).unwrap_err(), BUSY);
+        assert_eq!(second.delete(SESSION, revision, digest).unwrap_err(), BUSY);
         drop(lease);
 
         let path = p.directory.join(FILE);
@@ -302,7 +311,12 @@ mod tests {
         }
         assert_eq!(file_len(&p.directory.join(MARKER)).unwrap(), Some(0));
         assert!(second.open(SESSION, true).is_err());
-        assert!(second.delete(SESSION, initial.revision).is_err());
+        assert!(second.delete(SESSION, initial.revision, digest).is_err());
+        assert!(
+            second
+                .delete(SESSION, revision, initial.content_digest().unwrap())
+                .is_err()
+        );
         let binding = second.inspect().unwrap();
         assert!(binding == SESSION);
         let (delivery, lease) = second.open(binding, false).unwrap();
@@ -314,10 +328,10 @@ mod tests {
         drop((delivery, lease));
 
         vault.set_unavailable(true);
-        assert!(second.delete(binding, revision).is_err());
+        assert!(second.delete(binding, revision, digest).is_err());
         assert!(path.exists());
         vault.set_unavailable(false);
-        second.delete(binding, revision).unwrap();
+        second.delete(binding, revision, digest).unwrap();
         assert!(!path.exists() && vault.load(&p).is_err());
         drop(second.open(binding, true).unwrap());
         assert!(key[..32] != vault.load(&p).unwrap()[..32]);
@@ -347,6 +361,41 @@ mod tests {
     }
 
     #[test]
+    fn deletion_refuses_a_different_queue_at_the_same_revision() {
+        let dir = TestDirectory::new();
+        let p = profile(&dir.profile().directory).unwrap();
+        let vault = FakeVault::default();
+        let slot = slot(&vault, &p);
+        drop(slot.open(SESSION, true).unwrap());
+        let path = p.directory.join(FILE);
+        let empty = fs::read(&path).unwrap();
+        let (mut first, lease) = slot.open(SESSION, false).unwrap();
+        first.enqueue(1, [7; 16], TEXT, false).unwrap();
+        let reviewed = first.checkpoint().unwrap();
+        drop((first, lease));
+        fs::write(&path, empty).unwrap();
+        let (mut other, lease) = slot.open(SESSION, false).unwrap();
+        other.enqueue(1, [7; 16], b"other history", false).unwrap();
+        let current = other.checkpoint().unwrap();
+        assert_eq!(current.revision, reviewed.revision);
+        assert_eq!(current.next_sequence, reviewed.next_sequence);
+        drop((other, lease));
+        assert!(
+            slot.delete(
+                SESSION,
+                reviewed.revision,
+                reviewed.content_digest().unwrap()
+            )
+            .is_err()
+        );
+        let (retained, _lease) = slot.open(SESSION, false).unwrap();
+        assert_eq!(
+            retained.checkpoint().unwrap().pending[0].body.as_bytes(),
+            b"other history"
+        );
+    }
+
+    #[test]
     fn denied_key_removal_releases_lease_and_keeps_reviewed_checkpoint() {
         let dir = TestDirectory::new();
         let p = profile(&dir.profile().directory).unwrap();
@@ -358,10 +407,15 @@ mod tests {
         let first = slot(&denied, &p);
         let (mut delivery, lease) = first.open(SESSION, true).unwrap();
         delivery.enqueue(1, [7; 16], TEXT, false).unwrap();
-        let revision = delivery.checkpoint().unwrap().revision;
+        let reviewed = delivery.checkpoint().unwrap();
+        let revision = reviewed.revision;
+        let digest = reviewed.content_digest().unwrap();
         drop((delivery, lease));
         let key = vault.load(&p).unwrap();
-        assert_eq!(first.delete(SESSION, revision).unwrap_err(), UNAVAILABLE);
+        assert_eq!(
+            first.delete(SESSION, revision, digest).unwrap_err(),
+            UNAVAILABLE
+        );
         assert!(*vault.load(&p).unwrap() == *key);
 
         let next = slot(&vault, &p);
@@ -370,7 +424,7 @@ mod tests {
         assert_eq!(restored.revision, revision);
         assert!(restored.pending[0].body.as_bytes() == TEXT);
         drop((delivery, lease));
-        next.delete(SESSION, revision).unwrap();
+        next.delete(SESSION, revision, digest).unwrap();
     }
 
     #[test]
@@ -417,7 +471,9 @@ mod tests {
         let first = slot(&vault, &p);
         let (mut delivery, lease) = first.open(SESSION, true).unwrap();
         delivery.enqueue(1, [7; 16], TEXT, false).unwrap();
-        let revision = delivery.checkpoint().unwrap().revision;
+        let reviewed = delivery.checkpoint().unwrap();
+        let revision = reviewed.revision;
+        let digest = reviewed.content_digest().unwrap();
         drop((delivery, lease));
         let path = p.directory.join(FILE);
         let ciphertext = fs::read(&path).unwrap();
@@ -434,7 +490,7 @@ mod tests {
             vault: &vault,
             remove_first: true,
         };
-        let result = slot(&ambiguous, &p).delete(SESSION, revision);
+        let result = slot(&ambiguous, &p).delete(SESSION, revision, digest);
         assert_eq!(result.unwrap_err(), UNAVAILABLE);
         check_retained();
 
@@ -443,7 +499,7 @@ mod tests {
         let next = slot(&vault, &reopened);
         assert_eq!(next.inspect().unwrap_err(), INVALID);
         assert_eq!(next.open(SESSION, false).err().as_deref(), Some(INVALID));
-        assert_eq!(next.delete(SESSION, revision).unwrap_err(), INVALID);
+        assert_eq!(next.delete(SESSION, revision, digest).unwrap_err(), INVALID);
         let replacement = Binding {
             room: [9; 32],
             ..SESSION
@@ -487,7 +543,10 @@ mod tests {
             assert_eq!(slot.inspect().unwrap_err(), INVALID);
             assert_eq!(slot.open(SESSION, false).err().as_deref(), Some(INVALID));
             assert_eq!(slot.open(SESSION, true).err().as_deref(), Some(OCCUPIED));
-            assert_eq!(slot.delete(SESSION, revision).unwrap_err(), INVALID);
+            assert_eq!(
+                slot.delete(SESSION, revision, [0; 32]).unwrap_err(),
+                INVALID
+            );
             assert_eq!(
                 fs::read(&marker).ok().as_deref(),
                 content.map(|b| b.as_slice())
@@ -523,7 +582,7 @@ mod tests {
             }
             assert!(other_device.inspect().is_err());
             assert!(other_device.open(SESSION, false).is_err());
-            assert!(other_device.delete(SESSION, 1).is_err());
+            assert!(other_device.delete(SESSION, 1, [0; 32]).is_err());
             for wrong in [
                 Binding {
                     room: [4; 32],
@@ -540,7 +599,7 @@ mod tests {
                 self_peer,
             ] {
                 assert!(slot.open(wrong, false).is_err());
-                assert!(slot.delete(wrong, 1).is_err());
+                assert!(slot.delete(wrong, 1, [0; 32]).is_err());
             }
             assert!(slot.open(SESSION, true).is_err());
             assert_eq!(temp.exists(), staged);
@@ -607,7 +666,7 @@ mod tests {
             assert!(slot.inspect().is_err());
             assert!(slot.open(SESSION, false).is_err());
             assert!(slot.open(SESSION, true).is_err());
-            assert!(slot.delete(SESSION, 1).is_err());
+            assert!(slot.delete(SESSION, 1, [0; 32]).is_err());
             assert!(fs::read(&path).unwrap() == bytes);
         }
     }

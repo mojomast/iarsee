@@ -200,7 +200,11 @@ impl Iarsee {
                     .child(self.panel_note(inspect_invite(code).unwrap_or_else(|error| error)))
                     .child(note("Share this one-use invitation privately. It reveals your LAN address and expires in 120 seconds. Clipboard history may keep a copy."))
                     .child(button("Copy exchange invitation", CopyInvitation, true))),
-            State::Delete(binding, _) => panel
+            State::ForgetCopy => panel
+                .child(note("Forget the unconfirmed message held in memory? If the save failed, this could be the only copy. Reopen the original outbox to check it first if possible.").text_color(rgb(t.warning)))
+                .child(note("A pending save can still finish. Forgetting removes the recovery copy only. It leaves the encrypted outbox and its key unchanged."))
+                .child(button("Forget unsaved copy", ForgetWrite, false)),
+            State::Delete(binding, ..) => panel
                 .child(devices(binding))
                 .child(note("Permanently delete this outbox, its key and all local pending and received messages? Your peer and backups may retain copies. To start again, both people need a new setup code in a live room.").text_color(rgb(t.warning)))
                 .child(button("Permanently delete local outbox", ConfirmDelete, false)),

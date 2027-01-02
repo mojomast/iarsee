@@ -174,7 +174,10 @@ impl Iarsee {
                         .child(note("Review your saved starting view and read-only window positions on this device."))
                         .child(button("Personal layout", Action::Layout(personal::Op::Open), false))
                         .when(rooms.preferred_view.is_some(), |p| p.child(button("Reset this launch only", Action::Layout(personal::Op::Reset), false)))
-                )),
+                ))
+                .when(rooms.can_forget_copy(), |p| p
+                    .child(note("Save unconfirmed. Reopen the original outbox to check the message before typing it again."))
+                    .child(button("Forget in-memory copy…", Action::Outbox(outbox::Op::ReviewForget), false))),
             Stage::Template { suggestion, .. } => panel
                 .child(tag("LOCAL TEMPLATE · REVIEW", t.accent))
                 .child(self.panel_note(format!("{} → {}", rooms.preset.name(), suggestion.name())))

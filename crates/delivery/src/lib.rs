@@ -90,6 +90,16 @@ pub struct Checkpoint {
 }
 
 impl Checkpoint {
+    /// Compare the exact versioned payload across a released lease. Keep this
+    /// value local to the review and compare `revision` separately (it belongs
+    /// to the store). This cannot establish which snapshot is newest.
+    pub fn content_digest(&self) -> Result<[u8; 32], Error> {
+        let encoded = format::encode(self)?;
+        let mut bytes = [0; 32];
+        bytes.copy_from_slice(digest(&SHA256, &encoded).as_ref());
+        Ok(bytes)
+    }
+
     /// Inspect an earlier enqueue without writing. An expired receipt or a
     /// conflicting attempt never proves that this particular body was saved.
     pub fn enqueue_status(

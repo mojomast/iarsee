@@ -214,6 +214,9 @@ impl Rooms {
                 order.push(Target::Button(Action::Layout(personal::Op::Reset)));
             }
         }
+        if self.can_forget_copy() {
+            order.push(Target::Button(Action::Outbox(outbox::Op::ReviewForget)));
+        }
         FocusOrder {
             targets: order,
             opener: None,

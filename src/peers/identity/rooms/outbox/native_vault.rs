@@ -210,7 +210,7 @@ fn check_child(phase: &str) {
             "busy" => {
                 assert_eq!(slot.inspect().unwrap_err(), BUSY);
                 assert_eq!(slot.open(SESSION, false).err().as_deref(), Some(BUSY));
-                assert_eq!(slot.delete(SESSION, revision).unwrap_err(), BUSY);
+                assert_eq!(slot.delete(SESSION, revision, [0; 32]).unwrap_err(), BUSY);
             }
             "restart" => {
                 assert_eq!(slot.inspect().unwrap(), SESSION);
@@ -280,7 +280,10 @@ fn disposable_outbox() {
     };
     let (mut delivery, lease) = queue.locked(|| slot.open(SESSION, true)).unwrap();
     delivery.enqueue(1, [7; 16], TEXT, false).unwrap();
-    let revision = delivery.checkpoint().unwrap().revision;
+    let reviewed = delivery.checkpoint().unwrap();
+    let revision = reviewed.revision;
+    let digest = reviewed.content_digest().unwrap();
+    drop(reviewed);
     drop(delivery);
 
     // Exercise the immutable copy formats directly; copies::run resolves
@@ -315,7 +318,9 @@ fn disposable_outbox() {
     }
     check_in_fresh_process(&directory, "busy", revision);
     assert_eq!(
-        queue.locked(|| slot.delete(SESSION, revision)).unwrap_err(),
+        queue
+            .locked(|| slot.delete(SESSION, revision, digest))
+            .unwrap_err(),
         BUSY
     );
     drop(lease);
@@ -337,10 +342,13 @@ fn disposable_outbox() {
         };
         assert_eq!(slot.open(wrong, false).err().as_deref(), Some(INVALID));
         assert_eq!(slot.open(SESSION, true).err().as_deref(), Some(OCCUPIED));
-        assert!(slot.delete(SESSION, revision - 1).is_err());
+        assert!(slot.delete(SESSION, revision - 1, digest).is_err());
+        assert!(slot.delete(SESSION, revision, [0; 32]).is_err());
     });
     check_in_fresh_process(&directory, "restart", revision);
-    queue.locked(|| slot.delete(SESSION, revision)).unwrap();
+    queue
+        .locked(|| slot.delete(SESSION, revision, digest))
+        .unwrap();
     check_in_fresh_process(&directory, "deleted", revision);
     assert_eq!(write_layout(1, None).unwrap(), (2, None));
     check_in_fresh_process(&directory, "cleared", revision);

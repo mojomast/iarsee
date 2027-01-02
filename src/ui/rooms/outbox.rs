@@ -34,6 +34,7 @@ pub(in crate::ui) enum Op {
     Forget,
     QueueText,
     RetryWrite,
+    ReviewForget,
     ForgetWrite,
     History,
     Page(usize),
@@ -182,6 +183,7 @@ struct Loaded {
     queue: Queue,
     lease: File,
     state: Checkpoint,
+    digest: [u8; 32],
     send: bool,
     page: Option<usize>,
 }
@@ -192,6 +194,7 @@ impl Loaded {
         Ok(Box::new(Self {
             queue,
             lease,
+            digest: state.content_digest().map_err(|_| INVALID)?,
             state,
             send: false,
             page: None,
@@ -239,6 +242,7 @@ pub(super) struct LocalWrite {
     binding: Binding,
     sequence: u64,
     revision: u64,
+    digest: [u8; 32],
     attempt: iarsee_delivery::Attempt,
     text: Zeroizing<String>,
 }
@@ -253,17 +257,19 @@ impl LocalWrite {
             .ok()
     }
 
-    fn unchanged(&self, state: &Checkpoint) -> bool {
+    fn unchanged(&self, loaded: &Loaded) -> bool {
+        let state = &loaded.state;
         state.binding == self.binding
             && state.revision == self.revision
             && state.next_sequence == self.sequence
+            && loaded.digest == self.digest
     }
 
     fn retry(self) -> Reply {
         match store::open(self.binding.local_pin, self.binding, false)
             .and_then(|(queue, lease)| Loaded::read(queue, lease))
         {
-            Ok(loaded) if !self.unchanged(&loaded.state) && self.saved(&loaded.state).is_none() => {
+            Ok(loaded) if !self.unchanged(&loaded) && self.saved(&loaded.state).is_none() => {
                 Reply::Changed(Box::new(loaded.state))
             }
             Ok(loaded) => self.commit(loaded),
@@ -276,7 +282,7 @@ impl LocalWrite {
             loaded.send = false;
             return Reply::Queued(loaded);
         }
-        if !self.unchanged(&loaded.state) {
+        if !self.unchanged(&loaded) {
             return Reply::RetryWrite(self);
         }
         let result = loaded
@@ -285,7 +291,9 @@ impl LocalWrite {
         if matches!(result, Ok(OutboundStatus::Queued))
             && let Ok(state) = Loaded::snapshot(&loaded.queue)
             && self.saved(&state) == Some(OutboundStatus::Queued)
+            && let Ok(digest) = state.content_digest()
         {
+            loaded.digest = digest;
             loaded.state = state;
             loaded.send = false;
             Reply::Queued(loaded)
@@ -404,8 +412,9 @@ enum State {
     Ready(Box<Loaded>),
     RetryWrite(LocalWrite),
     Link(Box<Link>),
+    ForgetCopy,
     Job(Job),
-    Delete(Binding, u64),
+    Delete(Binding, u64, [u8; 32]),
 }
 
 pub(super) struct Screen(State);
@@ -476,6 +485,7 @@ impl Screen {
             State::Link(_) => vec![b(CopyCard), Input(Field::Invite), b(Review)],
             State::Job(job) if job.code.is_some() => vec![b(CopyInvitation)],
             State::Job(_) => Vec::new(),
+            State::ForgetCopy => return vec![Button(Action::Cancel), b(ForgetWrite)],
             State::Delete(..) => return vec![Button(Action::Cancel), b(ConfirmDelete)],
         };
         order.push(Button(Action::Cancel));
@@ -484,6 +494,21 @@ impl Screen {
 }
 
 impl Rooms {
+    // A cancelled worker owns its own request. Dropping the UI recovery copy
+    // must remain possible while that worker still holds the storage slot.
+    pub(super) fn can_forget_copy(&self) -> bool {
+        matches!(self.stage, Stage::Home)
+            && self.outbox.is_none()
+            && self.layout_review.is_none()
+            && self.identity.recovery.is_none()
+            && self.identity.busy().is_none()
+            && self.identity.saved(&self.service)
+            && self
+                .unconfirmed_save
+                .as_ref()
+                .is_some_and(|write| Some(write.binding.local_pin) == self.service.device_pin())
+    }
+
     fn show_outbox(&mut self, state: State) {
         self.outbox = Some(Box::new(Screen(state)));
     }
@@ -589,7 +614,8 @@ impl Rooms {
         }
         if !self.identity.saved(&self.service)
             || self.identity.busy().is_some()
-            || self.identity.background_notice().is_some()
+            || (self.identity.background_notice().is_some()
+                && !matches!(op, ReviewForget | ForgetWrite))
         {
             self.identity.offline_review.forget();
             return Err("Finish saving or restoring this device first.".into());
@@ -677,21 +703,31 @@ impl Rooms {
             }
             (Toggle, Some(State::Ready(loaded))) => loaded.send = !loaded.send,
             (Delete, Some(State::Ready(loaded))) => {
-                let (binding, revision) = (loaded.state.binding, loaded.state.revision);
+                let (binding, revision, digest) =
+                    (loaded.state.binding, loaded.state.revision, loaded.digest);
                 if !self.name.read(cx).value().trim().is_empty() {
                     return Err("Queue or clear the unsaved text first.".into());
                 }
                 self.clear_setup(window, cx);
-                self.show_outbox(State::Delete(binding, revision));
+                self.show_outbox(State::Delete(binding, revision, digest));
             }
-            (ConfirmDelete, Some(State::Delete(binding, revision))) => {
-                let (binding, revision) = (*binding, *revision);
+            (ConfirmDelete, Some(State::Delete(binding, revision, digest))) => {
+                let (binding, revision, digest) = (*binding, *revision, *digest);
                 self.identity.offline_review.forget();
                 self.outbox_work(move || {
-                    store::delete(pin, binding, revision).map(|()| Reply::Deleted)
+                    store::delete(pin, binding, revision, digest).map(|()| Reply::Deleted)
                 });
             }
-            (ForgetWrite, Some(State::RetryWrite(_) | State::Changed(..))) => {
+            (ReviewForget, None)
+                if matches!(self.stage, Stage::Home)
+                    && self
+                        .unconfirmed_save
+                        .as_ref()
+                        .is_some_and(|w| w.binding.local_pin == pin) =>
+            {
+                self.show_outbox(State::ForgetCopy);
+            }
+            (ForgetWrite, Some(State::RetryWrite(_) | State::Changed(..) | State::ForgetCopy)) => {
                 self.unconfirmed_save = None;
                 self.close_outbox(window, cx);
                 self.status = Some(
@@ -742,6 +778,7 @@ impl Rooms {
                         binding: loaded.state.binding,
                         sequence: loaded.state.next_sequence,
                         revision: loaded.state.revision,
+                        digest: loaded.digest,
                         attempt,
                         text,
                     };
@@ -890,7 +927,7 @@ impl Rooms {
                                 OutboundStatus::Acknowledged => "Save confirmed · Delivered to the other device. No read receipt.",
                             }.into()
                         }
-                        None if write.unchanged(&loaded.state) => {
+                        None if write.unchanged(&loaded) => {
                             self.identity.offline_review.forget();
                             self.show_outbox(State::RetryWrite(write.clone()));
                             "Needs attention · The previous local save is unconfirmed. Nothing was retried.".into()
@@ -905,7 +942,7 @@ impl Rooms {
             }
             Ok(Reply::RetryWrite(write)) => {
                 self.show_outbox(State::RetryWrite(write));
-                "Needs attention · Could not confirm the local save. No text was sent.".into()
+                "Needs attention · Could not confirm the local save. This operation only checks or queues text. Check delivery before retrying.".into()
             }
             Ok(Reply::Exchanged(report)) => work.exchange_notice(Ok(report)),
             Err(error) if work != Work::Storage => work.exchange_notice(Err(error)),
@@ -973,6 +1010,7 @@ mod tests {
             binding: OUTBOX,
             sequence: 1,
             revision: initial.checkpoint().unwrap().revision,
+            digest: initial.checkpoint().unwrap().content_digest().unwrap(),
             attempt: [7; 16],
             text: Zeroizing::new("one local save".to_owned()),
         };
@@ -1005,7 +1043,24 @@ mod tests {
             request.saved(&confirmed.state),
             Some(super::OutboundStatus::Queued)
         );
-        drop(confirmed);
+        // A second valid queue can have identical counters but different text.
+        let mut fork =
+            Queue::open(Store::open(&dir.join("fork"), key).unwrap(), OUTBOX, true).unwrap();
+        fork.enqueue(1, request.attempt, b"different earlier text", false)
+            .unwrap();
+        let state = fork.checkpoint().unwrap();
+        assert_eq!(state.revision, confirmed.state.revision);
+        assert_eq!(state.next_sequence, confirmed.state.next_sequence);
+        let next = LocalWrite {
+            sequence: state.next_sequence,
+            revision: state.revision,
+            digest: state.content_digest().unwrap(),
+            attempt: [9; 16],
+            ..request.clone()
+        };
+        drop(fork);
+        assert!(!next.unchanged(&confirmed));
+        assert!(matches!(next.commit(confirmed), Reply::RetryWrite(_)));
         for changed in [
             LocalWrite {
                 attempt: [8; 16],
@@ -1038,18 +1093,20 @@ mod tests {
         );
         other.queue.acknowledge(1).unwrap();
         drop(other);
-        let delivered = reopen().state;
+        let latest = reopen();
+        let delivered = &latest.state;
         assert_eq!(
-            request.saved(&delivered),
+            request.saved(delivered),
             Some(super::OutboundStatus::Acknowledged)
         );
         let mismatch = LocalWrite {
             attempt: [6; 16],
             ..request.clone()
         };
-        assert!(mismatch.saved(&delivered).is_none());
-        assert!(!mismatch.unchanged(&delivered));
+        assert!(mismatch.saved(delivered).is_none());
+        assert!(!mismatch.unchanged(&latest));
         assert!(delivered.pending.is_empty());
+        drop(latest);
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1089,7 +1146,7 @@ mod tests {
             Screen(State::Review(OUTBOX)),
             Screen(State::Setup(OUTBOX)),
             Screen(State::Create(OUTBOX, None)),
-            Screen(State::Delete(OUTBOX, 1)),
+            Screen(State::Delete(OUTBOX, 1, [0; 32])),
         ] {
             assert!(screen.review_control(&review).is_none());
         }
@@ -1218,6 +1275,19 @@ mod tests {
     }
 
     #[test]
+    fn memory_only_forget_requires_confirmation_without_access_to_storage() {
+        let screen = Screen(State::ForgetCopy);
+        assert!(screen.opened_binding().is_none());
+        assert!(
+            screen.order()
+                == [
+                    Target::Button(Action::Cancel),
+                    Target::Button(Action::Outbox(Op::ForgetWrite))
+                ]
+        );
+    }
+
+    #[test]
     fn deleting_needs_a_separate_confirmation_and_defaults_to_cancel() {
         let b = Binding {
             room: [1; 32],
@@ -1226,6 +1296,9 @@ mod tests {
         };
         let confirm = Target::Button(Action::Outbox(Op::ConfirmDelete));
         assert!(!Screen(State::Review(b)).order().contains(&confirm));
-        assert!(Screen(State::Delete(b, 9)).order() == [Target::Button(Action::Cancel), confirm]);
+        assert!(
+            Screen(State::Delete(b, 9, [0; 32])).order()
+                == [Target::Button(Action::Cancel), confirm]
+        );
     }
 }
