@@ -7,6 +7,29 @@ Creative Studio puts Pixel Board beside chat and a checklist beside the
 channel list. Developer opens chat and a checklist with a terminal theme.
 Older v1 files retain their original tool selection and order.
 
+## Choosing a format
+
+| Purpose | API | What the reader receives |
+| --- | --- | --- |
+| Remember one profile's presentation | `PersonalLayout::encode` / `PersonalLayout::decode` | A starting preset and optional Pixel Board and Checklist companion rectangles. |
+| Resume a private workspace | `Launcher::seal` / `Launcher::open` | The same workspace ID, revision, arrangement, preferences and local app contents. App reviews restart as pending. |
+| Share suggestions | `Template::export_json` or `Launcher::export_json` / `Template::import_json` | Validated shared suggestions and optional permission requests. Creating a launcher from them starts a fresh workspace. |
+
+Personal layout v1 is a fixed 40-byte binary record (`IRPL`, version 1).
+`WindowRect` uses logical pixels: origins range from −1,000,000 to 1,000,000
+and dimensions from 1 to 65,535. Check `valid()` before saving. Decode the
+whole record; unknown versions, nonzero padding, invalid bounds and trailing
+bytes are rejected. The codec provides no encryption or profile binding.
+The host owns protection and storage in a separate per-profile slot.
+
+Transfer only template JSON between profiles. Keep the recipient's existing
+personal layout, or use `PersonalLayout::default()` (Classic, both rectangles
+absent) for a new profile. A preset can differ from the imported template.
+Fit saved rectangles to available displays when the user opens a companion.
+The record contains no app data, identities, peers, reviews or grants.
+Neither a permission request nor local app approval authorizes shared edits.
+The host must obtain fresh bilateral consent for a new sharing instance.
+
 ## Native launcher
 
 1. Preview `Template::import_json(bytes)?` and its `shared()` suggestions,
