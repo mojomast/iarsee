@@ -4,24 +4,21 @@ import json
 from pathlib import Path
 import re
 import unittest
-import warnings
 
 
 THEMES = Path(__file__).resolve().parents[1] / "themes"
-# Filename, display name, current minimum text/border hover ratio (rounded down).
 PACKS = {
-    "after-hours.json": ("After Hours", 3.71),
-    "arcade.json": ("Arcade", 3.81),
-    "candy.json": ("Candy", 3.30),
-    "electric-dreams.json": ("Electric Dreams", 3.70),
-    "green-machine.json": ("Green Machine", 3.68),
-    "mainframe.json": ("Mainframe", 3.34),
-    "millennium.json": ("Millennium", 3.66),
-    "personal-space.json": ("Personal Space", 3.25),
-    "treehouse.json": ("Treehouse", 2.99),
-    "workbench.json": ("Workbench", 2.34),
+    "after-hours.json": "After Hours",
+    "arcade.json": "Arcade",
+    "candy.json": "Candy",
+    "electric-dreams.json": "Electric Dreams",
+    "green-machine.json": "Green Machine",
+    "mainframe.json": "Mainframe",
+    "millennium.json": "Millennium",
+    "personal-space.json": "Personal Space",
+    "treehouse.json": "Treehouse",
+    "workbench.json": "Workbench",
 }
-BADGE_HOVER_FLOORS = {"Candy": 4.47, "Millennium": 4.44, "Personal Space": 4.38}
 BACKGROUNDS = ("bg", "surface", "raised")
 FOREGROUNDS = ("text", "muted", "accent", "secondary", "danger", "warning")
 COLORS = BACKGROUNDS + FOREGROUNDS + ("border",)
@@ -77,7 +74,7 @@ class RenaissanceThemes(unittest.TestCase):
         self.assertEqual(set(PACKS) - files.keys(), set())
         names = [load(path)["name"].casefold() for path in files.values()]
         self.assertEqual(len(names), len(set(names)), "duplicate theme name")
-        for filename, (name, _) in PACKS.items():
+        for filename, name in PACKS.items():
             with self.subTest(filename=filename):
                 self.assertEqual(load(files[filename])["name"], name)
 
@@ -123,7 +120,7 @@ class RenaissanceThemes(unittest.TestCase):
                         self.check_pair(f"nick[{i}]/{base}", resolve(p, nick), bg)
 
     def test_display_contrast(self):
-        for filename, (name, button_floor) in PACKS.items():
+        for filename in PACKS:
             with self.subTest(filename=filename):
                 p = load(THEMES / filename)
                 c = {key: resolve(p, p[key]) for key in COLORS}
@@ -131,26 +128,17 @@ class RenaissanceThemes(unittest.TestCase):
                 # channel.rs primary controls; shell.rs mentions and sidebar rows.
                 self.check_pair("primary / mention", c["bg"], accent)
                 self.check_pair("primary hover", c["bg"], secondary)
-                self.check_pair("selected channel", accent, tint(accent, c["surface"], 26))
-                self.check_pair("unread badge", secondary, tint(secondary, c["surface"], 38))
+                self.check_pair("secondary panel and channel hover", c["text"], c["surface"])
+                selected = tint(accent, c["surface"], 26)
+                self.check_pair("selected channel", accent, selected)
+                for state, base in (("surface", c["surface"]), ("raised", c["raised"]), ("selected", selected)):
+                    self.check_pair(f"unread badge/{state}", secondary, tint(secondary, base, 24))
                 # timeline.rs and chat_window.rs highlight messages with dim(accent, 20).
                 highlight = tint(accent, c["bg"], 20)
                 for key in FOREGROUNDS:
                     self.check_pair(f"{key}/highlight", c[key], highlight)
                 for i, nick in enumerate(p["nicks"]):
                     self.check_pair(f"nick[{i}]/highlight", resolve(p, nick), highlight)
-
-                # Existing UI hover exceptions: report AA gaps and reject further loss.
-                # channel.rs uses border as a fill; ui.rs tap() switches to raised.
-                for label, fg, bg, floor in (
-                    ("secondary button hover", c["text"], c["border"], button_floor),
-                    ("unread hover", secondary, tint(secondary, c["raised"], 38),
-                     BADGE_HOVER_FLOORS.get(name, 4.5)),
-                ):
-                    ratio = contrast(fg, bg)
-                    if ratio < 4.5:
-                        warnings.warn(f"{name} {label}: {ratio:.3f}:1 below 4.5:1", UserWarning)
-                    self.check_pair(label, fg, bg, floor)
 
 
 if __name__ == "__main__":

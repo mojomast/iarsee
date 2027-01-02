@@ -204,7 +204,7 @@ impl Iarsee {
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let t = &self.ws.theme;
-        let hover = if primary { t.secondary } else { t.border };
+        let hover = if primary { t.secondary } else { t.surface };
         row()
             .id(id)
             .cursor_pointer()
