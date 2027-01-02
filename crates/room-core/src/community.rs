@@ -54,6 +54,7 @@ pub struct Channel {
 
 #[derive(Clone, Copy)]
 pub enum Edit<'a> {
+    Add(&'a str),
     Rename(&'a str),
     Remove,
 }
@@ -137,6 +138,19 @@ impl ChannelList {
         Ok(matches)
     }
 
+    /// Apply an immediate, synchronous edit under current host authority.
+    /// This checks only the channel as it exists now. It cannot detect changes
+    /// since an earlier display or approval. For deferred rename or removal,
+    /// the host must call [`Self::review`] before prompting and [`Self::confirm`]
+    /// with the original review and fresh access after approval.
+    pub fn apply(&mut self, access: &Access<'_>, id: RoomId, edit: Edit<'_>) -> Result<(), Error> {
+        if let Edit::Add(name) = edit {
+            return self.add(access, id, name);
+        }
+        let review = self.review(access, id, edit)?;
+        self.confirm(access, review)
+    }
+
     pub fn add(&mut self, access: &Access<'_>, id: RoomId, name: &str) -> Result<(), Error> {
         let (role, caps) = self.permissions(access, id).ok_or(Error::Unauthorized)?;
         if role != Role::Owner || !caps.add {
@@ -166,6 +180,7 @@ impl ChannelList {
     ) -> Result<u64, Error> {
         let (role, caps) = self.permissions(access, id).ok_or(Error::Unauthorized)?;
         let allowed = match edit {
+            Edit::Add(_) => return Err(Error::Invalid),
             Edit::Rename(_) => matches!(role, Role::Owner | Role::Moderator) && caps.rename,
             Edit::Remove => role == Role::Owner && caps.remove,
         };
@@ -178,6 +193,7 @@ impl ChannelList {
         Ok(access.host.ok_or(Error::Unauthorized)?.generation)
     }
 
+    /// Review an existing channel for rename or removal. Creation is immediate only.
     /// Show both `channel()` and `edit()` before asking for confirmation.
     pub fn review<'a>(
         &self,
@@ -201,7 +217,7 @@ impl ChannelList {
 
     /// Consume the confirmed proposal with fresh host authority. Every rename
     /// replaces the snapshot, so reverting a name cannot revive an old review.
-    pub fn apply(&mut self, access: &Access<'_>, review: Review<'_>) -> Result<(), Error> {
+    pub fn confirm(&mut self, access: &Access<'_>, review: Review<'_>) -> Result<(), Error> {
         let id = review.channel.id;
         if access.actor != review.actor
             || self.authorize_edit(access, id, review.edit)? != review.generation
@@ -214,6 +230,7 @@ impl ChannelList {
             .position(|c| Arc::ptr_eq(c, &review.channel))
             .ok_or(Error::Invalid)?;
         match review.edit {
+            Edit::Add(_) => return Err(Error::Invalid),
             Edit::Rename(name) => {
                 self.channels[index] = Arc::new(Channel {
                     id,
@@ -346,7 +363,7 @@ mod tests {
         );
         who.host.as_mut().unwrap().role = Role::Moderator;
         let rename = list.review(&who, A, Edit::Rename("renamed")).unwrap();
-        list.apply(&who, rename).unwrap();
+        list.confirm(&who, rename).unwrap();
         assert_eq!(list.add(&who, B, "b"), Err(Error::Unauthorized));
         assert!(matches!(
             list.review(&who, A, Edit::Remove),
@@ -368,9 +385,30 @@ mod tests {
         assert_eq!(visible.len(), 1);
         assert_eq!(visible[0].name, "renamed");
         let remove = list.review(&access(&grants), A, Edit::Remove).unwrap();
-        list.apply(&access(&grants), remove).unwrap();
+        list.confirm(&access(&grants), remove).unwrap();
         assert!(list.visible(&who)[0].id == B);
         assert!(list.visible(&access(&read_only)).is_empty());
+    }
+
+    #[test]
+    fn immediate_apply_checks_current_authority_and_invalidates_pending_review() {
+        let mut list = ChannelList::new(ROOT);
+        let who = access(&[GRANT]);
+        list.apply(&who, A, Edit::Add("first")).unwrap();
+        let pending = list.review(&who, A, Edit::Remove).unwrap();
+        list.apply(&who, A, Edit::Rename("second")).unwrap();
+        assert_eq!(list.confirm(&who, pending), Err(Error::Invalid));
+        assert_eq!(
+            list.apply(&access(&[]), A, Edit::Remove),
+            Err(Error::Unauthorized)
+        );
+        assert_eq!(list.visible(&who)[0].name, "second");
+        list.apply(&who, A, Edit::Remove).unwrap();
+        assert!(list.visible(&who).is_empty());
+        assert!(matches!(
+            list.review(&who, A, Edit::Add("third")),
+            Err(Error::Invalid)
+        ));
     }
 
     #[test]
@@ -383,12 +421,12 @@ mod tests {
         assert!(rename.channel().id == A);
         assert_eq!(rename.channel().name, "private");
         assert!(matches!(rename.edit(), Edit::Rename("Private")));
-        list.apply(&who, rename).unwrap();
-        assert_eq!(list.apply(&who, delete), Err(Error::Invalid));
+        list.confirm(&who, rename).unwrap();
+        assert_eq!(list.confirm(&who, delete), Err(Error::Invalid));
         assert_eq!(list.visible(&who)[0].name, "Private");
         let revert = list.review(&who, A, Edit::Rename("private")).unwrap();
-        list.apply(&who, revert).unwrap();
-        assert_eq!(list.apply(&who, stale), Err(Error::Invalid));
+        list.confirm(&who, revert).unwrap();
+        assert_eq!(list.confirm(&who, stale), Err(Error::Invalid));
         assert_eq!(list.visible(&who)[0].name, "private");
     }
 
@@ -398,7 +436,7 @@ mod tests {
         let who = access(&[GRANT]);
         let mut deny = |current: Access<'_>| {
             let review = list.review(&who, A, Edit::Remove).unwrap();
-            assert_eq!(list.apply(&current, review), Err(Error::Unauthorized));
+            assert_eq!(list.confirm(&current, review), Err(Error::Unauthorized));
         };
         deny(Access {
             host: Some(HostMembership {
@@ -448,7 +486,7 @@ mod tests {
         let who = access(&[GRANT]);
         let limit = "é".repeat(MAX_NAME_BYTES / 2);
         let rename = list.review(&who, A, Edit::Rename(&limit)).unwrap();
-        list.apply(&who, rename).unwrap();
+        list.confirm(&who, rename).unwrap();
         assert_eq!(list.search(&who, &limit).unwrap().len(), 1);
         for query in ["", "  ", "a\nb", "\u{202e}x", &format!("{limit} ")] {
             assert!(matches!(list.search(&who, query), Err(Error::Invalid)));
