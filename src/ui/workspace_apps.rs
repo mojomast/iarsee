@@ -276,6 +276,9 @@ impl Iarsee {
                 let Some(launcher) = this.workspace_manager.selected_launcher_mut() else {
                     return;
                 };
+                if matches!(control, Control::Show | Control::Hide) {
+                    window.focus(&this.panel_focus, cx);
+                }
                 this.workspace_apps
                     .update(launcher, target, &control, window, cx);
                 cx.notify();

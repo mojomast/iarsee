@@ -344,7 +344,7 @@ impl Iarsee {
                     }
                 })
                 .await;
-            Self::update_host(&weak, cx, |this, _, cx| {
+            Self::update_host(&weak, cx, |this, window, cx| {
                 if !active(this) {
                     return;
                 }
@@ -360,7 +360,10 @@ impl Iarsee {
                     }
                     Ok(Some(Document::App(project))) => {
                         match this.app_studio.review_file(project) {
-                            Ok(()) => "File loaded for review. No permissions granted.",
+                            Ok(()) => {
+                                window.focus(&this.panel_focus, cx);
+                                "File loaded for review. No permissions granted."
+                            }
                             Err(_) => {
                                 "Cannot review this project. Formatted JSON must fit in 32 KiB."
                             }
@@ -368,6 +371,7 @@ impl Iarsee {
                     }
                     Ok(Some(Document::Workspace(template))) => {
                         this.workspace_manager.review_file(template);
+                        window.focus(&this.panel_focus, cx);
                         "Review the suggested layout and requests."
                     }
                     Ok(Some(Document::Sprite(pixels))) => {

@@ -483,6 +483,11 @@ impl Iarsee {
                 let studio = &mut this.app_studio;
                 let resets_lab = op.resets_lab(&studio.pane);
                 studio.status = studio.act(op.clone(), window, cx);
+                // A focused input leaving the tree can otherwise strand Escape
+                // and the next command on a widget that is no longer visible.
+                if !matches!(studio.pane, Pane::Form(_)) {
+                    window.focus(&this.panel_focus, cx);
+                }
                 if studio.status.is_ok() && resets_lab {
                     this.simulation_lab = Default::default();
                     if matches!(op, Op::Finish) {

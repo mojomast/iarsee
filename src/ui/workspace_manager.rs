@@ -275,10 +275,11 @@ impl Iarsee {
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(rgb(if primary { t.bg } else { t.text }))
             .child(label.into())
-            .on_click(cx.listener(move |this, _, _, cx| {
+            .on_click(cx.listener(move |this, _, window, cx| {
                 if !this.workspace_action_current(&generation) {
                     return;
                 }
+                window.focus(&this.panel_focus, cx);
                 let manager = &mut this.workspace_manager;
                 manager.feedback = click(manager, cx);
                 if let Some(launcher) = manager.selected_launcher() {
