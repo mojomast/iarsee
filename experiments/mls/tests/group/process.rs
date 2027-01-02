@@ -2,7 +2,7 @@
 use super::super::restart::Handoff;
 use super::{
     AppReview, Checkpoint, GroupId, Id, LIMIT, Offline, Package, Roster, Scope, assert_roster,
-    group,
+    group, transcript::Chat,
 };
 use std::{
     io::{self, Read, Write},
@@ -13,7 +13,16 @@ use std::{
 use zeroize::Zeroizing;
 
 const BEFORE: [(usize, &str); 3] = [(0, "start"), (1, "listening"), (2, "ready")];
+const MISSED: &str = "Bob, are you back?";
 const AFTER: &str = "back in the group";
+
+fn assert_complete(chat: &Chat) {
+    assert_eq!(chat.progress(), ([2, 2, 1], [2, 2, 1], 5));
+    assert_eq!(
+        chat.visible(),
+        [BEFORE[0], BEFORE[1], BEFORE[2], (0, MISSED), (1, AFTER)]
+    );
+}
 
 // The two random wrapping keys are written directly to the private pipe,
 // never to a serializable structure or the test harness's output.
@@ -26,9 +35,14 @@ struct Setup {
     room: Id,
     instance: Id,
     roster: Roster,
+    missed: Vec<u8>,
 }
 
-fn transfer(saved: Offline, mut pipe: ChildStdin) -> io::Result<tempfile::TempDir> {
+fn transfer(
+    saved: Offline,
+    missed: Vec<u8>,
+    mut pipe: ChildStdin,
+) -> io::Result<tempfile::TempDir> {
     assert_eq!(saved.me, 1);
     let (directory, handoff) = saved
         .checkpoint
@@ -42,6 +56,7 @@ fn transfer(saved: Offline, mut pipe: ChildStdin) -> io::Result<tempfile::TempDi
         room: saved.scope.room,
         instance: saved.scope.instance,
         roster: saved.roster,
+        missed,
     };
     serde_json::to_writer(&mut pipe, &setup)?;
     Ok(directory)
@@ -78,7 +93,10 @@ fn reopen() {
     assert_roster(&bob.group, &pins);
     assert_eq!(bob.chat.progress(), ([1; 3], [1; 3], 3));
     assert_eq!(bob.chat.visible(), BEFORE);
+    assert_eq!(bob.apply(&pins, &setup.missed), Ok(0));
+    assert_eq!(bob.chat.progress(), ([2, 1, 1], [2, 1, 1], 4));
     let reply = bob.say(AFTER);
+    assert_complete(&bob.chat);
     drop(bob);
     // libtest uses stdout. The parent dedicates the other pipe to exactly
     // one MLS ciphertext and discards it on any child failure.
@@ -105,6 +123,7 @@ fn child_reopens_checkpoint() {
     alice.apply(&pins, &third).unwrap();
     bob.apply(&pins, &third).unwrap();
     let saved = bob.suspend().unwrap();
+    let missed = alice.say(MISSED);
 
     let mut child = Command::new(std::env::current_exe().unwrap())
         .args(ARGS)
@@ -118,8 +137,9 @@ fn child_reopens_checkpoint() {
     // that never reads its input as well as one that fails to exit.
     let input = child.stdin.take().unwrap();
     let output = child.stderr.take().unwrap();
+    let for_bob = missed.clone();
     let pipes = thread::spawn(move || -> io::Result<_> {
-        let directory = transfer(saved, input)?;
+        let directory = transfer(saved, for_bob, input)?;
         let mut reply = Vec::new();
         output.take(LIMIT as u64 + 1).read_to_end(&mut reply)?;
         Ok((directory, reply))
@@ -143,11 +163,13 @@ fn child_reopens_checkpoint() {
     );
     let (_directory, reply) = result.unwrap();
     assert!((1..=LIMIT).contains(&reply.len()));
-    for peer in [&mut alice, &mut charlie] {
-        assert_eq!(peer.apply(&pins, &reply), Ok(1));
-        assert_eq!(
-            peer.chat.visible(),
-            [BEFORE[0], BEFORE[1], BEFORE[2], (1, AFTER)]
-        );
-    }
+    assert_eq!(alice.apply(&pins, &reply), Ok(1));
+    assert_complete(&alice.chat);
+
+    // Bob's authenticated reply must depend on Alice's missing second line.
+    assert_eq!(charlie.apply(&pins, &reply), Ok(1));
+    assert_eq!(charlie.chat.progress(), ([1; 3], [2, 2, 1], 4));
+    assert_eq!(charlie.chat.visible(), BEFORE);
+    assert_eq!(charlie.apply(&pins, &missed), Ok(0));
+    assert_eq!(charlie.chat, alice.chat);
 }

@@ -65,19 +65,25 @@ exercises a losing invitation and a winning removal with a trusted sequencer.
 cargo test --offline --locked -j1 --manifest-path experiments/mls/Cargo.toml --test group journey::process::child_reopens_checkpoint -- --exact
 ```
 
-Alice, Bob and Charlie each send one chat line. The parent consumes Bob in a
-clean suspension before launching a second copy of the native test binary.
-The child opens the existing encrypted database through the same restore path,
-checks all three roster pins and the transcript, then encrypts Bob's next line.
-Both peers must authenticate Bob and display all four lines in order.
+Alice, Bob and Charlie each send one chat line. The parent suspends Bob,
+then Alice sends a second line in the same epoch. A second copy of the native
+test binary restores Bob from the encrypted checkpoint, verifies all three
+roster pins and checks the original three lines. Bob authenticates and applies
+Alice's missed MLS ciphertext before composing his reply. The child checks
+the five-line transcript and drops Bob. Both peers authenticate his reply.
+Charlie receives Bob's reply before Alice's question and must keep the reply
+hidden until he applies Alice's original ciphertext. His transcript then
+matches Alice's and the five lines checked in the child.
 
-The parent transfers its one-use revision and digest, fixture metadata and
-random store and launcher keys through private stdin. Only the encrypted
-checkpoint goes on disk. The command line selects the test and an environment
-flag selects the child role. The parent keeps the temporary directory alive
-for cleanup and accepts one MLS ciphertext through a second pipe only after
-successful child exit. A failed or ambiguous transfer ends the test without
-retrying or resuming Bob in the parent. The child drops Bob after sending.
+The parent keeps Alice and Charlie running and holds their verified roster,
+the pending ciphertext for Charlie and the temporary directory for cleanup.
+Through private stdin it sends Bob's one-use revision and digest, fixture
+metadata, random store and launcher keys and a copy of Alice's ciphertext.
+Only the encrypted checkpoint goes on disk. The command line selects the
+test and an environment flag selects the child role. The parent accepts one
+MLS ciphertext through a second pipe only after successful child exit. A
+failed or ambiguous transfer ends the test without retrying or resuming Bob
+in the parent.
 
 This regression uses no sockets. Both processes trust each other and share
 one OS profile and filesystem. The parent remains alive throughout; separate
