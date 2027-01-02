@@ -1,5 +1,6 @@
 use super::*;
 use Choice::*;
+mod journey;
 use std::{
     sync::mpsc::{Receiver, SyncSender},
     sync::{Arc, Mutex},
