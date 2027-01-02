@@ -3,131 +3,69 @@
 use super::*;
 use iarsee_private_store::Store;
 use iarsee_room_core::{
-    MemberId, RoomId,
-    community::{Access, ChannelGrant, Directory, Edit, HostMembership, MAX_NAME_BYTES, Role},
+    MemberId,
+    community::{Directory, MAX_NAME_BYTES, Role},
     printable,
 };
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use zeroize::Zeroizing;
 
-const LOCKED: &str = "Current community access is unavailable. Refresh membership to continue.";
-const FAILED: &str = "Could not verify the private directory. Reopen it before making changes.";
-const CHANGED: &str = "The directory changed. Reload and review the current names.";
-const DENIED: &str = "This change is unavailable. Check your permissions and directory limits.";
+mod flow;
+#[cfg(test)]
+mod tests;
+use flow::{Action, ButtonKey, CHANGED, FAILED, LOCKED, Loaded, Review, Slot, button_key};
+pub(super) use flow::{Authority, Policy};
 
-/// Publish a fresh Arc on every verified policy change, None immediately on
-/// revocation or uncertain freshness. Never republish an expired Arc. Notify
-/// the window and invalidate the manager when replacing the policy.
-pub(super) struct Policy {
-    pub actor: MemberId,
-    pub membership: HostMembership,
-    pub grants: Vec<ChannelGrant>,
-}
+type Open = Arc<dyn Fn() -> Result<Store, String> + Send + Sync>;
 
-impl Policy {
-    fn access(&self) -> Access<'_> {
-        Access {
-            actor: self.actor,
-            host: Some(self.membership),
-            grants: &self.grants,
-        }
-    }
-}
-
-pub(super) type Authority = Arc<RwLock<Option<Arc<Policy>>>>;
-
+/// Both callbacks are dedicated to `actor` and run on a blocking worker.
+/// Provisioning holds an authority read lease; never update the roster or
+/// UI from that callback.
 #[derive(Clone)]
 pub(super) struct Session {
+    pub(super) actor: MemberId,
     pub(super) authority: Authority,
-    pub(super) open: Arc<dyn Fn() -> Result<Store, String> + Send + Sync>,
+    /// Existing-only authenticated store. Never create on restore or edit.
+    pub(super) open: Open,
+    /// Explicit first setup only. Refuse foreign or interrupted stores.
+    pub(super) provision: Option<Open>,
 }
 
-struct Loaded {
-    revision: u64,
-    directory: Option<Directory>,
-    policy: Arc<Policy>,
-}
+impl Slot for Store {
+    type Bytes = Zeroizing<Vec<u8>>;
 
-#[derive(Clone, Copy)]
-enum Action {
-    Load,
-    Search,
-    Create,
-    Rename,
-    Add(RoomId),
-    RenameChannel(RoomId),
-    Review(RoomId),
-    Remove(RoomId),
-    Cancel,
+    fn read(&self) -> Result<Option<(u64, Self::Bytes)>, &'static str> {
+        Ok(Store::read(self)
+            .map_err(|_| FAILED)?
+            .map(|(revision, bytes)| (revision, Zeroizing::new(bytes))))
+    }
+
+    fn save(&mut self, expected: u64, directory: &Directory) -> Result<u64, &'static str> {
+        let bytes = Zeroizing::new(directory.private_snapshot());
+        self.commit(expected, &bytes).map_err(|error| match error {
+            iarsee_private_store::Error::Conflict { .. } => CHANGED,
+            _ => "The save may have completed. Reopen the directory to check.",
+        })
+    }
 }
 
 impl Session {
     fn current(&self) -> Option<Arc<Policy>> {
-        self.authority.try_read().ok()?.as_ref().cloned()
+        self.authority
+            .try_read()
+            .ok()?
+            .as_ref()
+            .filter(|p| p.permits_open(self.actor))
+            .cloned()
     }
 
-    // Blocking worker only. Read the authenticated record again, check the
-    // exact policy under a read lease and hold it through compare-and-swap.
-    fn run(
-        &self,
-        policy: Arc<Policy>,
-        expected: u64,
-        action: Action,
-        text: String,
-    ) -> Result<Loaded, &'static str> {
-        let mut store = (self.open)().map_err(|_| FAILED)?;
-        let record = store
-            .read()
-            .map_err(|_| FAILED)?
-            .map(|(revision, bytes)| (revision, Zeroizing::new(bytes)));
-        let lease = self.authority.read().map_err(|_| LOCKED)?;
-        if !lease.as_ref().is_some_and(|p| Arc::ptr_eq(p, &policy)) {
-            return Err(LOCKED);
-        }
-        let access = policy.access();
-        let (mut revision, mut directory) = match record {
-            Some((revision, bytes)) => (
-                revision,
-                Some(Directory::restore_authenticated(&access, &bytes).map_err(|_| FAILED)?),
-            ),
-            None => {
-                Directory::authorize_creation(&access).map_err(|_| LOCKED)?;
-                (0, None)
-            }
-        };
-        if !matches!(action, Action::Load) {
-            if revision != expected {
-                return Err(CHANGED);
-            }
-            match action {
-                Action::Create if directory.is_none() => {
-                    directory = Some(Directory::create(&access, &text).map_err(|_| DENIED)?);
-                }
-                _ => {
-                    let dir = directory.as_mut().ok_or(CHANGED)?;
-                    match action {
-                        Action::Rename => dir.rename(&access, &text),
-                        Action::Add(id) => dir.edit(&access, id, Edit::Add(&text)),
-                        Action::RenameChannel(id) => dir.edit(&access, id, Edit::Rename(&text)),
-                        Action::Remove(id) => dir.edit(&access, id, Edit::Remove),
-                        _ => return Err(DENIED),
-                    }
-                    .map_err(|_| DENIED)?;
-                }
-            }
-            let bytes = Zeroizing::new(directory.as_ref().ok_or(DENIED)?.private_snapshot());
-            revision = store
-                .commit(expected, &bytes)
-                .map_err(|error| match error {
-                    iarsee_private_store::Error::Conflict { .. } => CHANGED,
-                    _ => "The save may have completed. Reopen the directory to check.",
-                })?;
-        }
-        Ok(Loaded {
-            revision,
-            directory,
-            policy,
-        })
+    fn run(&self, review: Review) -> Result<Loaded, &'static str> {
+        review.run(
+            self.actor,
+            &self.authority,
+            || (self.open)().map_err(|_| FAILED),
+            || (self.provision.as_ref().ok_or(LOCKED)?)().map_err(|_| FAILED),
+        )
     }
 }
 
@@ -138,14 +76,14 @@ pub(super) struct Manager {
     epoch: Arc<()>,
     input: Option<Entity<InputState>>,
     query: Option<String>,
-    review: Option<RoomId>,
+    review: Option<Review>,
+    displayed: Option<Arc<Policy>>,
     status: &'static str,
     busy: bool,
 }
 
 impl Manager {
-    /// Supply a dedicated, already provisioned store opener for this actor
-    /// and community. Never share the rooms or personal layout snapshot.
+    /// Leave unbound while no independent authority is available.
     pub(super) fn new(session: Option<Session>) -> Self {
         Self {
             session,
@@ -159,69 +97,68 @@ impl Manager {
         *self = Self::new(self.session.take());
     }
 
-    fn current(&self) -> Option<Arc<Policy>> {
-        self.session.as_ref()?.current()
+    fn refresh(&mut self) -> Option<Arc<Policy>> {
+        let next = self.session.as_ref().and_then(Session::current);
+        if self
+            .displayed
+            .as_ref()
+            .is_some_and(|old| !next.as_ref().is_some_and(|new| Arc::ptr_eq(old, new)))
+        {
+            self.invalidate();
+        }
+        self.displayed = next.clone();
+        next
     }
 }
 
 impl Iarsee {
     fn community_action(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
         let m = &mut self.community;
-        let (Some(session), Some(policy)) = (m.session.clone(), m.current()) else {
-            m.invalidate();
+        let (Some(session), Some(policy)) = (m.session.clone(), m.displayed.clone()) else {
             return;
         };
         m.epoch = Arc::new(());
-        let mut text = String::new();
-        let mut revision = 0;
-        if !matches!(action, Action::Load) {
-            let Some(loaded) = m
-                .loaded
-                .as_ref()
-                .filter(|l| Arc::ptr_eq(&l.policy, &policy))
-            else {
-                m.invalidate();
-                return;
-            };
-            revision = loaded.revision;
-            match action {
-                Action::Review(id) => {
-                    m.review = Some(id);
-                    return;
-                }
-                Action::Cancel => {
-                    m.review = None;
-                    return;
-                }
-                Action::Remove(id) if m.review == Some(id) => {}
-                Action::Remove(_) => return,
-                _ => {
-                    let Some(input) = &m.input else { return };
-                    let value = input.read(cx).value();
-                    if value.is_empty() && matches!(action, Action::Search) {
-                        m.query = None;
-                        m.status = "";
-                        return;
-                    }
-                    if !printable(&value, MAX_NAME_BYTES) {
-                        m.status = "Use one line of text, up to 80 UTF-8 bytes.";
-                        return;
-                    }
-                    text = value.to_string();
-                    if matches!(action, Action::Search) {
-                        m.query = Some(text);
-                        m.status = "";
-                        return;
-                    }
-                }
-            }
+        m.status = "";
+        if action == Action::Cancel {
+            m.review = None;
+            return;
         }
+        if action != Action::Confirm {
+            if m.review.is_some() || (action == Action::Create && session.provision.is_none()) {
+                return;
+            }
+            let value = m
+                .input
+                .as_ref()
+                .map(|i| i.read(cx).value())
+                .unwrap_or_default();
+            if action == Action::Search {
+                if value.is_empty() {
+                    m.query = None;
+                } else if printable(&value, MAX_NAME_BYTES) {
+                    m.query = Some(value.to_string());
+                } else {
+                    m.status = "Use one line of text, up to 80 UTF-8 bytes.";
+                }
+                return;
+            }
+            match Review::prepare(policy, m.loaded.as_ref(), action, &value) {
+                Ok(review) => m.review = Some(review),
+                Err(reason) => m.status = reason,
+            }
+            return;
+        }
+        let Some(review) = m.review.take() else {
+            return;
+        };
+        let restoring = review.action == Action::Load;
         m.invalidate();
+        m.displayed = Some(policy);
         m.busy = true;
         let epoch = m.epoch.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { session.run(policy, revision, action, text) });
+            .spawn(async move { session.run(review) });
         cx.spawn_in(window, async move |weak, cx| {
             let result = task.await;
             Self::update_host(&weak, cx, |this, _, cx| {
@@ -229,12 +166,17 @@ impl Iarsee {
                 if !Arc::ptr_eq(&epoch, &m.epoch) {
                     return;
                 }
+                let current = m.refresh();
+                if !Arc::ptr_eq(&epoch, &m.epoch) {
+                    cx.notify();
+                    return;
+                }
                 m.busy = false;
                 match result {
-                    Ok(loaded) if m.current().is_some_and(|p| Arc::ptr_eq(&p, &loaded.policy)) => {
+                    Ok(loaded) if current.is_some_and(|p| Arc::ptr_eq(&p, &loaded.policy)) => {
                         m.loaded = Some(loaded);
-                        m.status = if matches!(action, Action::Load) {
-                            ""
+                        m.status = if restoring {
+                            "Restored with current permissions."
                         } else {
                             "Saved privately."
                         };
@@ -257,9 +199,31 @@ impl Iarsee {
     ) -> Stateful<Div> {
         let t = &self.ws.theme;
         let hover = t.border;
+        let (focus, focus_text) = (t.accent, t.bg);
         let epoch = self.community.epoch.clone();
+        let activate = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+            if this.overlay != Some(Overlay::Community)
+                || this.creator_storage.blocking()
+                || this.file_pending()
+                || this.menu.is_some()
+                || this.ws.results.is_some()
+                || this.community.busy
+                || !Arc::ptr_eq(&epoch, &this.community.epoch)
+            {
+                return;
+            }
+            window.focus(&this.panel_focus, cx);
+            if this.community.refresh().is_some() && Arc::ptr_eq(&epoch, &this.community.epoch) {
+                this.community_action(action, window, cx);
+            }
+            cx.notify();
+        };
+        let keyboard = activate.clone();
         row()
             .id(id)
+            .tab_index(0)
+            .tab_stop(true)
+            .focus(move |s| s.bg(rgb(focus)).text_color(rgb(focus_text)))
             .cursor_pointer()
             .px_2()
             .py_1()
@@ -269,48 +233,108 @@ impl Iarsee {
             .text_size(px(12.))
             .text_color(rgb(t.text))
             .child(label)
-            .on_click(cx.listener(move |this, _, window, cx| {
-                if this.overlay != Some(Overlay::Community)
-                    || this.creator_storage.blocking()
-                    || this.ws.results.is_some()
-                    || this.community.busy
-                    || !Arc::ptr_eq(&epoch, &this.community.epoch)
-                {
+            .capture_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                let key = &event.keystroke;
+                let m = &key.modifiers;
+                let decision = button_key(
+                    key.key.as_str(),
+                    m.control || m.alt || m.platform || m.shift,
+                    event.is_held,
+                );
+                if decision == ButtonKey::Pass {
                     return;
                 }
-                window.focus(&this.panel_focus, cx);
-                this.community_action(action, window, cx);
-                cx.notify();
+                window.prevent_default();
+                cx.stop_propagation();
+                if decision == ButtonKey::Activate {
+                    keyboard(this, window, cx);
+                }
             }))
+            .on_click(cx.listener(move |this, _, window, cx| activate(this, window, cx)))
     }
 
     pub(super) fn community_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let mut panel = col().flex_none().gap_2().child(self.panel_note(
             "Private directory on this device. Editing a listing does not change room access.",
         ));
+        let Some(policy) = self.community.refresh() else {
+            return panel.child(self.panel_note(LOCKED));
+        };
         if self.community.busy {
             return panel.child(self.panel_note("Checking private storage…"));
         }
-        let Some(policy) = self.community.current() else {
-            self.community.invalidate();
-            return panel.child(self.panel_note(LOCKED));
+        let role = match policy.membership.role {
+            Role::Owner => "Owner",
+            Role::Moderator => "Moderator",
+            Role::Member => "Member",
         };
-        if self
-            .community
-            .loaded
-            .as_ref()
-            .is_some_and(|l| !Arc::ptr_eq(&l.policy, &policy))
-        {
-            self.community.invalidate();
+        panel = panel
+            .child(tag(
+                format!(
+                    "{role} · Policy generation {}",
+                    policy.membership.generation
+                ),
+                self.ws.theme.accent,
+            ))
+            .child(self.panel_note(
+                "Tab moves between controls. Enter or Space activates a focused button.",
+            ));
+        if let Some(review) = &self.community.review {
+            let label = match review.action {
+                Action::Load => "Confirm restore",
+                Action::Create => "Confirm setup",
+                Action::Remove(_) => "Confirm removal",
+                _ => "Confirm change",
+            };
+            let id = policy.actor.0.0;
+            let channel = match review.action {
+                Action::Add(id) | Action::RenameChannel(id) | Action::Remove(id) => {
+                    Some(self.panel_note(format!("Channel ID: {:032x}", u128::from_be_bytes(id.0))))
+                }
+                _ => None,
+            };
+            return panel
+                .child(self.panel_note(format!("Community ID: {:032x}", u128::from_be_bytes(id))))
+                .children(channel)
+                .child(self.panel_note(review.summary.clone()))
+                .child(
+                    row()
+                        .gap_2()
+                        .flex_wrap()
+                        .child(self.community_button(
+                            "community-cancel",
+                            "Cancel",
+                            Action::Cancel,
+                            cx,
+                        ))
+                        .child(self.community_button(
+                            "community-confirm",
+                            label,
+                            Action::Confirm,
+                            cx,
+                        )),
+                );
         }
         if !self.community.status.is_empty() {
             panel = panel.child(self.panel_note(self.community.status));
         }
-        panel =
-            panel.child(self.community_button("community-load", "Open / reload", Action::Load, cx));
-        let Some(loaded) = &self.community.loaded else {
+        panel = panel.child(self.community_button(
+            "community-load",
+            "Review restore…",
+            Action::Load,
+            cx,
+        ));
+        let access = policy.access();
+        if self.community.loaded.is_none()
+            && (!self
+                .community
+                .session
+                .as_ref()
+                .is_some_and(|s| s.provision.is_some())
+                || Directory::authorize_creation(&access).is_err())
+        {
             return panel;
-        };
+        }
         let input = self
             .community
             .input
@@ -318,17 +342,17 @@ impl Iarsee {
                 cx.new(|cx| InputState::new(window, cx).placeholder("Search or enter a new name"))
             })
             .clone();
-        let Some(dir) = &loaded.directory else {
+        let Some(loaded) = &self.community.loaded else {
             return panel
-                .child(self.panel_input(&input))
+                .child(self.panel_field("New community name", Some("Up to 80 UTF-8 bytes"), &input))
                 .child(self.community_button(
                     "community-create",
-                    "Create community",
+                    "Review setup…",
                     Action::Create,
                     cx,
                 ));
         };
-        let access = policy.access();
+        let dir = &loaded.directory;
         let Ok(name) = dir.name(&access) else {
             return panel.child(self.panel_note(LOCKED));
         };
@@ -336,27 +360,6 @@ impl Iarsee {
             return panel.child(self.panel_note(LOCKED));
         };
         panel = panel.child(tag(name.to_owned(), self.ws.theme.accent));
-        if let Some(id) = self.community.review {
-            if let Some(channel) = channels.iter().find(|c| c.id == id) {
-                panel = panel
-                    .child(self.panel_note(format!(
-                        "Remove “{}” from the directory permanently?",
-                        channel.name
-                    )))
-                    .child(self.community_button(
-                        "community-remove",
-                        "Confirm removal",
-                        Action::Remove(id),
-                        cx,
-                    ));
-            }
-            return panel.child(self.community_button(
-                "community-cancel",
-                "Cancel",
-                Action::Cancel,
-                cx,
-            ));
-        }
         let owner = policy.membership.role == Role::Owner;
         let mut tools = row().flex_wrap().gap_2().child(self.community_button(
             "community-search",
@@ -365,10 +368,9 @@ impl Iarsee {
             cx,
         ));
         if owner
-            && access
-                .grants
-                .iter()
-                .any(|g| g.channel == access.actor.0 && g.capabilities.rename)
+            && policy
+                .grant(access.actor.0)
+                .is_some_and(|g| g.capabilities.rename)
         {
             tools = tools.child(self.community_button(
                 "community-rename",
@@ -395,7 +397,7 @@ impl Iarsee {
             return panel.child(self.panel_note("No visible channels match."));
         }
         for (i, channel) in channels.iter().enumerate() {
-            let Some(g) = access.grants.iter().find(|g| g.channel == channel.id) else {
+            let Some(g) = policy.grant(channel.id) else {
                 continue;
             };
             let mut line = row()
@@ -414,7 +416,7 @@ impl Iarsee {
                 line = line.child(self.community_button(
                     ("channel-remove", i),
                     "Remove…",
-                    Action::Review(channel.id),
+                    Action::Remove(channel.id),
                     cx,
                 ));
             }
