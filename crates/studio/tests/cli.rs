@@ -1,6 +1,6 @@
 use std::{
     fs,
-    io::Write,
+    io::{Seek, Write},
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
 };
@@ -16,21 +16,26 @@ fn directory() -> PathBuf {
 }
 
 fn cli(dir: &Path, args: &[&str], input: &str) -> Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_iarsee-studio"))
+    // Some commands reject the project before reading any prompts. Prepare
+    // all input before spawning so an early exit cannot race a pipe write.
+    let path = dir.join(format!(".stdin-{}", iarsee_studio::new_identity().unwrap()));
+    let mut script = fs::File::options()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    script.write_all(input.as_bytes()).unwrap();
+    script.rewind().unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_iarsee-studio"))
         .current_dir(dir)
         .args(args)
-        .stdin(Stdio::piped())
+        .stdin(script)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(input.as_bytes())
-        .unwrap();
-    child.wait_with_output().unwrap()
+        .output();
+    fs::remove_file(path).unwrap();
+    result.unwrap()
 }
 
 fn output(o: &Output) -> String {
