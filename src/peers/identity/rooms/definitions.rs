@@ -23,9 +23,9 @@ pub(crate) enum Definition {
     Workspace(Template),
 }
 
-enum Request {
+enum Request<'a> {
     Load,
-    Save(u64, Option<Definition>),
+    Save(u64, Option<&'a Definition>, Option<Definition>),
 }
 
 /// Blocking. An unused slot reads as (0, None), without provisioning a key.
@@ -33,15 +33,21 @@ pub(crate) fn load(owner: [u8; 32], kind: Kind) -> Result<(u64, Option<Definitio
     run(owner, kind, Request::Load)
 }
 
-/// Blocking. Pass the reviewed storage revision, independent of project metadata.
+/// Blocking. Pass the revision and exact definition returned by the reviewed load.
 /// Clearing an existing slot keeps its owner and key and advances the revision.
 pub(crate) fn save(
     owner: [u8; 32],
     kind: Kind,
     expected: u64,
+    reviewed: Option<Definition>,
     value: Option<Definition>,
 ) -> Result<u64, String> {
-    run(owner, kind, Request::Save(expected, value)).map(|(revision, _)| revision)
+    run(
+        owner,
+        kind,
+        Request::Save(expected, reviewed.as_ref(), value),
+    )
+    .map(|(revision, _)| revision)
 }
 
 struct Slot {
@@ -156,7 +162,7 @@ impl Slot {
         &self,
         vault: &impl Vault,
         owner: [u8; 32],
-        request: Request,
+        request: Request<'_>,
     ) -> Result<(u64, Option<Definition>), String> {
         let p = &self.profile;
         let directory = &p.directory;
@@ -180,10 +186,10 @@ impl Slot {
             }
             _ => return Err(INVALID.into()),
         };
-        let Request::Save(expected, value) = request else {
+        let Request::Save(expected, reviewed, value) = request else {
             return Ok((revision, current));
         };
-        if revision != expected {
+        if revision != expected || current.as_ref() != reviewed {
             return Err(CHANGED.into());
         }
         if revision == 0 && value.is_none() {
@@ -225,7 +231,11 @@ impl Slot {
     }
 }
 
-fn run(owner: [u8; 32], kind: Kind, request: Request) -> Result<(u64, Option<Definition>), String> {
+fn run(
+    owner: [u8; 32],
+    kind: Kind,
+    request: Request<'_>,
+) -> Result<(u64, Option<Definition>), String> {
     let slot = Slot::new(&crate::platform::data_dir(), kind)?;
     vault::Native
         .with_profile(&slot.profile, || {
@@ -278,10 +288,10 @@ mod tests {
         let project = Some(edited_project());
         let template = Some(workspace());
         studio
-            .operate(&vault, OWNER, Save(0, project.clone()))
+            .operate(&vault, OWNER, Save(0, None, project.clone()))
             .unwrap();
         workspace_slot
-            .operate(&vault, OWNER, Save(0, template.clone()))
+            .operate(&vault, OWNER, Save(0, None, template.clone()))
             .unwrap();
         let first = vault.load(&studio.profile).unwrap();
         let second = vault.load(&workspace_slot.profile).unwrap();
@@ -293,8 +303,10 @@ mod tests {
                 .operate(&vault, OWNER, Load)
                 .unwrap()
         };
-        assert_eq!(reopen(Kind::Studio), (1, project));
-        studio.operate(&vault, OWNER, Save(1, None)).unwrap();
+        assert_eq!(reopen(Kind::Studio), (1, project.clone()));
+        studio
+            .operate(&vault, OWNER, Save(1, project.as_ref(), None))
+            .unwrap();
         assert_eq!(reopen(Kind::Workspace), (1, template));
         assert_eq!(reopen(Kind::Studio), (2, None));
         assert!(*first == *vault.load(&studio.profile).unwrap());
@@ -309,13 +321,15 @@ mod tests {
             (Kind::Workspace, workspace()),
         ] {
             let slot = Slot::new(&dir.profile().directory, kind).unwrap();
-            for (revision, saved) in [(1, Some(value.clone())), (2, None)] {
-                slot.operate(&vault, OWNER, Save(revision - 1, saved.clone()))
+            for (revision, reviewed, saved) in
+                [(1, None, Some(value.clone())), (2, Some(&value), None)]
+            {
+                slot.operate(&vault, OWNER, Save(revision - 1, reviewed, saved.clone()))
                     .unwrap();
                 for request in [
                     Load,
-                    Save(revision, Some(value.clone())),
-                    Save(revision, None),
+                    Save(revision, saved.as_ref(), Some(value.clone())),
+                    Save(revision, saved.as_ref(), None),
                 ] {
                     assert_eq!(
                         slot.operate(&vault, OTHER, request).unwrap_err(),
@@ -339,8 +353,8 @@ mod tests {
         let initial = Some(workspace());
         let later = Some(Definition::Workspace(BundledTemplate::Developer.template()));
         assert_eq!(run(Load).unwrap(), (0, None));
-        assert_eq!(run(Save(0, None)).unwrap(), (0, None));
-        assert_eq!(run(Save(1, initial.clone())).unwrap_err(), CHANGED);
+        assert_eq!(run(Save(0, None, None)).unwrap(), (0, None));
+        assert_eq!(run(Save(1, None, initial.clone())).unwrap_err(), CHANGED);
         assert!(matches!(
             vault.load(&slot.profile),
             Err(IdentityError::Missing)
@@ -351,14 +365,57 @@ mod tests {
                 .next()
                 .is_none()
         );
-        for (expected, value) in [(0, initial.clone()), (1, later), (2, None)] {
-            run(Save(expected, value.clone())).unwrap();
+        for (expected, reviewed, value) in [
+            (0, None, initial.as_ref()),
+            (1, initial.as_ref(), later.as_ref()),
+            (2, later.as_ref(), None),
+        ] {
+            run(Save(expected, reviewed, value.cloned())).unwrap();
             for stale in [initial.clone(), None] {
-                assert_eq!(run(Save(expected, stale)).unwrap_err(), CHANGED);
+                assert_eq!(run(Save(expected, value, stale)).unwrap_err(), CHANGED);
             }
-            assert_eq!(run(Load).unwrap(), (expected + 1, value));
+            assert_eq!(run(Load).unwrap(), (expected + 1, value.cloned()));
         }
-        assert_eq!(run(Save(3, initial.clone())).unwrap(), (4, initial));
+        assert_eq!(run(Save(3, None, initial.clone())).unwrap(), (4, initial));
+    }
+
+    #[test]
+    fn same_revision_with_different_reviewed_content_blocks_replace_and_clear() {
+        let dir = TestDirectory::new();
+        let vault = FakeVault::default();
+        let project = edited_project();
+        let Definition::Studio(mut changed) = project.clone() else {
+            unreachable!()
+        };
+        changed.title = "Different poll".into();
+        for (kind, saved, different) in [
+            (Kind::Studio, project, Definition::Studio(changed)),
+            (
+                Kind::Workspace,
+                workspace(),
+                Definition::Workspace(BundledTemplate::Friends.template()),
+            ),
+        ] {
+            let slot = Slot::new(&dir.profile().directory, kind).unwrap();
+            let run = |request| slot.operate(&vault, OWNER, request);
+            assert_eq!(run(Save(0, Some(&different), None)).unwrap_err(), CHANGED);
+            run(Save(0, None, Some(saved.clone()))).unwrap();
+            let path = slot.profile.directory.join(slot.file);
+            let before = fs::read(&path).unwrap();
+            for reviewed in [Some(&different), None] {
+                for candidate in [Some(different.clone()), None] {
+                    assert_eq!(run(Save(1, reviewed, candidate)).unwrap_err(), CHANGED);
+                }
+            }
+            assert!(fs::read(path).unwrap() == before);
+            assert_eq!(run(Load).unwrap(), (1, Some(saved.clone())));
+            assert_eq!(run(Save(1, Some(&saved), None)).unwrap(), (2, None));
+            assert_eq!(
+                run(Save(2, Some(&saved), Some(different.clone()))).unwrap_err(),
+                CHANGED
+            );
+            assert_eq!(run(Load).unwrap(), (2, None));
+        }
     }
 
     #[test]
@@ -374,7 +431,7 @@ mod tests {
         ] {
             let slot = Slot::new(&dir.profile().directory, kind).unwrap();
             assert_eq!(
-                slot.operate(&vault, OWNER, Save(0, Some(value)))
+                slot.operate(&vault, OWNER, Save(0, None, Some(value)))
                     .unwrap_err(),
                 INVALID_INPUT
             );
@@ -418,7 +475,7 @@ mod tests {
                 .commit(0, &record)
                 .unwrap();
             let bytes = fs::read(&path).unwrap();
-            for request in [Load, Save(1, None), Save(1, Some(value))] {
+            for request in [Load, Save(1, None, None), Save(1, None, Some(value))] {
                 assert_eq!(slot.operate(&vault, OWNER, request).unwrap_err(), INVALID);
             }
             assert!(fs::read(path).unwrap() == bytes);
@@ -434,13 +491,14 @@ mod tests {
         let slot = Slot::new(&dir.profile().directory, Kind::Studio).unwrap();
         let vault = FakeVault::default();
         let saved = Some(edited_project());
-        slot.operate(&vault, OWNER, Save(0, saved.clone())).unwrap();
+        slot.operate(&vault, OWNER, Save(0, None, saved.clone()))
+            .unwrap();
         let blocked = |other: &FakeVault| {
             for request in [
                 Load,
-                Save(0, saved.clone()),
-                Save(1, saved.clone()),
-                Save(1, None),
+                Save(0, None, saved.clone()),
+                Save(1, saved.as_ref(), saved.clone()),
+                Save(1, saved.as_ref(), None),
             ] {
                 assert!(slot.operate(other, OWNER, request).is_err());
             }
