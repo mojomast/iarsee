@@ -186,6 +186,9 @@ pub(super) fn probe(
 }
 
 #[cfg(test)]
+mod contention;
+
+#[cfg(test)]
 mod tests {
     use super::super::tests::TestDirectory;
     use super::*;
