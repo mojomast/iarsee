@@ -1,4 +1,5 @@
-//! Offline decisions with a scripted host and two scoped writers.
+//! Offline decisions with two scoped writers and a read-only observer.
+//! Writers can replace or withdraw only their own vote while voting is open.
 //! Only the proposer can close, after at least two distinct participants vote.
 //! A strict majority of recorded choices approves; ties reject. Closing is final.
 
@@ -23,6 +24,7 @@ enum Choice {
 enum Action {
     Propose(Box<str>),
     Vote(Choice),
+    Withdraw,
     Close,
 }
 
@@ -45,6 +47,13 @@ struct Proposal {
     proposer: Participant,
     votes: BTreeMap<Participant, Choice>,
     outcome: Outcome,
+}
+
+impl Proposal {
+    fn tally(&self) -> (usize, usize) {
+        let yes = self.votes.values().filter(|&&v| v == Choice::Yes).count();
+        (yes, self.votes.len() - yes)
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -95,25 +104,32 @@ impl SharedApp for Decisions {
             .as_mut()
             .filter(|p| p.outcome == Outcome::Open)
             .ok_or(Error::InvalidOperation)?;
-        let votes = &mut proposal.votes;
-        if let Action::Vote(choice) = &edit.action {
-            if votes.len() == MAX_VOTERS && !votes.contains_key(&author) {
-                return Err(Error::Capacity);
+        match &edit.action {
+            Action::Vote(choice) => {
+                let votes = &mut proposal.votes;
+                if votes.len() == MAX_VOTERS && !votes.contains_key(&author) {
+                    return Err(Error::Capacity);
+                }
+                votes.insert(author, *choice);
             }
-            votes.insert(author, *choice);
-        } else {
-            if author != proposal.proposer {
-                return Err(Error::Unauthorized);
+            Action::Withdraw => {
+                proposal.votes.remove(&author);
             }
-            if votes.len() < 2 {
-                return Err(Error::InvalidOperation);
+            Action::Close => {
+                if author != proposal.proposer {
+                    return Err(Error::Unauthorized);
+                }
+                let (yes, no) = proposal.tally();
+                if yes + no < 2 {
+                    return Err(Error::InvalidOperation);
+                }
+                proposal.outcome = if yes > no {
+                    Outcome::Approved
+                } else {
+                    Outcome::Rejected
+                };
             }
-            let yes = votes.values().filter(|&&v| v == Choice::Yes).count();
-            proposal.outcome = if yes > votes.len() / 2 {
-                Outcome::Approved
-            } else {
-                Outcome::Rejected
-            };
+            Action::Propose(_) => return Err(Error::InvalidOperation),
         }
         Ok(next)
     }
@@ -161,9 +177,15 @@ fn main() -> Result<(), Error> {
     use Choice::*;
     let alice = writer(3);
     let bob = writer(4);
+    let observer = Grant {
+        permission: Permission::Read,
+        ..writer(5)
+    };
     let (a, b) = (alice.participant, bob.participant);
     let mut head = Replica::<Decisions>::open(VERSION, alice, 0)?;
     let mut peer = Replica::<Decisions>::open(VERSION, bob, 0)?;
+    let mut viewer = Replica::<Decisions>::open(VERSION, observer, 0)?;
+    viewer.disconnect();
 
     let question = head.propose(edit(Propose("Publish the meeting notes?".into())))?;
     let first = commit(&mut head, a, alice, &question)?;
@@ -173,35 +195,68 @@ fn main() -> Result<(), Error> {
     peer.receive(second, &ballot, b, bob)?;
     peer.disconnect();
 
-    // Retain exactly the three missing entries. Alice's grant stays current.
+    // The host keeps this fixed script's suffix. Grants stay current throughout.
     let mut suffix = Vec::new();
-    for action in [Vote(No), Vote(Yes), Close] {
+    for action in [Vote(No), Vote(Yes), Withdraw, Vote(Yes), Close] {
         let effect = head.propose(edit(action))?;
         suffix.push((commit(&mut head, a, alice, &effect)?, effect));
     }
+    viewer.reconnect(observer, head.revision())?;
+    viewer.receive(first, &question, a, alice)?;
+    viewer.receive(second, &ballot, b, bob)?;
     peer.reconnect(bob, head.revision())?;
     assert_eq!(peer.propose(edit(Vote(No))), Err(Error::CatchingUp));
-    for (revision, effect) in suffix {
+    let expected = [(1, 1), (2, 0), (1, 0), (2, 0), (2, 0)];
+    assert_eq!(suffix.len(), expected.len());
+    for ((revision, effect), totals) in suffix.iter().zip(expected) {
+        for replica in [&mut peer, &mut viewer] {
+            assert_eq!(
+                replica.receive(*revision, effect, a, alice)?,
+                Delivery::Applied
+            );
+            assert_eq!(
+                replica.receive(*revision, effect, a, alice)?,
+                Delivery::Duplicate
+            );
+            let proposal = replica.state()?.0[0]
+                .as_ref()
+                .ok_or(Error::InvalidOperation)?;
+            assert_eq!(proposal.tally(), totals);
+            assert_eq!(proposal.votes.get(&b), Some(&Yes));
+        }
+    }
+    // A late retry keeps its original revision; it cannot erase the new vote.
+    let (revision, withdrawal) = &suffix[2];
+    assert_eq!(withdrawal.operation.action, Withdraw);
+    let closed = head.state()?.clone();
+    let last = head.revision();
+    for replica in [&mut head, &mut peer, &mut viewer] {
         assert_eq!(
-            peer.receive(revision, &effect, a, alice)?,
-            Delivery::Applied
-        );
-        assert_eq!(
-            peer.receive(revision, &effect, a, alice)?,
+            replica.receive(*revision, withdrawal, a, alice)?,
             Delivery::Duplicate
         );
+        assert_eq!(replica.status(), Status::Live);
+        assert_eq!(replica.revision(), last);
+        assert_eq!(replica.state()?, &closed);
     }
-    assert_eq!(peer.status(), Status::Live);
-    assert_eq!(head.state()?, peer.state()?);
-    let result = peer.state()?.0[0].as_ref().ok_or(Error::InvalidOperation)?;
-    assert_eq!(result.votes.len(), 2);
-    assert_eq!(result.outcome, Outcome::Approved);
-    println!(
-        "Revision {}: {} {:?}",
-        peer.revision(),
-        result.title,
-        result.outcome
+    assert_eq!(viewer.propose(edit(Withdraw)), Err(Error::Unauthorized));
+    assert_eq!(peer.propose(edit(Withdraw)), Err(Error::InvalidOperation));
+    assert_eq!(
+        commit(&mut head, a, alice, withdrawal),
+        Err(Error::InvalidOperation)
     );
+    assert_eq!(head.revision(), last);
+    assert_eq!(head.state()?, &closed);
+    let result = closed.0[0].as_ref().ok_or(Error::InvalidOperation)?;
+    assert_eq!(result.outcome, Outcome::Approved);
+    let (yes, no) = result.tally();
+    println!(
+        "Three replicas at revision {last}: {} {:?} ({yes} yes, {no} no)",
+        result.title, result.outcome
+    );
+    for (name, actor) in [("Alice", a), ("Bob", b)] {
+        println!("{name}: {:?}", result.votes[&actor]);
+    }
     Ok(())
 }
 
@@ -210,18 +265,27 @@ mod tests {
     use super::{Action::*, Choice::*, *};
 
     #[test]
-    fn duplicate_replay_preserves_the_decision() {
+    fn three_replicas_agree_after_withdrawal_retries_and_revote() {
         main().unwrap();
     }
 
     #[test]
-    fn regrant_cannot_revive_a_pending_proposal() {
+    fn regrant_cannot_revive_a_pending_withdrawal() {
         let mut bob = writer(4);
         let mut peer = Replica::<Decisions>::open(VERSION, bob, 0).unwrap();
-        let mut head = Replica::<Decisions>::open(VERSION, writer(3), 0).unwrap();
-        let pending = peer
+        let alice = writer(3);
+        let mut head = Replica::<Decisions>::open(VERSION, alice, 0).unwrap();
+        let question = head
             .propose(edit(Propose("Release today?".into())))
             .unwrap();
+        let first = commit(&mut head, alice.participant, alice, &question).unwrap();
+        peer.receive(first, &question, alice.participant, alice)
+            .unwrap();
+        let ballot = peer.propose(edit(Vote(Yes))).unwrap();
+        let second = commit(&mut head, bob.participant, bob, &ballot).unwrap();
+        peer.receive(second, &ballot, bob.participant, bob).unwrap();
+        let before = head.state().unwrap().clone();
+        let pending = peer.propose(edit(Withdraw)).unwrap();
         peer.revoke();
         bob.generation += 1;
         bob.permission = Permission::Revoked;
@@ -236,11 +300,11 @@ mod tests {
             Err(Error::StaleGrant)
         );
         assert_eq!(
-            head.receive(1, &pending, bob.participant, bob),
+            head.receive(second + 1, &pending, bob.participant, bob),
             Err(Error::StaleGrant)
         );
-        assert_eq!(head.revision(), 0);
-        assert_eq!(head.state().unwrap(), &Decisions::default());
+        assert_eq!(head.revision(), second);
+        assert_eq!(head.state().unwrap(), &before);
     }
 
     #[test]
@@ -260,10 +324,15 @@ mod tests {
             .unwrap();
         assert_eq!(one.transition(a, &edit(Close)), invalid);
         let two = one.transition(b, &edit(Vote(No))).unwrap();
+        let withdrawn = two.transition(b, &edit(Withdraw)).unwrap();
+        assert_eq!(withdrawn, one);
+        assert_eq!(withdrawn.transition(b, &edit(Withdraw)).unwrap(), one);
+        assert_eq!(withdrawn.transition(a, &edit(Close)), invalid);
         assert_eq!(two.transition(b, &edit(Close)), Err(Error::Unauthorized));
         let closed = two.transition(a, &edit(Close)).unwrap();
         assert_eq!(closed.0[0].as_ref().unwrap().outcome, Outcome::Rejected);
         assert_eq!(closed.transition(b, &edit(Vote(Yes))), invalid);
+        assert_eq!(closed.transition(b, &edit(Withdraw)), invalid);
         assert_eq!(closed.transition(a, &edit(Close)), invalid);
     }
 
