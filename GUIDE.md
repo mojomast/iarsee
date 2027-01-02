@@ -100,6 +100,12 @@ enter this queue. Each profile can have one outbox. With a saved identity,
 chat. Verify both fingerprints even if the chat is still open: the outbox
 may belong to a different conversation. Close the view to return to chat.
 
+After a manual comparison, **Remember for this launch** lets you reopen that
+one outbox without comparing it again. Anyone using the open client can then
+reveal saved text. Use **Forget comparison** before handing over your device.
+The choice expires on restart. A mismatch blocks the open and clears the
+choice. It never starts a connection or approves a send.
+
 1. Save or restore both devices before starting a live LAN room. In Chat,
    both choose **Set up protected outbox**. One person generates and copies
    a setup code. Share it privately with the other person, who pastes it

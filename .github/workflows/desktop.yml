@@ -25,6 +25,7 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal --component clippy,rustfmt
           rustup override set stable
+          python3 -I -S -B scripts/test_lan_evidence.py
           python3 -B scripts/check_independence.py
   verify:
     strategy:

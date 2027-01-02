@@ -16,6 +16,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const LIMIT: usize = 16 * 1024;
 
+#[path = "poll.rs"]
+mod poll;
+
 // An invitation for each leg, including forwarding. A forwarding peer's
 // authenticated transport identity is never used as the original app author.
 async fn ship(from: &Endpoint, to: &Endpoint, wire: &[u8]) -> Vec<u8> {
@@ -235,6 +238,17 @@ impl Participant {
     }
 
     fn apply(&mut self, pins: &[CredentialWithKey; 3], wire: &[u8]) -> Result<usize, &'static str> {
+        let (sender, bytes) = self.authenticate(pins, wire)?;
+        self.accept(sender, &bytes, Source::Live)?;
+        self.history.push((sender, bytes));
+        Ok(sender)
+    }
+
+    fn authenticate(
+        &mut self,
+        pins: &[CredentialWithKey; 3],
+        wire: &[u8],
+    ) -> Result<(usize, Vec<u8>), &'static str> {
         if pins != &self.roster.pins {
             return Err("roster changed");
         }
@@ -262,10 +276,7 @@ impl Participant {
         let ProcessedMessageContent::ApplicationMessage(msg) = processed.into_content() else {
             return Err("wrong content");
         };
-        let bytes = msg.into_bytes();
-        self.accept(sender, &bytes, Source::Live)?;
-        self.history.push((sender, bytes));
-        Ok(sender)
+        Ok((sender, msg.into_bytes()))
     }
 
     fn accept(&mut self, sender: usize, bytes: &[u8], source: Source) -> Result<(), &'static str> {

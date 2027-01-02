@@ -72,6 +72,27 @@ See [roadmap](../PLAN.md) and [existing platform procedure](../PORTING.md).
 
 ### C5 and C6 integration
 
+- `3d90af1`: 202 Windows desktop tests passed; the disposable OS-vault
+  probe was excluded. Across eleven standalone manifests 187 standard
+  tests passed, plus the two native wall-clock tests. Child-process
+  repetitions are excluded. Strict Clippy, formatting and frozen notices
+  passed. Eight synthetic [LAN evidence](physical-lan.md) tests passed at
+  `cf34018`; they provide no physical measurements.
+- The group fixture now checks the original ordered roster, independent
+  actor mapping, room, instance, minimum grant generation and exact
+  concurrent pixel winner. Historical replay uses only authenticated
+  checkpoint contents. A delayed pre-revocation edit fails after restart
+  and reapproval. The host must still supply current approvals.
+- `dd47880` adds SDK board and list adapters plus a silent sequencer.
+  `3d90af1` keeps comparison tests in `crates/native` so the standalone
+  SDK works after extraction. `aaab19f` stages its tests on Unix and
+  checks native manifests. `f2ce4d1` demonstrates two independent
+  approvals for a single sprite transfer. These are developer examples.
+- `c52f1dd` adds an explicit in-memory comparison preference scoped to
+  one outbox ID and both pins. Reopening is manual and network exchanges
+  still require confirmation. `7a7d664` adds isolated recipient restart
+  after inbox commit; loss before that commit remains possible.
+
 - Windows at `83ad639`: 198 desktop tests passed, including the plugin
   worker, with the native vault probe explicitly excluded. The earlier C4
   ZIP is preserved as `target/iarsee-e011e1f.zip`.

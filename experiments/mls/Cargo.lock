@@ -1004,6 +1004,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "iarsee-sdk"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "iarsee-workspaces"
 version = "0.1.0"
 dependencies = [
@@ -1040,6 +1048,7 @@ dependencies = [
  "iarsee-private-store",
  "iarsee-room-apps",
  "iarsee-room-core",
+ "iarsee-sdk",
  "iarsee-workspaces",
  "openmls",
  "openmls_basic_credential",

@@ -56,6 +56,13 @@ repair, production group UI, crash recovery or separate OS profile. It uses
 no account, IRC, discovery or external service. The contention test separately
 exercises a losing invitation and a winning removal with a trusted sequencer.
 
+`journey::poll` connects the public `iarsee_sdk::shared` poll to the same
+authenticated transport in a separate test. A trusted fixture orders three
+votes. One receiver sees a gap, pauses proposals, replays the missing effect
+and converges. Revocation also stops a verified withdrawal awaiting application.
+Poll state is volatile. The participant pseudonyms are specific to the poll;
+its data and grants never enter the desktop or an IRC plugin.
+
 ## Threat model and integration constraints
 
 - **Delivery:** The relay and IRC infrastructure can observe routing, timing, sizes, and potentially membership; they can suppress, delay, reorder, or partition delivery. MLS provides content confidentiality and authenticates senders under valid device bindings. It does not provide availability or hide traffic patterns. Use authenticated transport even for ciphertext. Queue opaque bounded frames and referenced proposals, agree on one accepted Commit per epoch, and make retries idempotent. Only publish the corresponding Welcome after the Commit wins ordering. Stop sending when the local view is stale or forked; test catch-up and conflict handling. Authenticate app context in the MLS payload or AAD and deduplicate authenticated message IDs to handle insider replay.

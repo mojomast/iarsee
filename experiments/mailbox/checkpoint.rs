@@ -129,7 +129,9 @@ fn secret() -> Zeroizing<[u8; 32]> {
 }
 
 fn database() -> (tempfile::TempDir, PathBuf) {
-    let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let scratch = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target");
+    std::fs::create_dir_all(&scratch).unwrap();
+    let dir = tempfile::tempdir_in(scratch).unwrap();
     let path = dir.path().join("mailbox.sqlite");
     (dir, path)
 }

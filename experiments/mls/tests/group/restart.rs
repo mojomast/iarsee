@@ -48,7 +48,9 @@ pub(super) struct Checkpoint {
 
 impl Checkpoint {
     pub(super) fn new() -> Self {
-        let directory = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let scratch = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let directory = tempfile::tempdir_in(scratch).unwrap();
         let mut key = Zeroizing::new([0; 32]);
         SystemRandom::new().fill(key.as_mut()).unwrap();
         Self {
