@@ -202,6 +202,57 @@ async fn restored_devices_retry_only_the_reviewed_front_after_a_lost_receipt() {
 }
 
 #[tokio::test]
+#[cfg(windows)]
+async fn receiver_write_failure_withholds_ack_until_restart_and_retry() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let (a, b) = peers([test_id(); 2]);
+    a.queue("first");
+    a.queue("later");
+    let before = b.state().revision;
+
+    // SQLite DELETE mode can read the checkpoint with an empty journal.
+    // Allow reads but deny the journal write required to commit receive().
+    let journal = b.dir.path().join("delivery.sqlite-journal");
+    let blocker = std::fs::File::options()
+        .write(true)
+        .create_new(true)
+        .share_mode(1) // FILE_SHARE_READ
+        .open(&journal)
+        .unwrap();
+    let (invite, sender, receiver) = exchange(&a, true, &b, false).await;
+    assert_eq!(
+        receiver.unwrap_err(),
+        "Could not read or update protected delivery."
+    );
+    assert!(sender.is_err());
+    drop(blocker);
+    std::fs::remove_file(journal).unwrap();
+
+    let (a, b) = (a.restart(), b.restart());
+    assert_eq!(b.state().revision, before);
+    b.assert_state(0, &[], &[]);
+    let pending = a.state();
+    assert_eq!(
+        (pending.submitted_through, pending.acknowledged_through),
+        (1, 0)
+    );
+    assert_eq!(pending.pending.len(), 2);
+    assert_eq!(pending.pending[0].sequence, 1);
+    assert_eq!(pending.pending[0].attempt, [1; 16]);
+    assert_eq!(pending.pending[0].body.as_bytes(), b"first");
+
+    let (fresh, sender, receiver) = exchange(&a, true, &b, false).await;
+    assert!(fresh != invite);
+    assert!(sender.unwrap().sent);
+    let report = receiver.unwrap();
+    assert!(report.received && !report.duplicate);
+    assert_eq!(b.state().revision, before + 1);
+    a.assert_state(1, &["later"], &[]);
+    b.assert_state(0, &[], &["first"]);
+}
+
+#[tokio::test]
 async fn correct_pins_cannot_exchange_across_different_stable_rooms() {
     let (a, b) = peers([test_id(), test_id()]);
     a.queue("one");
