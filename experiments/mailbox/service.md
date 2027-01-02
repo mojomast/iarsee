@@ -24,7 +24,9 @@ For a disposable demonstration run `cargo test --locked --offline -j1
 3. Run `mailbox init DIRECTORY` once. Immediately after the keys, send a
    bounded JSON object with `version` set to `1` and two objects, `sender`
    and `recipient`. Each contains `card` (a string) and `pin` (the serialized
-   MLS `Pin`). Close stdin. Initialization stores the generated service TLS
+    MLS `Pin`). `irc_mailbox::registration` builds this bounded JSON from
+    the two independently verified card/pin pairs. It supplies no keys and
+    performs no identity verification. Close stdin. Initialization stores the generated service TLS
    identity and route in encrypted `config.sqlite` and creates a separately
    encrypted queue in `mailbox.sqlite`. Capture the service public card from
    a private stdout pipe. Give both clients a verified copy to pin.

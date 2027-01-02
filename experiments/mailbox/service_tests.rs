@@ -551,7 +551,7 @@ fn restarts_never_complete_or_replace_partial_provisioning() {
 
 #[tokio::test]
 async fn public_sender_retries_one_sealed_delivery_until_recipient_ack() {
-    use crate::client::{Client, Failure, Pin, PutStatus, Recipient, Sender, read_accepted};
+    use crate::client::{Client, Failure, PutStatus, Recipient, Sender, read_accepted};
 
     let alice = Device::generate().unwrap();
     let bob = Device::generate().unwrap();
@@ -559,17 +559,12 @@ async fn public_sender_retries_one_sealed_delivery_until_recipient_ack() {
     let recipient = Recipient::generate("Bob").unwrap();
     let from = sender.pin();
     let to = recipient.pin();
-    let binding = |device: &Device, pin: &Pin| {
-        let card = device.card();
-        assert_eq!(fingerprint(&card).unwrap(), device.fingerprint());
-        json!({"card": card, "pin": pin})
-    };
-    let config = serde_json::to_vec(&json!({
-        "version": 1,
-        "sender": binding(&alice, &from),
-        "recipient": binding(&bob, &to),
-    }))
-    .unwrap();
+    let register = |card: &str, pin| crate::registration(&alice.card(), from.clone(), card, pin);
+    assert!(register(&alice.card(), to.clone()).is_err());
+    assert!(register(&bob.card(), from.clone()).is_err());
+    assert!(register("invalid", to.clone()).is_err());
+    assert!(register(&"x".repeat(16_385), to.clone()).is_err());
+    let config = register(&bob.card(), to.clone()).unwrap();
     let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
     fs::create_dir_all(&scratch).unwrap();
     let dir = tempfile::tempdir_in(&scratch).unwrap();

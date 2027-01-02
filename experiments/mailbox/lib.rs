@@ -6,6 +6,8 @@ mod receipt;
 mod service;
 mod transport;
 
+pub use service::registration;
+
 use mls::Device;
 use queue::{Mailbox, Status};
 
