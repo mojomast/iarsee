@@ -3,6 +3,11 @@
 use super::*;
 use crate::{Interrupted, Service, SessionBinding};
 
+mod comparison;
+mod reconciliation;
+pub use comparison::{EditComparison, EditRelation};
+pub use reconciliation::Reconciliation;
+
 #[cfg(test)]
 mod tests;
 
