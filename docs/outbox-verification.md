@@ -1,0 +1,89 @@
+# Verify protected outbox storage
+
+Run from the repository root. For routine checks, use the simulated vault:
+
+```sh
+cargo test --locked --offline --bin iarsee peers::identity::rooms::outbox::tests::
+```
+
+These tests cover interrupted setup, missing or incorrect keys, stale review,
+exclusive access, missing or damaged lock markers and denial of key removal
+after a successful read. They need no OS credentials.
+
+## Optional native vault probe
+
+**Use a disposable OS login or VM with an empty vault.** This test writes
+three persistent credentials for that login. Run it only with the operator's
+permission, in an interactive session with a private local temporary directory
+and file locking. Keep the vault available through cleanup. Use Rust 1.100.1+
+and the [desktop build prerequisites](../README.md) with locked dependencies
+already cached for `--offline`. The probe starts local test processes and
+requires no network connection.
+
+| Platform | Required backend |
+| --- | --- |
+| Windows | Credential Manager with permission to create, read and delete local generic credentials. |
+| [macOS](../MACOS.md) | Unlocked, writable default Keychain. Check any prompt against the test executable and disposable target. |
+| [Linux](../LINUX.md) | Local Unix D-Bus session with Secret Service and an unlocked, persistent default collection distinct from the session collection. |
+
+The probe is ignored by default and checks for explicit consent before
+accessing the vault. Leave `IARSEE_OUTBOX_CHILD` and `IARSEE_OUTBOX_DIR_NAME`
+unset; the parent supplies them to its children. No application data directory
+override is needed.
+
+PowerShell in the disposable login:
+
+```powershell
+$env:IARSEE_TEST_OUTBOX_VAULT = 'disposable'
+try {
+    cargo test --locked --offline --bin iarsee -- --ignored --exact peers::identity::rooms::outbox::native_vault::disposable_outbox --nocapture
+    if ($LASTEXITCODE -ne 0) { throw 'Outbox probe failed' }
+} finally {
+    Remove-Item Env:IARSEE_TEST_OUTBOX_VAULT
+}
+```
+
+macOS or Linux:
+
+```sh
+IARSEE_TEST_OUTBOX_VAULT=disposable cargo test --locked --offline --bin iarsee -- --ignored --exact peers::identity::rooms::outbox::native_vault::disposable_outbox --nocapture
+```
+
+Require **one passed test**. Zero selected tests provide no evidence. Record
+the commit, OS, backend and result. Keep the printed target identifiers local
+until cleanup is confirmed.
+
+## What a pass establishes
+
+- A fresh temporary profile with a random 128-bit suffix starts with three
+  absent test targets. The probe uses independent keys for a queued message,
+  a draft and a transcript. It checks the profile files for the synthetic
+  text and raw keys.
+- A second process cannot inspect or open the outbox while the parent holds
+  its lease. Deletion also fails. After release, wrong peer, duplicate creation
+  and stale deletion attempts leave the checkpoint recoverable.
+- A fresh test process retrieves the keys from the OS, verifies the binding,
+  sequence, attempt ID and body, and reads both copies. After reviewed outbox
+  deletion another process confirms its absence and recovers the draft and
+  transcript, including the sender label.
+
+The probe uses the outbox storage code and the encrypted draft and transcript
+formats directly. It bypasses application profile lookup and the copy UI.
+It does not exercise a machine reboot, LAN exchange or OS lock/unlock prompts.
+For those manual checks see [LAN room recovery](../DEVELOPMENT.md#lan-room-recovery-checks).
+
+## Cleanup and interruptions
+
+The service is `com.mojomast.iarsee.test.outbox.v1`; accounts are hashes of
+the temporary directory with `.probe-outbox`, `.probe-draft` or `.probe-chat`
+appended. Windows displays `service/account`. The Linux item label is
+`iarsee disposable outbox test`. An occupied or inaccessible target stops
+setup. Cleanup checks the exact attempted value before deletion, verifies
+absence on success and retries outstanding entries on error or panic unwind.
+The temporary directory is removed separately on a best-effort basis.
+
+Forced termination, a locked vault or denied access can leave entries behind.
+Check the three printed targets in the disposable login's credential manager.
+Remove only confirmed leftovers from this run; never bulk-delete by label
+or service. Deleting files alone leaves credentials intact. If ownership is
+uncertain, discard the disposable login or VM with its vault.

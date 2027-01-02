@@ -1,0 +1,268 @@
+//! Operator-only native vault probe. Never resolve the application data directory.
+use super::super::tests::TestDirectory;
+use super::tests::{SESSION, TEXT};
+use super::*;
+use iarsee_delivery::transcript::{self, Line, Source};
+use std::{cell::OnceCell, env, io::Write, process::Command};
+
+const OPT_IN: &str = "IARSEE_TEST_OUTBOX_VAULT";
+const CHILD: &str = "IARSEE_OUTBOX_CHILD";
+const SERVICE: &str = "com.mojomast.iarsee.test.outbox.v1";
+const DRAFT: &[u8] = b"disposable unsent draft";
+const CHAT: &str = "disposable received line";
+
+fn profiles(directory: &Path) -> [Profile; 3] {
+    ["outbox", "draft", "chat"].map(|kind| {
+        let mut p = Profile::open(directory).unwrap();
+        p.service = SERVICE;
+        p.account.push_str(&format!(".probe-{kind}"));
+        #[cfg(target_os = "linux")]
+        {
+            p.label = "iarsee disposable outbox test";
+        }
+        p
+    })
+}
+
+// Keep the exact attempted key even if the OS reports a write error after
+// committing. Never remove an occupied, malformed or subsequently changed item.
+struct Disposable<'a> {
+    profile: &'a Profile,
+    attempted: OnceCell<Entry>,
+}
+
+impl<'a> Disposable<'a> {
+    fn new(profile: &'a Profile) -> Self {
+        assert_eq!(profile.service, SERVICE);
+        assert!(
+            matches!(
+                vault::Native.with_profile(profile, || vault::Native.load(profile)),
+                Ok(Err(IdentityError::Missing))
+            ),
+            "test target occupied or unavailable"
+        );
+        eprintln!("Disposable vault target: {SERVICE}/{}", profile.account);
+        Self {
+            profile,
+            attempted: OnceCell::new(),
+        }
+    }
+
+    fn locked<T>(&self, work: impl FnOnce() -> T) -> T {
+        vault::Native.with_profile(self.profile, work).unwrap()
+    }
+
+    fn cleanup(&mut self) -> Result<(), IdentityError> {
+        if self.attempted.get().is_none() {
+            return Ok(());
+        }
+        let p = self.profile;
+        vault::Native.with_profile(p, || {
+            match self.forget(p) {
+                Ok(()) | Err(IdentityError::Missing) => {}
+                Err(error) => return Err(error),
+            }
+            match vault::Native.load(p) {
+                Err(IdentityError::Missing) => Ok(()),
+                _ => Err(IdentityError::Vault),
+            }
+        })??;
+        self.attempted.take();
+        Ok(())
+    }
+}
+
+impl Vault for Disposable<'_> {
+    fn save_new(&self, p: &Profile, entry: &Entry) -> Result<(), IdentityError> {
+        assert!(std::ptr::eq(p, self.profile));
+        self.attempted
+            .set(entry.clone())
+            .map_err(|_| IdentityError::Exists)?;
+        vault::Native.save_new(p, entry)
+    }
+
+    fn load(&self, p: &Profile) -> Result<Entry, IdentityError> {
+        assert!(std::ptr::eq(p, self.profile));
+        let entry = vault::Native.load(p)?;
+        if self.attempted.get().is_none_or(|saved| **saved != *entry) {
+            return Err(IdentityError::Invalid);
+        }
+        Ok(entry)
+    }
+
+    fn forget(&self, p: &Profile) -> Result<(), IdentityError> {
+        self.load(p)?;
+        vault::Native.forget(p)
+    }
+}
+
+impl Drop for Disposable<'_> {
+    fn drop(&mut self) {
+        if self.cleanup().is_err() {
+            let _ = writeln!(
+                std::io::stderr(),
+                "Verify cleanup manually: {SERVICE}/{}",
+                self.profile.account
+            );
+        }
+    }
+}
+
+fn lines() -> [Line; 1] {
+    [Line {
+        source: Source::Peer,
+        text: Zeroizing::new(CHAT.into()),
+    }]
+}
+
+fn check_in_fresh_process(directory: &Path, phase: &str) {
+    let test = module_path!().split_once("::").unwrap().1;
+    let output = Command::new(env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "--nocapture"])
+        .arg(format!("{test}::disposable_outbox"))
+        .env(CHILD, phase)
+        .env("IARSEE_OUTBOX_DIR_NAME", directory.file_name().unwrap())
+        .output()
+        .unwrap();
+    // A misspelled libtest filter also exits successfully with zero tests.
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stderr.lines().any(|s| s == "probe completed"),
+        "{phase} child failed: {stderr}"
+    );
+}
+
+fn check_child(phase: &str) {
+    let name = env::var("IARSEE_OUTBOX_DIR_NAME").unwrap();
+    let id = name.strip_prefix("iarsee-rooms-test-").unwrap();
+    assert!(id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()));
+    let directory = env::temp_dir().join(name);
+    assert!(fs::symlink_metadata(&directory).unwrap().is_dir());
+    let [outbox, draft, chat] = profiles(&directory);
+    // Children only read completed stores. Never resume staging or provision.
+    assert_eq!(file_len(&directory.join(TEMP)).unwrap(), None);
+    let slot = Slot {
+        vault: &vault::Native,
+        profile: &outbox,
+        local: SESSION.local_pin,
+    };
+    vault::Native
+        .with_profile(&outbox, || match phase {
+            "busy" => {
+                assert_eq!(slot.inspect().unwrap_err(), BUSY);
+                assert_eq!(slot.open(SESSION, false).err().as_deref(), Some(BUSY));
+            }
+            "restart" => {
+                assert_eq!(slot.inspect().unwrap(), SESSION);
+                let (delivery, _lease) = slot.open(SESSION, false).unwrap();
+                let saved = delivery.checkpoint().unwrap();
+                assert_eq!(saved.pending.len(), 1);
+                let item = &saved.pending[0];
+                assert_eq!((item.sequence, item.attempt), (1, [7; 16]));
+                assert!(item.body.as_bytes() == TEXT);
+            }
+            "deleted" => assert_eq!(slot.inspect().unwrap_err(), MISSING),
+            _ => panic!("unknown probe phase"),
+        })
+        .unwrap();
+    if phase != "busy" {
+        let read = |p: &Profile, file: &str| {
+            vault::Native
+                .with_profile(p, || {
+                    let entry = vault::Native.load(p).unwrap();
+                    open_published(&directory.join(file), &entry).unwrap()
+                })
+                .unwrap()
+        };
+        let draft = Delivery::open(read(&draft, "draft.sqlite3"), SESSION, false).unwrap();
+        assert!(draft.checkpoint().unwrap().draft.unwrap().as_bytes() == DRAFT);
+        assert!(transcript::read(read(&chat, "chat.sqlite3"), SESSION).unwrap() == lines());
+    }
+    eprintln!("probe completed");
+}
+
+#[test]
+#[ignore = "writes disposable OS credentials; see docs/outbox-verification.md"]
+fn disposable_outbox() {
+    assert!(
+        env::var(OPT_IN).as_deref() == Ok("disposable"),
+        "explicit consent required; see docs/outbox-verification.md"
+    );
+    if let Ok(phase) = env::var(CHILD) {
+        return check_child(&phase);
+    }
+
+    let dir = TestDirectory::new();
+    let directory = dir.profile().directory;
+    let [outbox, draft, chat] = profiles(&directory);
+    let mut queue = Disposable::new(&outbox);
+    let mut draft_key = Disposable::new(&draft);
+    let mut chat_key = Disposable::new(&chat);
+    let slot = Slot {
+        vault: &queue,
+        profile: &outbox,
+        local: SESSION.local_pin,
+    };
+    let (mut delivery, lease) = queue.locked(|| slot.open(SESSION, true)).unwrap();
+    delivery.enqueue(1, [7; 16], TEXT, false).unwrap();
+    let revision = delivery.checkpoint().unwrap().revision;
+    drop(delivery);
+
+    // Exercise the immutable copy formats directly; copies::run resolves
+    // the operator's actual profile and must never be called by this test.
+    let save = |key: &Disposable<'_>, file: &str, tag| {
+        key.locked(|| {
+            let entry = tagged_entry(tag).unwrap();
+            key.save_new(key.profile, &entry).unwrap();
+            open_with_key(&directory.join(file), &entry).unwrap()
+        })
+    };
+    let store = save(
+        &draft_key,
+        "draft.sqlite3",
+        b"iarsee-native-draft-store-key-v1",
+    );
+    drop(Delivery::create_with_draft(store, SESSION, DRAFT).unwrap());
+    let store = save(
+        &chat_key,
+        "chat.sqlite3",
+        b"iarsee-native-chat-store-key-v01",
+    );
+    transcript::create(store, SESSION, &lines()).unwrap();
+    let keys = [&queue, &draft_key, &chat_key].map(|key| key.attempted.get().unwrap());
+    for (i, key) in keys.iter().enumerate() {
+        assert!(keys[..i].iter().all(|other| other[..32] != key[..32]));
+    }
+    check_in_fresh_process(&directory, "busy");
+    assert_eq!(
+        queue.locked(|| slot.delete(SESSION, revision)).unwrap_err(),
+        BUSY
+    );
+    drop(lease);
+    for file in fs::read_dir(&directory).unwrap() {
+        let file = file.unwrap();
+        assert!(file.file_type().unwrap().is_file());
+        let bytes = fs::read(file.path()).unwrap();
+        for secret in [TEXT, DRAFT, CHAT.as_bytes()]
+            .into_iter()
+            .chain(keys.map(|k| &k[..32]))
+        {
+            assert!(!bytes.windows(secret.len()).any(|w| w == secret));
+        }
+    }
+    queue.locked(|| {
+        let wrong = Binding {
+            peer_pin: [9; 32],
+            ..SESSION
+        };
+        assert_eq!(slot.open(wrong, false).err().as_deref(), Some(INVALID));
+        assert_eq!(slot.open(SESSION, true).err().as_deref(), Some(OCCUPIED));
+        assert!(slot.delete(SESSION, revision - 1).is_err());
+    });
+    check_in_fresh_process(&directory, "restart");
+    queue.locked(|| slot.delete(SESSION, revision)).unwrap();
+    check_in_fresh_process(&directory, "deleted");
+    queue.cleanup().unwrap();
+    draft_key.cleanup().unwrap();
+    chat_key.cleanup().unwrap();
+}

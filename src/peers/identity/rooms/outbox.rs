@@ -235,18 +235,21 @@ impl Slot<'_> {
     }
 }
 
+#[cfg(all(test, any(windows, target_os = "macos", target_os = "linux")))]
+mod native_vault;
+
 #[cfg(test)]
 mod tests {
     use super::super::tests::TestDirectory;
     use super::*;
     use crate::peers::identity::tests::FakeVault;
 
-    const SESSION: Binding = Binding {
+    pub(super) const SESSION: Binding = Binding {
         room: [1; 32],
         local_pin: [2; 32],
         peer_pin: [3; 32],
     };
-    const TEXT: &[u8] = b"private message queued before restart";
+    pub(super) const TEXT: &[u8] = b"private message queued before restart";
 
     fn slot<'a>(vault: &'a FakeVault, profile: &'a Profile) -> Slot<'a> {
         Slot {
@@ -319,6 +322,79 @@ mod tests {
         drop(second.open(binding, true).unwrap());
         assert!(key[..32] != vault.load(&p).unwrap()[..32]);
         assert!(*device_key == *vault.load(&device).unwrap());
+    }
+
+    #[test]
+    fn denied_key_removal_releases_lease_and_keeps_reviewed_checkpoint() {
+        struct DenyRemoval(FakeVault);
+        impl Vault for DenyRemoval {
+            fn save_new(&self, p: &Profile, key: &Entry) -> Result<(), IdentityError> {
+                self.0.save_new(p, key)
+            }
+
+            fn load(&self, p: &Profile) -> Result<Entry, IdentityError> {
+                self.0.load(p)
+            }
+
+            fn forget(&self, _: &Profile) -> Result<(), IdentityError> {
+                Err(IdentityError::Vault)
+            }
+        }
+
+        let dir = TestDirectory::new();
+        let p = profile(&dir.profile().directory).unwrap();
+        let vault = DenyRemoval(FakeVault::default());
+        let first = Slot {
+            vault: &vault,
+            profile: &p,
+            local: SESSION.local_pin,
+        };
+        let (mut delivery, lease) = first.open(SESSION, true).unwrap();
+        delivery.enqueue(1, [7; 16], TEXT, false).unwrap();
+        let revision = delivery.checkpoint().unwrap().revision;
+        drop((delivery, lease));
+        let key = vault.load(&p).unwrap();
+        assert_eq!(first.delete(SESSION, revision).unwrap_err(), UNAVAILABLE);
+        assert!(*vault.load(&p).unwrap() == *key);
+
+        let next = slot(&vault.0, &p);
+        let (delivery, lease) = next.open(SESSION, false).unwrap();
+        let restored = delivery.checkpoint().unwrap();
+        assert_eq!(restored.revision, revision);
+        assert!(restored.pending[0].body.as_bytes() == TEXT);
+        drop((delivery, lease));
+        next.delete(SESSION, revision).unwrap();
+    }
+
+    #[test]
+    fn invalid_or_missing_lease_marker_never_replaces_a_published_outbox() {
+        let dir = TestDirectory::new();
+        let p = profile(&dir.profile().directory).unwrap();
+        let vault = FakeVault::default();
+        let slot = slot(&vault, &p);
+        let (delivery, lease) = slot.open(SESSION, true).unwrap();
+        let revision = delivery.checkpoint().unwrap().revision;
+        drop((delivery, lease));
+        let key = vault.load(&p).unwrap();
+        let path = p.directory.join(FILE);
+        let bytes = fs::read(&path).unwrap();
+        let marker = p.directory.join(MARKER);
+        fs::remove_file(&marker).unwrap();
+        for content in [None, Some(b"occupied")] {
+            if let Some(content) = content {
+                fs::write(&marker, content).unwrap();
+            }
+            assert_eq!(slot.inspect().unwrap_err(), INVALID);
+            assert_eq!(slot.open(SESSION, false).err().as_deref(), Some(INVALID));
+            assert_eq!(slot.open(SESSION, true).err().as_deref(), Some(OCCUPIED));
+            assert_eq!(slot.delete(SESSION, revision).unwrap_err(), INVALID);
+            assert_eq!(
+                fs::read(&marker).ok().as_deref(),
+                content.map(|b| b.as_slice())
+            );
+            assert!(fs::read(&path).unwrap() == bytes);
+            assert!(*vault.load(&p).unwrap() == *key);
+        }
     }
 
     #[test]
