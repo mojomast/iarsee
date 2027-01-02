@@ -11,6 +11,8 @@ const CLIENT: &str = "queue::checkpoint::inbox::lifetimes::service_lifetimes::re
 const SERVICE: &str = "service_tests::service_child";
 const ROLE: &str = "IARSEE_MAILBOX_REGISTERED_CLIENT";
 const RECOVER_REPLY: u8 = 52;
+const DISCARD_ACK_RESULT: u8 = 53;
+const CHECK_GONE: u8 = 54;
 const LIMIT: u64 = 16 * 1024;
 
 #[derive(Serialize, Deserialize)]
@@ -218,8 +220,8 @@ async fn registered_client() {
     let bob = root.join("bob");
     let role = role.parse::<u8>().unwrap();
     let count = match role {
-        RECOVER_REPLY => 2,
-        PUBLISH | READ_REPLY | LOSE_ACK => 3,
+        RECOVER_REPLY | CHECK_GONE => 2,
+        PUBLISH | READ_REPLY | LOSE_ACK | DISCARD_ACK_RESULT => 3,
         REQUEST | ANSWER => 4,
         _ => panic!("unexpected client phase"),
     };
@@ -273,7 +275,7 @@ async fn registered_client() {
                 .await;
             input = client.input;
         }
-        (READ_REPLY | LOSE_ACK, [tls, private, history]) => {
+        (READ_REPLY | LOSE_ACK | DISCARD_ACK_RESULT, [tls, private, history]) => {
             let route: Registration = read_json(&mut input);
             let tls = reload_tls(&alice, tls, &route.alice);
             let mut client = Client { tls, input };
@@ -290,6 +292,9 @@ async fn registered_client() {
             if role == READ_REPLY {
                 client.acknowledge(&route.inbound, &ack).await;
                 verify_receipt(&alice, history, &route.bob, &route.alice, &ack.0, REPLY);
+            } else if role == DISCARD_ACK_RESULT {
+                // The transport completes, but no result survives this client.
+                let _ = client.request(&route.inbound, Request::Ack(ack.0.id)).await;
             }
             // LOSE_ACK discards the confirmed request before submission.
             input = client.input;
@@ -299,6 +304,30 @@ async fn registered_client() {
             let tls = reload_tls(&alice, tls, &route.alice);
             let mut client = Client { tls, input };
             client.recover_reply(&alice, history, &route).await;
+            input = client.input;
+        }
+        (CHECK_GONE, [tls, history]) => {
+            let route: Registration = read_json(&mut input);
+            let tls = reload_tls(&alice, tls, &route.alice);
+            let mut client = Client { tls, input };
+            let Reply::Head(None) = client.request(&route.inbound, Request::Peek).await else {
+                panic!("expected a drained reply queue");
+            };
+            // Absence alone cannot distinguish a committed ACK from expiry.
+            // Require the durable local receipt and never send a second ACK.
+            let path = alice.join("inbox.sqlite");
+            let from = &route.bob.pin;
+            let to = &route.alice.pin;
+            assert_eq!(
+                Inbox::reconcile(&path, history, from, to, None),
+                Ok(Decision::Gone)
+            );
+            let store = Store::open_existing(&path, *history).unwrap();
+            let (revision, saved) = Inbox::read(&store, from, to).unwrap();
+            assert_eq!((revision, saved.records.len()), (4, 1));
+            assert!(matches!(saved.receive, Receive::Ready));
+            assert_eq!(saved.records[0].wire.id, 1);
+            assert!(saved.records[0].body == REPLY);
             input = client.input;
         }
         _ => unreachable!(),
@@ -490,6 +519,11 @@ fn nonoverlapping_clients_recover_lost_reply_ack_through_registered_service() {
     exchange_through_services(LOSE_ACK);
 }
 
+#[test]
+fn nonoverlapping_clients_recheck_after_discarding_service_ack_result() {
+    exchange_through_services(DISCARD_ACK_RESULT);
+}
+
 fn exchange_through_services(reply_phase: u8) {
     let (root, _) = database();
     let dir = root.path();
@@ -530,9 +564,18 @@ fn exchange_through_services(reply_phase: u8) {
         read.finish();
         return;
     }
-    // Only Peek is available before exit. Reap Alice before the new process
-    // gets a fresh invitation, with neither a publication nor an offer key.
+    // Reap Alice before the new process gets a fresh invitation, with
+    // neither a publication nor an offer key.
     read.serve(&reverse, "recipient");
+    if reply_phase == DISCARD_ACK_RESULT {
+        read.serve(&reverse, "recipient");
+        read.finish();
+        let check = Phase::start(dir, CHECK_GONE, &[&a.tls, &a.inbox]);
+        check.route(&registration);
+        check.serve(&reverse, "recipient");
+        check.finish();
+        return;
+    }
     read.finish();
     let recovery = Phase::start(dir, RECOVER_REPLY, &[&a.tls, &a.inbox]);
     recovery.route(&registration);
