@@ -61,7 +61,7 @@ impl Iarsee {
                     )
                 })
                 .when(
-                    matches!(rooms.sharing, Sharing::Active | Sharing::Pending),
+                    matches!(rooms.apps.sharing(), Sharing::Active | Sharing::Pending),
                     |panel| {
                         panel.child(
                             note("App sharing is still active or awaiting approval.")
@@ -75,7 +75,7 @@ impl Iarsee {
             return panel
                 .child(tag("PREVIOUS CHAT · READ ONLY", t.accent))
                 .when(rooms.unread, |panel| panel.child(tag("UNREAD IN CURRENT CHAT", t.warning)))
-                .when(matches!(rooms.sharing, Sharing::Active | Sharing::Pending), |panel| {
+                .when(matches!(rooms.apps.sharing(), Sharing::Active | Sharing::Pending), |panel| {
                     panel.child(note("App sharing in the current chat is still active or awaiting approval.").text_color(rgb(t.warning)))
                 })
                 .child(note(if matches!(rooms.stage, Stage::Chat(_)) {

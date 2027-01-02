@@ -20,6 +20,9 @@ const TOOL: Panel = Panel::Application(Application::PixelBoard);
 #[path = "poll.rs"]
 mod poll;
 
+#[path = "transcript.rs"]
+mod transcript;
+
 // An invitation for each leg, including forwarding. A forwarding peer's
 // authenticated transport identity is never used as the original app author.
 async fn ship(from: &Endpoint, to: &Endpoint, wire: &[u8]) -> Vec<u8> {
@@ -61,8 +64,7 @@ struct Participant {
     roster: Roster,
     me: usize,
     clock: u64,
-    chat: Vec<(usize, String)>,
-    next: [u64; 3],
+    chat: transcript::Chat,
     history: Vec<(usize, Vec<u8>)>,
 }
 
@@ -95,6 +97,7 @@ struct Offline {
 struct Local {
     identity: Vec<u8>,
     workspace: Vec<u8>,
+    chat_progress: ([u8; 3], [u8; 3], usize),
     minimum_generation: [u64; 3],
     history: Vec<(usize, Vec<u8>)>,
 }
@@ -154,6 +157,9 @@ impl Offline {
         for (sender, bytes) in &saved.history {
             client.accept(*sender, bytes, Source::Checkpoint)?;
         }
+        if client.chat.progress() != saved.chat_progress {
+            return Err("inconsistent transcript");
+        }
         // The sealed pixels and reconstructed registers must agree before
         // local access or further edits are allowed.
         if local_review == AppReview::Enabled {
@@ -198,8 +204,7 @@ impl Participant {
             roster,
             me,
             clock: 0,
-            chat: Vec::new(),
-            next: [1; 3],
+            chat: transcript::Chat::default(),
             history: Vec::new(),
         }
     }
@@ -211,6 +216,7 @@ impl Participant {
         let local = Local {
             identity: std::mem::take(&mut *self.endpoint.export()),
             workspace: self.workspace.seal(&workspace_key).unwrap(),
+            chat_progress: self.chat.progress(),
             minimum_generation: self
                 .grants
                 .map(|g| g.generation.checked_add(u64::from(!g.active)).unwrap()),
@@ -239,12 +245,7 @@ impl Participant {
     }
 
     fn say(&mut self, text: &str) -> Vec<u8> {
-        assert!(iarsee_room_core::printable(text, 4096));
-        assert!(self.chat.len() < 128);
-        let mut body = b"chat-v1".to_vec();
-        body.extend_from_slice(&self.next[self.me].to_be_bytes());
-        body.extend_from_slice(text.as_bytes());
-        self.send(body)
+        self.send(self.chat.compose(self.me, text).unwrap())
     }
 
     fn paint(&mut self, x: u8, color: u8) -> Vec<u8> {
@@ -315,18 +316,8 @@ impl Participant {
     fn accept(&mut self, sender: usize, bytes: &[u8], source: Source) -> Result<(), &'static str> {
         let actor = *self.roster.actors.get(sender).ok_or("unknown sender")?;
         let mut grant = self.grants[sender];
-        if let Some(body) = bytes.strip_prefix(b"chat-v1") {
-            let (seq, text) = body.split_at_checked(8).ok_or("short chat header")?;
-            if seq != self.next[sender].to_be_bytes() {
-                return Err("chat out of order");
-            }
-            let text = std::str::from_utf8(text).map_err(|_| "invalid UTF-8")?;
-            if !iarsee_room_core::printable(text, 4096) || self.chat.len() >= 128 {
-                return Err("invalid chat or full history");
-            }
-            self.chat.push((sender, text.to_owned()));
-            self.next[sender] += 1;
-            return Ok(());
+        if let Some(body) = bytes.strip_prefix(transcript::PREFIX) {
+            return self.chat.accept(sender, body);
         }
         let body = bytes.strip_prefix(b"board-v1").ok_or("wrong app")?;
         let body = body
@@ -388,6 +379,21 @@ fn group() -> ([Participant; 3], [CredentialWithKey; 3]) {
         c.credential.clone(),
     ];
     let (ga, gb, gc) = three_member_group(&a, &b, &c);
+    for group in [&ga, &gb, &gc] {
+        assert_eq!(group.group_id(), ga.group_id());
+        assert_eq!(group.epoch(), ga.epoch());
+        assert!(group.epoch_authenticator().as_slice() == ga.epoch_authenticator().as_slice());
+        assert_eq!(group.members().count(), pins.len());
+        for pin in &pins {
+            assert_eq!(
+                group
+                    .members()
+                    .filter(|m| super::is_pinned(&[pin], &m.credential, &m.signature_key))
+                    .count(),
+                1
+            );
+        }
+    }
     // Per-instance random pseudonyms assigned by the test host. No MLS
     // credential or device name is exposed to the app.
     let actors = [random_id(), random_id(), random_id()];
@@ -480,7 +486,7 @@ async fn workspace_survives_alternating_disconnects_and_exports_only_the_layout(
     assert_eq!(alice.deliver(&charlie, &pins, &late_chat).await, 1);
     alice.deliver(&charlie, &pins, &late_c).await;
     assert!(alice.apply(&pins, &late_chat).is_err());
-    assert_eq!(alice.chat.len(), 5);
+    assert_eq!(alice.chat.visible().len(), 5);
     assert_eq!(alice.chat, bob.chat);
     assert_eq!(bob.chat, charlie.chat);
     assert_eq!(alice.board, bob.board);
@@ -526,6 +532,20 @@ async fn workspace_survives_alternating_disconnects_and_exports_only_the_layout(
         fresh.launch(Panel::Application(Application::Checklist)),
         Err(LaunchError::ReviewRequired)
     ));
+}
+
+#[test]
+fn missing_local_history_cannot_reset_sender_sequence() {
+    let ([mut alice, _, _], pins) = group();
+    alice.say("accepted");
+    alice.history.pop();
+    assert_eq!(
+        alice
+            .suspend()
+            .resume(&pins, [None; 3], AppReview::Enabled)
+            .err(),
+        Some("inconsistent transcript")
+    );
 }
 
 #[test]

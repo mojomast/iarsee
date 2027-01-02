@@ -54,6 +54,13 @@ pub(super) struct Apps {
 }
 
 impl Apps {
+    pub(super) fn sharing(&self) -> Sharing {
+        let changing = [self.board_consent, self.list_consent]
+            .iter()
+            .any(|c| matches!(c, Consent::Allowing | Consent::Revoking));
+        Sharing::from_snapshot(&self.contents, changing)
+    }
+
     pub(super) fn active_instance(&self, panel: Panel) -> Option<[u8; 16]> {
         let ready = match panel {
             Panel::Board => self

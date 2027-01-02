@@ -118,10 +118,15 @@ enum Sharing {
 }
 
 impl Sharing {
-    fn from_snapshot(snapshot: &Snapshot) -> Self {
+    fn from_snapshot(snapshot: &Snapshot, changing: bool) -> Self {
         if snapshot.board.is_some() || snapshot.list.is_some() {
             Self::Active
-        } else if snapshot.board_allowed || snapshot.list_allowed {
+        } else if changing
+            || snapshot.board_allowed
+            || snapshot.list_allowed
+            || snapshot.pending(Panel::Board)
+            || snapshot.pending(Panel::List)
+        {
             Self::Pending
         } else {
             Self::Off
@@ -295,7 +300,6 @@ pub(super) struct Rooms {
     invite: Entity<InputState>,
     message: Entity<InputState>,
     apps: apps::Apps,
-    sharing: Sharing,
     unread: bool,
     lines: VecDeque<RoomLine>,
     status: Option<String>,
@@ -384,7 +388,6 @@ impl Rooms {
             invite: cx.new(|cx| InputState::new(window, cx).masked(true)),
             message,
             apps: apps::Apps::new(window, cx),
-            sharing: Sharing::Off,
             unread: false,
             lines: VecDeque::new(),
             status: None,
@@ -469,7 +472,6 @@ impl Rooms {
         self.status = None;
         self.keyboard = None;
         self.apps.reset(window, cx);
-        self.sharing = Sharing::Off;
         self.clear_setup(window, cx);
         self.clear_composer(window, cx);
     }
@@ -804,7 +806,9 @@ impl Iarsee {
         }
         let unread =
             self.rooms.unread || self.rooms.previous.as_ref().is_some_and(|chat| chat.unread);
-        self.rooms.stage.shell_status(self.rooms.sharing, unread)
+        self.rooms
+            .stage
+            .shell_status(self.rooms.apps.sharing(), unread)
     }
 
     pub(super) fn room_action(
@@ -873,10 +877,23 @@ impl Iarsee {
         }
         // Retire expired setup controls even when no network event arrives.
         // Keep the original binding in Rooms for offline review and saving.
-        if matches!(rooms.stage, Stage::Disconnected { .. })
+        let reviewing_retry = rooms.retry_peer.is_some()
+            && matches!(
+                rooms.stage,
+                Stage::Create | Stage::Join | Stage::ReviewGuest { .. } | Stage::ReviewHost { .. }
+            );
+        if (reviewing_retry || matches!(rooms.stage, Stage::Disconnected { .. }))
             && rooms.service.interrupted_binding().is_some()
             && rooms.service.retry_attempts_left() == 0
         {
+            if reviewing_retry {
+                rooms.back_to_interruption(window, cx);
+                rooms.status =
+                    Some("Reconnect expired. The previous chat and draft are unchanged.".into());
+                if visible {
+                    window.focus(&self.panel_focus, cx);
+                }
+            }
             rooms.service.leave();
             if matches!(
                 rooms.keyboard,
@@ -930,7 +947,6 @@ impl Iarsee {
                     rooms.delivery(id, Delivery::Delivered)
                 }
                 (Event::Apps(snapshot), Stage::Chat(_)) => {
-                    rooms.sharing = Sharing::from_snapshot(&snapshot);
                     rooms.apps.apply(*snapshot, window, cx);
                     if visible
                         && let Some(
@@ -958,7 +974,6 @@ impl Iarsee {
                     rooms.close_outbox(window, cx);
                     rooms.keyboard = None;
                     rooms.apps.reset(window, cx);
-                    rooms.sharing = Sharing::Off;
                     if visible {
                         window.focus(&self.panel_focus, cx);
                     }
@@ -1157,7 +1172,11 @@ mod tests {
         let chat = Stage::Chat("private name".into());
         let mut snapshot = Snapshot::default();
         let status =
-            |snapshot: &Snapshot| chat.shell_status(Sharing::from_snapshot(snapshot), false);
+            |snapshot: &Snapshot| chat.shell_status(Sharing::from_snapshot(snapshot, false), false);
+        assert!(matches!(
+            Sharing::from_snapshot(&snapshot, true),
+            Sharing::Pending
+        ));
         for sharing in [Sharing::Off, Sharing::Pending, Sharing::Active] {
             let plain = chat.shell_status(sharing, false).unwrap();
             assert_eq!(

@@ -140,9 +140,6 @@ impl Rooms {
         if let Some(op) = control {
             order.push(Target::Button(Action::Outbox(op)));
         }
-        if self.can_review_chat() {
-            order.push(Target::Button(Action::ReviewChat));
-        }
         order
     }
 
@@ -211,26 +208,25 @@ impl Rooms {
                 Button(ReviewHost),
                 Button(Cancel),
             ],
-            Stage::Create => vec![
-                Button(Preset(PRESETS[0])),
-                Button(Preset(PRESETS[1])),
-                Button(Preset(PRESETS[2])),
-                Input(Field::Name),
-                Input(Field::Ip),
-                Input(Field::Card),
-                Button(ReviewGuest),
-                Button(Preset(PRESETS[3])),
-            ],
-            Stage::Join => vec![
-                Button(Preset(PRESETS[0])),
-                Button(Preset(PRESETS[1])),
-                Button(Preset(PRESETS[2])),
-                Button(CopyCard),
-                Input(Field::Name),
-                Input(Field::Invite),
-                Button(ReviewHost),
-                Button(Preset(PRESETS[3])),
-            ],
+            Stage::Create | Stage::Join => {
+                let mut order = PRESETS.map(|preset| Button(Preset(preset))).to_vec();
+                order.extend(if matches!(self.stage, Stage::Create) {
+                    [
+                        Input(Field::Name),
+                        Input(Field::Ip),
+                        Input(Field::Card),
+                        Button(ReviewGuest),
+                    ]
+                } else {
+                    [
+                        Button(CopyCard),
+                        Input(Field::Name),
+                        Input(Field::Invite),
+                        Button(ReviewHost),
+                    ]
+                });
+                order
+            }
             Stage::ReviewGuest { .. } => vec![Button(Edit), Button(ConfirmGuest), Button(Cancel)],
             Stage::ReviewHost { .. } => vec![Button(Edit), Button(ConfirmHost), Button(Cancel)],
             Stage::Waiting(_) => vec![Button(CopyInvite), Button(Cancel)],
@@ -254,10 +250,13 @@ impl Rooms {
                         order.push(Button(Outbox(outbox::Op::Open)));
                     }
                 }
-                order.push(Button(Leave));
                 if let Some(action) = self.apps.companion_action() {
                     order.push(Button(action));
                 }
+                if self.can_review_chat() {
+                    order.push(Button(ReviewChat));
+                }
+                order.push(Button(Leave));
                 order
             }
             Stage::Disconnected {
@@ -277,6 +276,9 @@ impl Rooms {
                 if self.identity.saved(&self.service) {
                     order.extend([Button(SaveDraft), Button(SaveChat)]);
                     order.push(Button(Outbox(outbox::Op::Open)));
+                }
+                if self.can_review_chat() {
+                    order.push(Button(ReviewChat));
                 }
                 order.push(Button(Discard));
                 order
@@ -390,6 +392,11 @@ impl Iarsee {
             | (Action::Join | Action::JoinAgain, Stage::Join) => Some(Target::Input(Field::Name)),
             (Action::Edit, Stage::Create) => Some(Target::Input(Field::Card)),
             (Action::Edit, Stage::Join) => Some(Target::Input(Field::Invite)),
+            (Action::Outbox(outbox::Op::History), Stage::Home)
+                if order.contains(&Target::Input(Field::Name)) =>
+            {
+                Some(Target::Input(Field::Name))
+            }
             // The first send adds Review chat. Keep focus in the new composer.
             (Action::Send, Stage::Chat(_)) => Some(Target::Input(Field::Message)),
             (Action::Tab(tab), Stage::Chat(_)) => Some(Target::Button(Action::Tab(tab))),
@@ -476,7 +483,7 @@ impl Iarsee {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Action, CHAT_PAGE, ChatReview, LineSource, RoomLine, Target, chat_pages};
 
     #[test]
     fn review_arrows_and_tab_buttons_agree_at_both_ends_and_in_the_middle() {
