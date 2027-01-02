@@ -107,6 +107,67 @@ Windows loopback exemption; OS ACLs and firewall policy determine effective
 access. There is no fallback from AppContainer to full trust. Tools that
 require loopback, such as Beacon, need the explicit full-trust mode.
 
+## Shared apps v1 (standalone Rust)
+
+`iarsee_sdk::shared` provides data-only replicas. The [meeting poll](src/shared/poll.rs)
+is a third collaborative app alongside [Pixel Board and Checklist](../crates/room-apps/README.md).
+The SDK demo runs entirely in memory. It has no desktop integration, network,
+storage or code loader. The `serve` protocol and the IRC channel poll below
+are unchanged.
+
+From the project root, with dependencies cached:
+
+```text
+cargo run --manifest-path sdk/Cargo.toml --offline --locked -j1 --example shared_poll
+cargo test --manifest-path sdk/Cargo.toml --offline --locked -j1
+```
+
+In the [three-replica example](examples/shared_poll.rs), Charlie disconnects
+after voting. Alice and Bob vote. Charlie sees revision 3 before 2, catches up
+through replay with a duplicate, then changes his vote. All three replicas
+agree at revision 4: morning 1, afternoon 2. Revocation blocks a pending
+withdrawal. Names and byte patterns are synthetic fixtures.
+
+### Start an app
+
+Copy the poll's `SharedApp` implementation. Choose a unique versioned
+`PACKAGE`, a bounded `Operation` type and a `Default` initial state. Implement
+`transition` as a deterministic function of the current state, scoped author
+and operation. It may run multiple times, including before commit. Keep I/O
+and other effects outside it. The poll accepts `Some(Choice::Morning)` or
+`Some(Choice::Afternoon)` to cast or replace a vote and `None` to withdraw.
+It holds up to 64 active ballots. Anyone with state access can inspect them;
+this is an open vote.
+
+### Host responsibilities
+
+1. Assign opaque, unrelated pseudonyms per room, instance and package
+   (`Scope`). Keep real identities and keys outside the app. Authenticate
+   every author and effect independently. The host owns explicit `Read` or
+   `Write` grants and durable nonzero generations. Never take a grant,
+   pseudonym, log position or snapshot on trust from app data.
+2. Call `Replica::<Poll>::open(VERSION, local_grant, head)` with the last
+   committed revision (0 initially). A live writer calls `propose`; state
+   changes only on delivery. Before committing, check `Effect::authorize`
+   against the current grant and validate the transition against the latest
+   committed state. Serialize this with permission changes. Give each
+   accepted effect one immutable, consecutive revision starting at 1.
+   Deduplicate retries before assigning revisions. Bound log retention,
+   input sizes, queues and rates; start a new instance before overflow.
+3. `receive` checks version, scope, authenticated participant and current
+   writer grant even on replay. `Delivery::Gap` requests the entire inclusive
+   range; the triggering entry was discarded. `disconnect` preserves the
+   readable prefix. `reconnect` checks the grant and host head. Replay in
+   order until `status()` is `Live`; proposals pause during catch-up.
+   For unavailable history or expired writer grants, call `recover` with a
+   host-authenticated `snapshot` from the same log, newer than the local
+   revision and at most the known head. Convergence requires one consistent
+   ordered history. The SDK cannot detect conflicting host logs.
+4. On a local permission change immediately `revoke` the handle, cancel
+   pending work, and advance the grant generation. Recheck authorization on
+   every deferred effect. Previously accepted votes and copies already read
+   may remain. Regrant with a fresh generation and new replica. Drop to close.
+
 ## Build and try the channel poll
 
 From the project root on Windows:

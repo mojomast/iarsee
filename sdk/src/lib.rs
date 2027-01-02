@@ -4,6 +4,8 @@ use std::io::{self, BufRead, Read, Write};
 
 use serde::{Deserialize, Serialize};
 
+pub mod shared;
+
 const MAX_JSON_BYTES: usize = 16 * 1024;
 
 /// An event delivered by the iarsee host.
