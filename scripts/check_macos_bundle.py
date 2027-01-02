@@ -42,7 +42,8 @@ def check_plist(path, version):
         "CFBundleDisplayName": "iarsee",
         "CFBundleIconFile": "iarsee",
         "CFBundlePackageType": "APPL",
-        "CFBundleVersion": version,
+        "CFBundleShortVersionString": version.partition("-")[0],
+        "CFBundleVersion": version.partition("-")[0],
         "CFBundleGetInfoString": f"iarsee {version} ({package['CODENAME']})",
         "LSMinimumSystemVersion": "13.0",
     }
@@ -95,6 +96,8 @@ def check_archs(binary, arch):
 def check(bundle, arch):
     with (ROOT / "Cargo.toml").open("rb") as stream:
         version = tomllib.load(stream)["package"]["version"]
+    if package["VERSION"] != version or package["BUILD_VERSION"] != version.partition("-")[0]:
+        raise ValueError(f"package_macos.py VERSION or BUILD_VERSION disagrees with Cargo.toml {version}")
     contents = bundle / "Contents"
     resources = contents / "Resources"
     plist = contents / "Info.plist"

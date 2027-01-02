@@ -9,7 +9,12 @@ import tomllib
 import xml.etree.ElementTree as ET
 
 
-THEMES = ("aurora", "ember", "graphite", "orbit", "paper", "vermont", "ritz")
+RENAISSANCE = "0.2.1-alpha.1"
+LEGACY_THEMES = ("aurora", "ember", "graphite", "orbit", "paper", "vermont", "ritz")
+THEMES = LEGACY_THEMES + (
+    "after-hours", "arcade", "candy", "electric-dreams", "green-machine",
+    "mainframe", "millennium", "personal-space", "treehouse", "workbench",
+)
 PLUGINS = ("message-counter", "pulse", "tally", "quiz", "traffic", "studio", "faq",
            "poll", "spark", "beacon")
 MACHO = {bytes.fromhex(value) for value in
@@ -79,8 +84,14 @@ def check(root, platform, version):
                     info = plistlib.load(stream)
                 if not isinstance(info, dict):
                     raise ValueError("plist root must be a dictionary")
-                if info.get("CFBundleShortVersionString") != version:
-                    fail(f"CFBundleShortVersionString must be {version}: {plist}")
+                numeric = version.partition("-")[0]
+                for key in ("CFBundleShortVersionString", "CFBundleVersion"):
+                    if info.get(key) != numeric:
+                        fail(f"{key} must be {numeric}: {plist}")
+                if version == RENAISSANCE:
+                    expected = f"iarsee {version} (Renaissance)"
+                    if info.get("CFBundleGetInfoString") != expected:
+                        fail(f"CFBundleGetInfoString must be {expected}: {plist}")
                 if info.get("CFBundleExecutable") != "iarsee":
                     fail(f"CFBundleExecutable must select iarsee: {plist}")
             except (ValueError, OSError, plistlib.InvalidFileException) as exc:
@@ -89,7 +100,10 @@ def check(root, platform, version):
         regular(resources / "iarsee.icns")
         regular(resources / "NOTICES.txt")
 
-    for theme in THEMES if version != "0.1.3" else THEMES[:-1]:
+    themes = THEMES if version == RENAISSANCE else LEGACY_THEMES
+    if version == "0.1.3":
+        themes = LEGACY_THEMES[:-1]
+    for theme in themes:
         path = resources / "themes" / f"{theme}.json"
         if regular(path):
             try:
@@ -140,7 +154,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("platform", choices=("linux", "macos"))
     parser.add_argument("root", type=Path, help="Linux prefix containing bin/ and share/, or .app")
-    parser.add_argument("--version", default="0.2.0", help="expected release version (default: 0.2.0)")
+    parser.add_argument("--version", default=RENAISSANCE, help="expected release version (default: %(default)s)")
     args = parser.parse_args()
     try:
         errors = check(args.root, args.platform, args.version)
