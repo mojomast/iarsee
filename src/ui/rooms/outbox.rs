@@ -5,10 +5,12 @@ use crate::{
     peers::identity::outbox as store,
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use iarsee_delivery::schedule::{Reason, State as ScheduleState};
 use iarsee_delivery::{Checkpoint, Delivery as Queue, OutboundStatus};
-use iarsee_native::exchange::Lease;
+use iarsee_native::exchange::{HostContext, Lease, PreparedHost, Retry, RetryRevoker};
 use keys::{Field, Target};
 use ring::rand::{SecureRandom, SystemRandom};
+use std::{pin::Pin, time::Duration};
 use tokio::{
     sync::oneshot::{self, error::TryRecvError},
     task::JoinHandle,
@@ -39,6 +41,10 @@ pub(in crate::ui) enum Op {
     History,
     Page(usize),
     Toggle,
+    PlanHost,
+    AllowRetry,
+    PrepareAgain,
+    ConfirmHost(u8),
     Host,
     Join,
     CopyCard,
@@ -419,6 +425,238 @@ struct Link {
     endpoint: Option<(Endpoint, String)>,
 }
 
+const RETRY_WINDOW: Duration = Duration::from_secs(600);
+
+// The UI holds the only cancellation guard. No invitation or send permission
+// survives this screen. The reviewed text is for display only.
+struct Scheduled {
+    guard: RetryRevoker,
+    binding: Binding,
+    sequence: u64,
+    text: Zeroizing<String>,
+    ip: Ipv4Addr,
+    card: String,
+    number: u8,
+    phase: HostPhase,
+}
+
+enum HostPhase {
+    Attempt(Box<HostJob>),
+    Waiting { retry: Retry, due: bool },
+}
+
+type HostWork = Pin<Box<dyn Future<Output = Result<Report, String>> + Send>>;
+
+fn reopen(binding: Binding) -> impl Fn() -> Result<(Queue, Lease), String> + Clone {
+    move || store::open(binding.local_pin, binding, false)
+}
+
+struct Confirmation {
+    host: PreparedHost,
+    start: oneshot::Sender<HostWork>,
+}
+
+struct HostJob {
+    // Never abort this owner: it must finish even if the panel disappears.
+    task: JoinHandle<()>,
+    confirm_by: std::time::Instant,
+    ready: oneshot::Receiver<Confirmation>,
+    confirm: Option<Confirmation>,
+    observation: Option<Observation>,
+    invitation: Option<oneshot::Receiver<String>>,
+    code: Option<String>,
+    result: oneshot::Receiver<Result<(Retry, String), String>>,
+}
+
+impl HostJob {
+    fn prepare(
+        runtime: &tokio::runtime::Handle,
+        mut retry: Retry,
+        open: impl Fn() -> Result<(Queue, Lease), String> + Clone + Send + 'static,
+        context: HostContext,
+        initial: Option<(Queue, Lease)>,
+    ) -> Box<Self> {
+        let (prepared, ready) = oneshot::channel();
+        let (done, result) = oneshot::channel();
+        let confirm_by = std::time::Instant::now()
+            + RETRY_WINDOW
+                .saturating_sub(retry.elapsed())
+                .min(Duration::from_secs(120));
+        let task = runtime.spawn(async move {
+            let prepare_store = open.clone();
+            let setup = tokio::task::spawn_blocking(move || {
+                let (queue, lease) = match initial {
+                    Some(pair) => pair,
+                    None => prepare_store()?,
+                };
+                let host = retry
+                    .prepare_host(context, queue, lease)?
+                    .ok_or("Retry unavailable. Check the original outbox and its receipts.")?;
+                Ok::<_, String>((retry, host))
+            })
+            .await;
+            let (retry, host) = match setup {
+                Ok(Ok(pair)) => pair,
+                Ok(Err(error)) => {
+                    let _ = done.send(Err(error));
+                    return;
+                }
+                Err(_) => return,
+            };
+            let (start, decision) = oneshot::channel();
+            // A closed receiver drops the prepared lease and the sender.
+            let _ = prepared.send(Confirmation { host, start });
+            let report = match decision.await {
+                Ok(work) => work.await,
+                Err(_) => Err("Host confirmation cancelled.".into()),
+            };
+            let notice = Work::SendFirst.exchange_notice(report);
+            let finished = finish_attempt(retry, open).await;
+            let _ = done.send(match finished {
+                Ok(retry) => Ok((retry, notice)),
+                Err(error) => Err(format!("{notice} {error}")),
+            });
+        });
+        Box::new(Self {
+            task,
+            confirm_by,
+            ready,
+            confirm: None,
+            observation: None,
+            invitation: None,
+            code: None,
+            result,
+        })
+    }
+
+    fn confirm(
+        &mut self,
+        service: &Service,
+        binding: Binding,
+        ip: Ipv4Addr,
+        card: String,
+    ) -> Result<(), String> {
+        if std::time::Instant::now() >= self.confirm_by {
+            return Err("Host confirmation expired.".into());
+        }
+        let Confirmation { host, start } = self.confirm.take().ok_or(INVALID)?;
+        let (tx, rx) = oneshot::channel();
+        self.observation = Some(host.observe());
+        let work = host.host(service, binding, ip, card, tx)?;
+        start.send(Box::pin(work)).map_err(|_| UNCERTAIN)?;
+        self.invitation = Some(rx);
+        Ok(())
+    }
+}
+
+async fn finish_attempt(
+    mut retry: Retry,
+    open: impl FnOnce() -> Result<(Queue, Lease), String> + Send + 'static,
+) -> Result<Retry, String> {
+    // A cancelled native storage task may still own the lease. Wait only
+    // for local cleanup; never retry a failed open or start another exchange.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while retry.schedule().is_err() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .map_err(|_| UNCERTAIN)?;
+    tokio::task::spawn_blocking(move || {
+        let (queue, lease) = open()?;
+        let finished = retry.finish_host(&queue);
+        drop(queue);
+        drop(lease);
+        finished?;
+        Ok(retry)
+    })
+    .await
+    .map_err(|_| UNCERTAIN)?
+}
+
+fn retry_due(retry: &mut Retry) -> Result<bool, String> {
+    let schedule = retry.schedule()?;
+    let evidence = schedule.evidence();
+    if !evidence.offered || evidence.peer_acknowledged || evidence.receipt_confirmed {
+        return Err("No unconfirmed offer to retry.".into());
+    }
+    let state = schedule.state();
+    retry_window(state, retry.elapsed())
+}
+
+fn retry_window(state: ScheduleState, elapsed: Duration) -> Result<bool, String> {
+    match state {
+        ScheduleState::Waiting { due } => Ok(elapsed >= due),
+        ScheduleState::Expired => Err("Retry permission expired.".into()),
+        ScheduleState::Attention(Reason::Exhausted) => Err("All six attempts used.".into()),
+        _ => Err("Retry stopped. Review the original outbox.".into()),
+    }
+}
+
+impl Scheduled {
+    fn action(&self) -> Option<Op> {
+        match &self.phase {
+            HostPhase::Waiting { due: true, .. } => Some(Op::PrepareAgain),
+            HostPhase::Attempt(job) if job.confirm.is_some() => Some(Op::ConfirmHost(self.number)),
+            HostPhase::Attempt(job) if job.code.is_some() => Some(Op::CopyInvitation),
+            _ => None,
+        }
+    }
+
+    // Polling can reveal a button, never submit a confirmation.
+    fn poll(&mut self) -> Result<bool, String> {
+        let job = match &mut self.phase {
+            HostPhase::Waiting { retry, due } => {
+                let ready = retry_due(retry)?;
+                return Ok(std::mem::replace(due, ready) != ready);
+            }
+            HostPhase::Attempt(job) => job,
+        };
+        match job.result.try_recv() {
+            Ok(Ok((mut retry, notice))) => {
+                let schedule = retry.schedule()?;
+                if schedule.evidence().receipt_confirmed {
+                    return Err(format!(
+                        "Delivered to device · Receipt confirmed for #{}. Open the outbox to review incoming messages.",
+                        self.sequence
+                    ));
+                }
+                if schedule.evidence().peer_acknowledged {
+                    return Err(format!(
+                        "Peer acknowledged #{}. Local receipt unconfirmed. {notice}",
+                        self.sequence
+                    ));
+                }
+                let due = retry_due(&mut retry).map_err(|reason| format!("{notice} {reason}"))?;
+                self.phase = HostPhase::Waiting { retry, due };
+                Ok(true)
+            }
+            Ok(Err(error)) => Err(error),
+            Err(TryRecvError::Closed) => Err(UNCERTAIN.into()),
+            Err(TryRecvError::Empty) => {
+                if job.observation.is_none() && std::time::Instant::now() >= job.confirm_by {
+                    return Err("Host confirmation expired. Retry permission ended.".into());
+                }
+                if job.confirm.is_none()
+                    && job.observation.is_none()
+                    && let Ok(confirm) = job.ready.try_recv()
+                {
+                    job.confirm = Some(confirm);
+                    return Ok(true);
+                }
+                if let Some(rx) = &mut job.invitation
+                    && let Ok(code) = rx.try_recv()
+                {
+                    job.code = Some(code);
+                    job.invitation = None;
+                    return Ok(true);
+                }
+                Ok(false)
+            }
+        }
+    }
+}
+
 enum State {
     Setup(Binding),
     Create(Binding, Option<String>),
@@ -429,6 +667,8 @@ enum State {
     // Expose only this newly authenticated queue, with no send or write path.
     Changed(Box<Checkpoint>, usize),
     Ready(Box<Loaded>),
+    Plan(Box<Loaded>),
+    Scheduled(Box<Scheduled>),
     RetryWrite(LocalWrite),
     Link(Box<Link>),
     ForgetCopy,
@@ -458,6 +698,7 @@ impl Screen {
 
     pub(super) fn cancel_label(&self, in_room: bool) -> &'static str {
         match &self.0 {
+            State::Scheduled(_) => "Cancel retries",
             State::Job(job) if job.work != Work::Storage => "Cancel exchange",
             State::Job(_) => "Stop waiting",
             _ if in_room => "Back to current chat",
@@ -492,12 +733,21 @@ impl Screen {
                         order.push(b(Toggle));
                     }
                     order.extend([b(Host), b(Join)]);
+                    if loaded.send && !loaded.state.pending.is_empty() {
+                        order.push(b(PlanHost));
+                    }
                     if pages(&loaded.state) > 0 {
                         order.push(b(History));
                     }
                     order.push(b(Delete));
                 }
                 order
+            }
+            State::Plan(_) => vec![Input(Field::Ip), Input(Field::Card), b(AllowRetry)],
+            State::Scheduled(plan) => {
+                let mut order = vec![Button(Action::Cancel)];
+                order.extend(plan.action().map(b));
+                return order;
             }
             State::Link(link) if link.endpoint.is_some() => vec![b(Connect)],
             State::Link(link) if link.host => vec![Input(Field::Ip), Input(Field::Card), b(Review)],
@@ -576,8 +826,33 @@ impl Rooms {
         if let Some(mut screen) = self.outbox.take() {
             self.identity
                 .offline_review
-                .close(matches!(&screen.0, State::Job(_)));
+                .close(matches!(&screen.0, State::Job(_) | State::Scheduled(_)));
             self.status = match &mut screen.0 {
+                State::Scheduled(plan) => {
+                    plan.guard.revoke();
+                    match &mut plan.phase {
+                        HostPhase::Attempt(job) => {
+                            if !job.task.is_finished()
+                                && self.identity.busy().is_none()
+                                && self.identity.background_notice().is_none()
+                            {
+                                self.identity
+                                    .track_cancelled_outbox(job.task.abort_handle());
+                            }
+                            Some(match job.result.try_recv() {
+                                Ok(Ok((_, notice))) | Ok(Err(notice)) => notice,
+                                _ => job
+                                    .observation
+                                    .as_ref()
+                                    .and_then(Observation::interrupted)
+                                    .unwrap_or_else(|| Work::SendFirst.stopped().into()),
+                            })
+                        }
+                        HostPhase::Waiting { .. } => {
+                            Some("Retries cancelled. Earlier delivery remains unconfirmed.".into())
+                        }
+                    }
+                }
                 State::Job(job)
                     if job.work != Work::Storage && self.identity.saved(&self.service) =>
                 {
@@ -617,6 +892,20 @@ impl Rooms {
         });
     }
 
+    fn host_context(&mut self, binding: Binding) -> Result<HostContext, String> {
+        if !matches!(self.stage, Stage::Home)
+            || self.unconfirmed_save.is_some()
+            || !self.identity.saved(&self.service)
+            || !self
+                .identity
+                .offline_review
+                .check(binding, self.service.device_pin())
+        {
+            return Err("Reopen the outbox and compare both devices before retrying.".into());
+        }
+        HostContext::capture(&self.service, binding)
+    }
+
     pub(super) fn outbox_action(
         &mut self,
         action: Action,
@@ -632,6 +921,9 @@ impl Rooms {
             return Ok(());
         };
         if op == Forget {
+            if matches!(self.outbox.as_deref(), Some(Screen(State::Scheduled(_)))) {
+                self.close_outbox(window, cx);
+            }
             self.identity.offline_review.forget();
             self.status = Some("Forgot the outbox comparison. Check both devices and the outbox ID on the next open.".into());
             return Ok(());
@@ -640,11 +932,66 @@ impl Rooms {
             || self.identity.busy().is_some()
             || (self.identity.background_notice().is_some() && op.needs_storage_slot())
         {
+            if matches!(self.outbox.as_deref(), Some(Screen(State::Scheduled(_)))) {
+                self.close_outbox(window, cx);
+            }
             self.identity.offline_review.forget();
             return Err("Finish saving or restoring this device first.".into());
         }
         let pin = self.service.device_pin().ok_or(INVALID)?;
         if !self.focus_order().contains(&Target::Button(action)) {
+            return Ok(());
+        }
+        if let Some(Screen(State::Scheduled(plan))) = self.outbox.as_deref() {
+            let binding = plan.binding;
+            let context = match self.host_context(binding) {
+                Ok(context) => context,
+                Err(error) => {
+                    self.close_outbox(window, cx);
+                    return Err(error);
+                }
+            };
+            let Some(Screen(State::Scheduled(plan))) = self.outbox.as_deref_mut() else {
+                return Err(INVALID.into());
+            };
+            match (op, &mut plan.phase) {
+                (ConfirmHost(n), HostPhase::Attempt(job)) if n == plan.number => {
+                    if let Err(error) =
+                        job.confirm(&self.service, binding, plan.ip, plan.card.clone())
+                    {
+                        self.close_outbox(window, cx);
+                        return Err(error);
+                    }
+                }
+                (CopyInvitation, HostPhase::Attempt(job)) => {
+                    let code = job.code.as_ref().ok_or(INVALID)?;
+                    inspect_invite(code)?;
+                    cx.write_to_clipboard(ClipboardItem::new_string(code.clone()));
+                    self.status = Some("Copied one-use invitation. Share privately.".into());
+                }
+                (PrepareAgain, HostPhase::Waiting { retry, due: true }) => {
+                    if !retry_due(retry)? {
+                        return Ok(());
+                    }
+                    let Screen(State::Scheduled(mut plan)) = *self.outbox.take().ok_or(INVALID)?
+                    else {
+                        return Err(INVALID.into());
+                    };
+                    let HostPhase::Waiting { retry, .. } = plan.phase else {
+                        return Err(INVALID.into());
+                    };
+                    plan.number += 1;
+                    plan.phase = HostPhase::Attempt(HostJob::prepare(
+                        &self.runtime,
+                        retry,
+                        reopen(binding),
+                        context,
+                        None,
+                    ));
+                    self.show_outbox(State::Scheduled(plan));
+                }
+                _ => {}
+            }
             return Ok(());
         }
         if op == Remember {
@@ -725,6 +1072,69 @@ impl Rooms {
                 loaded.page = loaded.page.is_none().then_some(0)
             }
             (Toggle, Some(State::Ready(loaded))) => loaded.send = !loaded.send,
+            (PlanHost, Some(State::Ready(loaded)))
+                if loaded.send && !loaded.state.pending.is_empty() =>
+            {
+                if !self.name.read(cx).value().is_empty() {
+                    self.status = Some("Queue or clear the unsaved text first.".into());
+                    return Ok(());
+                }
+                let binding = loaded.state.binding;
+                self.host_context(binding)?;
+                let Screen(State::Ready(loaded)) = *self.outbox.take().ok_or(INVALID)? else {
+                    return Err(INVALID.into());
+                };
+                self.clear_setup(window, cx);
+                self.show_outbox(State::Plan(loaded));
+            }
+            (AllowRetry, Some(State::Plan(loaded))) => {
+                let binding = loaded.state.binding;
+                let context = self.host_context(binding)?;
+                let Ok(ip) = self.ip.read(cx).value().trim().parse::<Ipv4Addr>() else {
+                    self.status = Some("Enter your LAN IPv4 address.".into());
+                    return Ok(());
+                };
+                let card = self.card.read(cx).value().trim().to_owned();
+                if let Err(error) = context.review_card(&card) {
+                    self.status = Some(error);
+                    return Ok(());
+                }
+                let Screen(State::Plan(loaded)) = *self.outbox.take().ok_or(INVALID)? else {
+                    return Err(INVALID.into());
+                };
+                let Loaded {
+                    queue,
+                    lease,
+                    state,
+                    ..
+                } = *loaded;
+                let front = state.pending.first().ok_or(INVALID)?;
+                let sequence = front.sequence;
+                let text = Zeroizing::new(
+                    std::str::from_utf8(front.body.as_bytes())
+                        .map_err(|_| INVALID)?
+                        .to_owned(),
+                );
+                let retry = Retry::opt_in(binding, state, RETRY_WINDOW)?;
+                let guard = retry.revoker();
+                self.clear_setup(window, cx);
+                self.show_outbox(State::Scheduled(Box::new(Scheduled {
+                    guard,
+                    binding,
+                    sequence,
+                    text,
+                    ip,
+                    card,
+                    number: 1,
+                    phase: HostPhase::Attempt(HostJob::prepare(
+                        &self.runtime,
+                        retry,
+                        reopen(binding),
+                        context,
+                        Some((queue, lease)),
+                    )),
+                })));
+            }
             (Delete, Some(State::Ready(loaded))) => {
                 let (binding, revision, digest) =
                     (loaded.state.binding, loaded.state.revision, loaded.digest);
@@ -888,6 +1298,27 @@ impl Rooms {
             self.close_outbox(window, cx);
             return true;
         }
+        if let State::Scheduled(plan) = &mut screen.0 {
+            let binding = plan.binding;
+            if self.identity.busy().is_some()
+                || self.identity.background_notice().is_some()
+                || self.host_context(binding).is_err()
+            {
+                self.close_outbox(window, cx);
+                return true;
+            }
+            let Some(Screen(State::Scheduled(plan))) = self.outbox.as_deref_mut() else {
+                return false;
+            };
+            return match plan.poll() {
+                Ok(changed) => changed,
+                Err(notice) => {
+                    self.close_outbox(window, cx);
+                    self.status = Some(notice);
+                    true
+                }
+            };
+        }
         let State::Job(job) = &mut screen.0 else {
             return false;
         };
@@ -988,6 +1419,107 @@ mod tests {
         local_pin: [2; 32],
         peer_pin: [3; 32],
     };
+
+    #[test]
+    fn only_a_due_waiting_schedule_exposes_another_preparation() {
+        use super::{Duration, Reason, ScheduleState, retry_window};
+        let due = Duration::from_secs(8);
+        let waiting = ScheduleState::Waiting { due };
+        assert_eq!(retry_window(waiting, Duration::ZERO), Ok(false));
+        assert_eq!(retry_window(waiting, due), Ok(true));
+        for blocked in [
+            ScheduleState::ReceiveOnly,
+            ScheduleState::InFlight,
+            ScheduleState::Acknowledged,
+            ScheduleState::Cancelled,
+            ScheduleState::Expired,
+            ScheduleState::Attention(Reason::ReceiptUnconfirmed),
+            ScheduleState::Attention(Reason::ReviewChanged),
+            ScheduleState::Attention(Reason::Exhausted),
+        ] {
+            assert!(retry_window(blocked, due).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn manual_host_preparation_waits_for_confirmation_and_finishes_cancelled_under_lease() {
+        use super::{
+            HostContext, HostJob, Loaded, Queue, RETRY_WINDOW, Retry, ScheduleState, Service,
+        };
+        use iarsee_private_store::Store;
+        use std::{fs, path::Path};
+        let runtime = tokio::runtime::Handle::current();
+        let service = Service::new(&runtime);
+        let binding = Binding {
+            local_pin: service.device_pin().unwrap(),
+            ..OUTBOX
+        };
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("outbox-host-test-{:032x}", rand::random::<u128>()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("queue");
+        let key = [52; 32];
+        let mut db = Queue::open(Store::open(&path, key).unwrap(), binding, true).unwrap();
+        db.enqueue(1, [7; 16], b"first", false).unwrap();
+        db.enqueue(2, [8; 16], b"later", false).unwrap();
+        drop(db);
+        let marker = dir.join("lock");
+        let open = move || {
+            let file = fs::File::options()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&marker)
+                .unwrap();
+            file.try_lock().unwrap();
+            let db =
+                Queue::open(Store::open_existing(&path, key).unwrap(), binding, false).unwrap();
+            Ok::<_, String>((db, super::Lease::from(file)))
+        };
+        let (db, lease) = open().unwrap();
+        let mut screen = Screen(State::Ready(Loaded::read(db, lease).unwrap()));
+        let button = |op| Target::Button(Action::Outbox(op));
+        assert!(!screen.order().contains(&button(Op::PlanHost)));
+        let State::Ready(loaded) = &mut screen.0 else {
+            panic!()
+        };
+        loaded.send = true;
+        assert!(screen.order().contains(&button(Op::PlanHost)));
+        assert!(!screen.order().contains(&button(Op::AllowRetry)));
+        let State::Ready(loaded) = screen.0 else {
+            panic!()
+        };
+        let retry = Retry::opt_in(binding, loaded.state, RETRY_WINDOW).unwrap();
+        let guard = retry.revoker();
+        let context = HostContext::capture(&service, binding).unwrap();
+        let mut job = HostJob::prepare(
+            &runtime,
+            retry,
+            open.clone(),
+            context,
+            Some((loaded.queue, loaded.lease)),
+        );
+        let ready = (&mut job.ready).await.unwrap();
+        assert!(job.invitation.is_none() && job.observation.is_none());
+        assert!(matches!(
+            job.result.try_recv(),
+            Err(super::TryRecvError::Empty)
+        ));
+        drop(guard);
+        drop(ready);
+        let (mut retry, _) = job.result.await.unwrap().unwrap();
+        assert_eq!(retry.schedule().unwrap().state(), ScheduleState::Cancelled);
+        assert!(super::retry_due(&mut retry).is_err());
+        let (db, lease) = open().unwrap();
+        let state = db.checkpoint().unwrap();
+        assert_eq!(state.submitted_through, 0);
+        assert_eq!(state.pending.len(), 2);
+        drop(db);
+        drop(lease);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn cancelling_before_poll_keeps_completed_exchange_evidence_and_closes_late_results() {
