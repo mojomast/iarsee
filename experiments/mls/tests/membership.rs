@@ -307,10 +307,11 @@ fn deliver(
 }
 
 #[test]
-fn members_exchange_across_an_admin_removal_while_the_creator_is_absent() {
+fn returning_creator_must_catch_up_to_send_and_keeps_the_current_role() {
     let [alice, bob, carol, dana] = ["Alice", "Bob", "Carol", "Dana"].map(Device::new);
     let (mut policy, [a, mut b, mut c]) = bootstrap([&alice, &bob, &carol]);
-    drop((alice, a));
+    let creator = alice.pin.clone();
+    let offline = (alice, a);
 
     let offer = policy
         .invite(&policy.head(), &bob.pin, &dana.pin, 1, 20)
@@ -344,7 +345,13 @@ fn members_exchange_across_an_admin_removal_while_the_creator_is_absent() {
     deliver(&policy, (&carol, &mut c), (&dana, &mut d), b"ready?").unwrap();
     deliver(&policy, (&dana, &mut d), (&carol, &mut c), b"ready").unwrap();
 
+    // Bob changes Alice's authority between the two MLS commits. This
+    // advances the policy revision without changing the admission epoch.
+    policy
+        .set_role(&policy.head(), &bob.pin, &creator, Role::Member)
+        .unwrap();
     let base = policy.head();
+    assert_eq!(base.epoch(), offer.base().epoch() + 1);
     let (remove, _, _) = b
         .remove_members(&bob.provider, &bob.signer, &[d.own_leaf_index()])
         .unwrap();
@@ -361,6 +368,41 @@ fn members_exchange_across_an_admin_removal_while_the_creator_is_absent() {
     let later = deliver(&policy, (&carol, &mut c), (&bob, &mut b), b"still here?").unwrap();
     assert_eq!(policy.check_roster(&roster(&d)), Err(Error::WrongEpoch));
     assert!(d.process_message(&dana.provider, decode(&later)).is_err());
+
+    // The original and final pins match. Neither that old view nor the
+    // intermediate view (which still includes Dana) may send. Replay only
+    // the selected commits, checking each against its accepted MLS state.
+    let (alice, mut a) = offline;
+    assert_eq!(a.epoch().as_u64(), offer.base().epoch());
+    for (wire, accepted) in [(&add, &d), (&remove, &c)] {
+        assert_eq!(
+            deliver(&policy, (&alice, &mut a), (&bob, &mut b), b"early").err(),
+            Some(Error::WrongEpoch)
+        );
+        let msg = process(&alice, &mut a, wire);
+        assert!(sender(&a, msg.sender()) == bob.pin);
+        let mls::ProcessedMessageContent::StagedCommitMessage(commit) = msg.into_content() else {
+            panic!("expected selected Commit")
+        };
+        assert!(
+            commit.epoch_authenticator().unwrap().as_slice()
+                == accepted.epoch_authenticator().as_slice()
+        );
+        a.merge_staged_commit(&alice.provider, *commit).unwrap();
+        assert_eq!(a.epoch(), accepted.epoch());
+        assert!(a.members().eq(accepted.members()));
+    }
+    for group in [&a, &b, &c] {
+        policy.check_roster(&roster(group)).unwrap();
+    }
+    assert_eq!(policy.role(&alice.pin), Some(Role::Member));
+    assert_eq!(
+        policy.set_role(&policy.head(), &alice.pin, &alice.pin, Role::Admin),
+        Err(Error::NotAdmin)
+    );
+    let resumed = deliver(&policy, (&alice, &mut a), (&bob, &mut b), b"back").unwrap();
+    assert!(d.process_message(&dana.provider, decode(&resumed)).is_err());
+
     let mls::ProcessedMessageContent::StagedCommitMessage(removal) =
         process(&dana, &mut d, &remove).into_content()
     else {
@@ -368,8 +410,13 @@ fn members_exchange_across_an_admin_removal_while_the_creator_is_absent() {
     };
     d.merge_staged_commit(&dana.provider, *removal).unwrap();
     assert!(!d.is_active());
+    assert!(
+        d.create_message(&dana.provider, &dana.signer, b"removed")
+            .is_err()
+    );
     let reply = deliver(&policy, (&bob, &mut b), (&carol, &mut c), b"yes").unwrap();
     assert!(d.process_message(&dana.provider, decode(&reply)).is_err());
+    deliver(&policy, (&carol, &mut c), (&alice, &mut a), b"welcome back").unwrap();
 }
 
 #[test]
