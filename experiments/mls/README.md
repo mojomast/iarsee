@@ -49,6 +49,21 @@ protect them and independently verify the current roster, epoch, pins, roles
 and policy revision before restoring. Outstanding invitations and decisions
 are invalidated. This codec cannot establish freshness or restart a ratchet.
 
+## Live roster and reviewed policy
+
+The native experiment uses the pinned OpenMLS library in `active::verified_roster`.
+It requires a settled, active suite-1 group, the expected local leaf and a
+bounded roster. `active::reconcile_active` also checks the intended group
+and requires a host `ReviewedAuthority` observation. The observation includes
+the exact confidential checkpoint bytes, protected record revision, current
+policy head, local device and all approved roles. A revision and roster alone
+cannot distinguish divergent policy records.
+
+Keep the observation independent of the candidate read. The host must prevent
+concurrent changes, maintain freshness and establish an authenticated order
+for catch-up. A refusal stops recovery. Successful reconciliation restores
+membership policy only; it cannot resume interrupted MLS operations.
+
 ## Native restart experiment
 
 `tests/group/restart.rs` simulates a clean device restart inside one test process. Alice saves a checkpoint and drops her group, signing key and provider before Bob and Carol change membership. She reopens the database, loads a fresh provider, replays the two Commits and restarts again before sending. A separate same-epoch test verifies that a consumed ciphertext stays consumed and the next send succeeds at a peer that saw the previous send.

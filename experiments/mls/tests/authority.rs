@@ -4,9 +4,11 @@
 #![cfg(not(target_family = "wasm"))]
 
 use iarsee_private_store::Store;
-use irc_mls_feasibility::{
-    authority::{Authority, Current, Refusal, Unconfirmed, reconcile},
-    membership::{Error, Head, Membership, Pin, Role, Roster, VERSION},
+use irc_mls_feasibility::authority::{
+    Current, Refusal, ReviewedAuthority, ReviewedRecord, Unconfirmed, reconcile_reviewed,
+};
+use irc_mls_feasibility::membership::{
+    Error, Head, MAX_CHECKPOINT_BYTES, Membership, Pin, Role, Roster, VERSION,
 };
 use ring::rand::{SecureRandom, SystemRandom};
 use std::{fs, num::NonZeroU64, path::Path};
@@ -66,16 +68,19 @@ impl Review {
     }
 }
 
-impl Authority for Review {
-    fn current(&mut self, group: &[u8], local: &Pin) -> Result<Current<'_>, Unconfirmed> {
+impl ReviewedAuthority for Review {
+    fn reviewed(&mut self, group: &[u8], local: &Pin) -> Result<ReviewedRecord<'_>, Unconfirmed> {
         if group != self.head.group_id() || local != &self.local {
             return Err(Unconfirmed::Conflicting);
         }
-        Ok(Current {
-            head: &self.head,
-            local: &self.local,
-            approved: &self.approved,
-            record_revision: self.revision,
+        Ok(ReviewedRecord {
+            current: Current {
+                head: &self.head,
+                local: &self.local,
+                approved: &self.approved,
+                record_revision: self.revision,
+            },
+            exact: &self.exact,
         })
     }
 }
@@ -83,7 +88,6 @@ impl Authority for Review {
 #[derive(Debug, PartialEq, Eq)]
 enum Stop {
     Store,
-    DifferentBytes,
     Refused(Refusal),
 }
 
@@ -97,12 +101,7 @@ fn reopen(
     let store = Store::open_existing(path, *review.key).map_err(|_| Stop::Store)?;
     let (revision, bytes) = store.read().map_err(|_| Stop::Store)?.ok_or(Stop::Store)?;
     let bytes = Zeroizing::new(bytes);
-    // Compare and reconcile the very same read. A policy head and record
-    // revision alone cannot distinguish two valid branches of the same store.
-    if bytes.as_slice() != review.exact.as_slice() {
-        return Err(Stop::DifferentBytes);
-    }
-    reconcile(review, group, local, active(), (revision, &bytes)).map_err(Stop::Refused)
+    reconcile_reviewed(review, group, local, active(), (revision, &bytes)).map_err(Stop::Refused)
 }
 
 fn scratch() -> tempfile::TempDir {
@@ -205,6 +204,27 @@ fn same_lineage_revision_head_and_roles_still_require_the_exact_reviewed_bytes()
     assert!(reopen(&path, Some(&mut review), GROUP, &pin(2)).is_ok());
     assert_eq!(
         reopen(&fork, Some(&mut review), GROUP, &pin(2)).err(),
-        Some(Stop::DifferentBytes)
+        Some(Stop::Refused(Refusal::RecordMismatch))
+    );
+}
+
+#[test]
+fn bounds_both_inputs_before_comparison_and_validates_even_matching_bytes() {
+    let mut review = Review::new();
+    let valid = checkpoint(20);
+    let oversized = Zeroizing::new(vec![0; MAX_CHECKPOINT_BYTES + 1]);
+    let check = |review: &mut Review, bytes: &[u8]| {
+        reconcile_reviewed(review, GROUP, &pin(2), active(), (2, bytes)).err()
+    };
+    let capacity = Some(Refusal::Policy(Error::Capacity));
+    assert_eq!(check(&mut review, &oversized), capacity);
+    review.exact = oversized;
+    assert_eq!(check(&mut review, &valid), capacity);
+    review.exact.truncate(MAX_CHECKPOINT_BYTES);
+    assert_eq!(check(&mut review, &valid), Some(Refusal::RecordMismatch));
+    review.exact.clear();
+    assert_eq!(
+        check(&mut review, &[]),
+        Some(Refusal::Policy(Error::InvalidCheckpoint))
     );
 }

@@ -17,8 +17,13 @@ only to its scenario. No initiative is release ready.
 
 ## Process evidence
 
-- `e3e8f6a` adds a restart case withholding the independent witness after
-  creator removal. The supervisor still supplies ordering and freshness.
+- `e3e8f6a`, `24cee48` · withholding the independent witness after creator
+  removal stopped recovery. In a separate run both survivors exited before
+  their replacements restored, rejected replay and exchanged fresh messages.
+  The live supervisor still supplies ordering and freshness.
+- `a8dd963` · explicit local removal freed three older inbox slots while
+  preserving the newest full receipt. A fifth envelope was accepted and
+  replay of a removed ID failed. No archival copy or secure erasure is implied.
 - `63604c3` · the [mailbox library](../experiments/mailbox/README.md#native-client-library)
   seals once, retries identical bytes, accepts into a protected inbox and
   recovers an ACK from a matching receipt. All 64 mailbox tests passed on
