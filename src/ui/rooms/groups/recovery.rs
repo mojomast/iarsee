@@ -18,6 +18,38 @@ use irc_mls_feasibility::{
 use std::{collections::VecDeque, path::PathBuf};
 use zeroize::Zeroizing;
 
+/// Supplied by the authenticated host after verifying the saved owner and
+/// original installation record. Never infer either from the group database.
+pub struct Access {
+    pub owner: [u8; 32],
+    pub device: Device,
+    pub initial: irc_mls_feasibility::provision::Assignments,
+    pub service: Box<dyn Service>,
+}
+
+impl Access {
+    pub(super) fn reopen(self) -> Result<Provisioned, Refusal> {
+        let installed = crate::peers::identity::group_keys::open(
+            self.owner,
+            &self.device,
+            self.initial.group(),
+        )
+        .map_err(|_| Refusal::Witness)?;
+        if installed.assignments != self.initial {
+            return Err(Refusal::Changed);
+        }
+        Ok(Provisioned {
+            path: installed.path,
+            key: installed.key,
+            device: installed.device,
+            group: installed.group,
+            local: installed.local,
+            custody: Box::new(installed.custody),
+            service: self.service,
+        })
+    }
+}
+
 /// Exclusive worker lease, including across processes. None of these inputs
 /// may be inferred from the candidate vault, UI, or operator suffix.
 pub struct Provisioned {

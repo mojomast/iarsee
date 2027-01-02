@@ -6,6 +6,8 @@ pub mod active;
 pub mod authority;
 #[cfg(not(target_family = "wasm"))]
 pub mod durable;
+#[cfg(not(target_family = "wasm"))]
+pub mod journal;
 pub mod membership;
 #[cfg(not(target_family = "wasm"))]
 pub mod ordering;

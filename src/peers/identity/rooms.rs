@@ -11,6 +11,7 @@ use zeroize::Zeroizing;
 pub(crate) mod copies;
 pub(crate) mod definitions;
 pub(crate) mod group_custody;
+pub(crate) mod group_keys;
 pub(crate) mod mailbox;
 pub(crate) mod mailbox_preferences;
 pub(crate) mod outbox;

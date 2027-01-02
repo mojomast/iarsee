@@ -7,7 +7,9 @@ use iarsee_workspaces::BundledTemplate;
 
 #[path = "setup/assignments.rs"]
 mod assignments;
-pub use assignments::{Assignment, AssignmentReview, ReviewedPlan, VerifiedAssignments};
+#[cfg(test)]
+use assignments::{Assignment, ReviewedPlan};
+pub use assignments::{AssignmentReview, VerifiedAssignments};
 #[path = "setup/view.rs"]
 mod view;
 
