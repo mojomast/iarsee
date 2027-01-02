@@ -1442,6 +1442,150 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn confirmed_host_loopback_delivers_only_the_reviewed_front_and_stops_on_receipt() {
+        use super::{
+            Duration, Exchange, HostContext, HostJob, HostPhase, Ipv4Addr, Lease, OutboundStatus,
+            Queue, Retry, Scheduled, Service, Zeroizing,
+        };
+        use iarsee_private_store::Store;
+        use std::{fs::File, path::Path};
+
+        fn fixture(
+            root: &Path,
+            binding: Binding,
+            key: [u8; 32],
+            texts: &[&[u8]],
+        ) -> impl Fn() -> Result<(Queue, Lease), String> + Clone + use<> {
+            let path = root.join("queue");
+            let marker = root.join("lock");
+            let mut db = Queue::open(Store::open(&path, key).unwrap(), binding, true).unwrap();
+            for (index, body) in texts.iter().enumerate() {
+                let seq = index as u64 + 1;
+                db.enqueue(seq, [seq as u8; 16], body, false).unwrap();
+            }
+            drop(db);
+            move || {
+                let file = File::create(&marker).unwrap();
+                file.try_lock().unwrap();
+                let store = Store::open_existing(&path, key).unwrap();
+                Ok((Queue::open(store, binding, false).unwrap(), file.into()))
+            }
+        }
+
+        async fn next_change(plan: &mut Scheduled) -> Result<(), String> {
+            while !plan.poll()? {
+                tokio::task::yield_now().await;
+            }
+            Ok(())
+        }
+
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let runtime = tokio::runtime::Handle::current();
+            let host = Service::new(&runtime);
+            let guest = Service::new(&runtime);
+            let binding = Binding {
+                local_pin: host.device_pin().unwrap(),
+                peer_pin: guest.device_pin().unwrap(),
+                ..OUTBOX
+            };
+            let mirrored = Binding {
+                local_pin: binding.peer_pin,
+                peer_pin: binding.local_pin,
+                ..binding
+            };
+            let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+            let a = tempfile::tempdir_in(&root).unwrap();
+            let b = tempfile::tempdir_in(&root).unwrap();
+            let sender = fixture(a.path(), binding, [61; 32], &[b"first", b"later"]);
+            let receiver = fixture(b.path(), mirrored, [62; 32], &[b"local only"]);
+            let (queue, lease) = sender().unwrap();
+            let retry =
+                Retry::opt_in(binding, queue.checkpoint().unwrap(), super::RETRY_WINDOW).unwrap();
+            let context = HostContext::capture(&host, binding).unwrap();
+            let card = guest.card().unwrap();
+            context.review_card(&card).unwrap();
+            let mut plan = Scheduled {
+                guard: retry.revoker(),
+                binding,
+                sequence: 1,
+                text: Zeroizing::new("first".to_owned()),
+                ip: Ipv4Addr::LOCALHOST,
+                card,
+                number: 1,
+                phase: HostPhase::Attempt(HostJob::prepare(
+                    &runtime,
+                    retry,
+                    sender.clone(),
+                    context,
+                    Some((queue, lease)),
+                )),
+            };
+            next_change(&mut plan).await.unwrap();
+            assert!(plan.action() == Some(Op::ConfirmHost(1)));
+            assert!(!plan.poll().unwrap());
+            let HostPhase::Attempt(job) = &mut plan.phase else {
+                panic!()
+            };
+            assert!(job.invitation.is_none());
+            job.confirm(&host, binding, plan.ip, plan.card.clone())
+                .unwrap();
+            assert!(
+                job.confirm(&host, binding, plan.ip, plan.card.clone())
+                    .is_err()
+            );
+            next_change(&mut plan).await.unwrap();
+            assert!(plan.action() == Some(Op::CopyInvitation));
+            let HostPhase::Attempt(job) = &mut plan.phase else {
+                panic!()
+            };
+            let invite = job.code.take().unwrap();
+            assert!(job.invitation.is_none());
+            let (queue, lease) = receiver().unwrap();
+            let review = queue.checkpoint().unwrap();
+            let client = Exchange::new(&guest, queue, lease, &review, false).unwrap();
+            assert!(
+                client
+                    .review_invite(&invite)
+                    .unwrap()
+                    .starts_with("127.0.0.1:")
+            );
+            let report = client.join(invite).await.unwrap();
+            assert!(report.received && !report.sent && !report.duplicate);
+
+            // The next UI change must close the plan on the durable receipt.
+            // Another invitation or a retry button would instead return Ok.
+            let notice = next_change(&mut plan).await.unwrap_err();
+            assert!(notice.contains("Receipt confirmed for #1"));
+            assert!(plan.action().is_none());
+            let HostPhase::Attempt(job) = &mut plan.phase else {
+                panic!()
+            };
+            (&mut job.task).await.unwrap();
+            assert!(job.code.is_none() && job.invitation.is_none());
+
+            let sent = sender().unwrap().0.checkpoint().unwrap();
+            assert_eq!(
+                sent.enqueue_status(1, [1; 16], b"first", false).unwrap(),
+                OutboundStatus::Acknowledged
+            );
+            assert_eq!(
+                sent.enqueue_status(2, [2; 16], b"later", false).unwrap(),
+                OutboundStatus::Queued
+            );
+            assert_eq!((sent.submitted_through, sent.acknowledged_through), (1, 1));
+            assert_eq!(sent.pending.len(), 1);
+            assert!(sent.inbound_replay.is_empty());
+            let received = receiver().unwrap().0.checkpoint().unwrap();
+            assert_eq!(received.inbound_replay.len(), 1);
+            assert_eq!(received.inbound_replay[0].body.as_bytes(), b"first");
+            assert_eq!(received.submitted_through, 0);
+            assert_eq!(received.pending[0].body.as_bytes(), b"local only");
+        })
+        .await
+        .expect("scheduled host loopback deadline");
+    }
+
+    #[tokio::test]
     async fn manual_host_preparation_waits_for_confirmation_and_finishes_cancelled_under_lease() {
         use super::{
             HostContext, HostJob, Loaded, Queue, RETRY_WINDOW, Retry, ScheduleState, Service,
