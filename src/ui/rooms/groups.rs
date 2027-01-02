@@ -4,11 +4,14 @@
 //! Call `groups.poll()` on each window tick; notify on true. The independent
 //! host owns the watch sender. Signal on device/roster/session changes; drop
 //! it on shutdown. Close and clear `host` before switching identities.
+//! For an already paired Recovery installation set only `Host::recovery`.
+//! Never share its vault with `live::Session`.
 //! Do not replay pending intents after restart: Load -> Resume -> fresh facts.
 use super::*;
 pub(super) mod bridge;
 pub(super) mod live;
 pub(super) mod model;
+pub(super) mod recovery;
 pub(in crate::ui) use model::Op;
 use model::{
     Backend, Change, Click, Control, Direction, Entry, Fingerprint, Form, Model, Page, Projection,
@@ -274,6 +277,7 @@ impl Iarsee {
                     _ => {
                         let page = if let Page::History(i) = state.page { i } else { 0 };
                         let body = body.child(note(room.status.message()))
+                            .when(room.mailbox.is_some(), |body| body.child(note("This window retains up to 128 messages from the current membership. Sending hands encrypted messages to the host; delivery remains unconfirmed.")))
                             .children(room.members.iter().find(|m| m.device == room.entry.pin.local)
                                 .map(|m| self.panel_note(format!("Your role: {} · {} devices", m.role.label(), room.members.len()))))
                             .child(buttons);

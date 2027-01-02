@@ -1,7 +1,7 @@
 //! The window owns only bounded mailboxes and an opener. The opener runs on
 //! the worker: no Vault, Store, review authority or MLS state crosses back.
-use super::live::Session;
 use super::model::{Backend, Event, Refusal, Request, Ticket};
+use super::{live, recovery};
 use std::{
     sync::{
         Arc,
@@ -17,11 +17,37 @@ use tokio::sync::{
     watch,
 };
 
+pub type Open<T> = Arc<dyn Fn() -> Result<T, Refusal> + Send + Sync>;
+
 pub struct Host {
     /// Acquire exclusive provisioned handles, or refuse. Never provision
     /// from a local file or retry a transaction with an uncertain outcome.
-    pub open: Arc<dyn Fn() -> Result<Session, Refusal> + Send + Sync>,
+    pub open: Option<Open<live::Session>>,
+    pub recovery: Option<Open<recovery::Provisioned>>,
     pub changes: watch::Receiver<()>,
+}
+
+enum Session {
+    Live(Box<live::Session>),
+    Recovery(Box<recovery::Session>),
+}
+
+impl Host {
+    fn opener(&self) -> Result<Open<Session>, Refusal> {
+        match (&self.open, &self.recovery) {
+            (None, Some(open)) => {
+                let open = open.clone();
+                Ok(Arc::new(move || {
+                    open().map(|p| Session::Recovery(Box::new(recovery::Session::new(p))))
+                }))
+            }
+            (Some(open), None) => {
+                let open = open.clone();
+                Ok(Arc::new(move || open().map(|s| Session::Live(Box::new(s)))))
+            }
+            _ => Err(Refusal::Unavailable),
+        }
+    }
 }
 
 struct Running(Arc<AtomicBool>);
@@ -49,7 +75,7 @@ impl Worker {
         host.changes.mark_unchanged();
         let changes = host.changes.clone();
         changes.has_changed().map_err(|_| Refusal::Unavailable)?;
-        let open = host.open.clone();
+        let open = host.opener()?;
         let (commands, mut requests) = mpsc::channel::<Request>(1);
         let (results, events) = mpsc::channel(1);
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -70,8 +96,10 @@ impl Worker {
                         Some(existing) => Ok(existing),
                         None => open(),
                     };
-                    let result =
-                        acquired.and_then(|s| session.insert(s).execute(request, &current));
+                    let result = acquired.and_then(|s| match session.insert(s) {
+                        Session::Live(s) => s.execute(request, &current),
+                        Session::Recovery(s) => s.execute(request, &current),
+                    });
                     // A failed check can poison provider/checkpoint state.
                     // The next explicit load must reacquire all handles.
                     if result.is_err() {
@@ -106,7 +134,7 @@ impl Worker {
         self.check()?;
         if self
             .pending
-            .is_some_and(|(_, at)| at.elapsed() >= Duration::from_secs(60))
+            .is_some_and(|(_, at)| at.elapsed() >= Duration::from_secs(90))
         {
             return Err(Refusal::UnknownOutcome);
         }
@@ -195,14 +223,31 @@ mod tests {
     }
 
     #[test]
+    fn recovery_refusal_never_falls_back_to_the_live_opener() {
+        let (_sender, changes) = watch::channel(());
+        let mut host = Host {
+            open: Some(Arc::new(|| panic!("must not open the other vault"))),
+            recovery: Some(Arc::new(|| Err(Refusal::Witness))),
+            changes,
+        };
+        assert!(matches!(host.opener(), Err(Refusal::Unavailable)));
+        host.open = None;
+        let Ok(open) = host.opener() else {
+            panic!("missing recovery opener")
+        };
+        assert!(matches!(open(), Err(Refusal::Witness)));
+    }
+
+    #[test]
     fn opener_runs_off_window_and_refusal_preserves_ticket() {
         let (_sender, changes) = watch::channel(());
         let caller = std::thread::current().id();
         let mut host = Host {
-            open: Arc::new(move || {
+            open: Some(Arc::new(move || {
                 assert_ne!(std::thread::current().id(), caller);
                 Err(Refusal::Locked)
-            }),
+            })),
+            recovery: None,
             changes,
         };
         let running = Arc::new(AtomicBool::new(false));
@@ -290,7 +335,7 @@ mod tests {
         drop(c.events);
         assert!(matches!(c.worker.poll(), Err(Refusal::UnknownOutcome)));
         let mut c = channels();
-        c.worker.pending = Some((load(9).ticket, Instant::now() - Duration::from_secs(61)));
+        c.worker.pending = Some((load(9).ticket, Instant::now() - Duration::from_secs(91)));
         assert!(matches!(c.worker.poll(), Err(Refusal::UnknownOutcome)));
     }
 }
