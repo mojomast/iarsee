@@ -85,6 +85,9 @@ def check(root):
     if (component.findtext("id") != "io.github.mojomast.iarsee"
             or component.findtext("launchable[@type='desktop-id']") != desktop.name):
         raise ValueError(f"AppStream must identify iarsee and launch {desktop.name}: {metadata}")
+    latest = component.find("releases/release")
+    if latest is None or latest.get("version") != "0.2.1-alpha.1" or latest.get("type") != "development":
+        raise ValueError(f"Expected AppStream development release 0.2.1-alpha.1 first: {metadata}")
 
     icons = "usr/share/icons/hicolor"
     svg = require(f"{icons}/scalable/apps/iarsee.svg")
@@ -102,7 +105,9 @@ def check(root):
                  "catalog/maple/package.toml", "catalog/maple/plugin.toml", "catalog/maple/maple.wat",
                  "plugins/app.wit", "plugins/command.wit", "plugins/iarsee.wit"):
         require(f"{resources}/{name}")
-    for theme in ("aurora", "ember", "graphite", "orbit", "paper", "vermont", "ritz"):
+    for theme in ("aurora", "ember", "graphite", "orbit", "paper", "vermont", "ritz",
+                  "after-hours", "arcade", "candy", "electric-dreams", "green-machine",
+                  "mainframe", "millennium", "personal-space", "treehouse", "workbench"):
         require(f"{resources}/themes/{theme}.json")
     for demo in ("gravity", "ready", "switches", "pixel"):
         require(f"{resources}/demos/ready-board/{demo}.json")
