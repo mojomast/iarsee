@@ -10,10 +10,22 @@ only to its scenario. No initiative is release ready.
 | --- | --- | --- |
 | C11 · A1 reducer, A2 room, A3 reviews, A4 SDK | `473f768`, `4977f1a`, `dff3c9e`. Two loopback processes used a poll and counter, stopped, remixed and re-paired. A separate timeout run recovered values with reversed roles and explicit consent. | Graphical two-person journey, keyboard walkthrough and independent restart. |
 | C12 · W1 activation, W2 inspection, W3 transfer, W4 naming | `594eeb4`. Two processes exchanged layouts, made independent app decisions and edited a shared board. Synthetic file selection covered fresh-profile re-export separately. | Native picker journey, graphical joint use and saved placement across displays. Theme and widgets are still suggestions. |
-| C13 · G1 policy, G2 persistence, G3 recovery, G4 status | EXPERIMENTAL `f2fab5d`. Encrypted provider transactions preserve real MLS ratchets across reopen. The [pinned operator](../experiments/mls/ordering.md) orders a bounded transition history independently of the creator. | Combine both paths with durable independent revision custody and authenticated desktop provisioning. Equal-revision forks, joint rollback and power loss remain unqualified. |
-| C14 · M1 listener, M2 queue, M3 client, M4 operations | EXPERIMENTAL `143c7a4`. Separate processes generated and reopened their own endpoint identities and private publications. Each direction used its own [reviewed operator route](../experiments/mailbox/service.md). | Confirm repeated deliveries, interrupted session replacement, host custody and graphical activation. The service is still loopback-only. |
+| C13 · G1 policy, G2 persistence, G3 recovery, G4 status | EXPERIMENTAL. [Ordered recovery](../experiments/mls/tests/ordered_recovery.rs) combines encrypted provider transactions with the [pinned operator](../experiments/mls/ordering.md). | Supply durable independent witnesses and authenticated desktop provisioning. Operator equivocation, joint rollback and power loss remain unqualified. |
+| C14 · M1 listener, M2 queue, M3 client, M4 operations | EXPERIMENTAL. Separate processes reopened their own identities and private publications. A [route continuity test](../experiments/mailbox/tests/route_continuity.rs) exercised two deliveries on one reviewed route. | Qualify interrupted session replacement, platform custody and graphical activation. The service is still loopback-only. |
 | C15 · R1 restart, R2 retry, R3 lifecycle, R4 app recovery | `cf8298d`. A scheduled host can distinguish a disconnect between frames after sending from a truncated reply. An observed ACK blocks another attempt. Eight sequential protected-delivery launches and Studio history replay have separate coverage. | Retry timing is caller-managed. No unattended connection. Recheck macOS lock contention on hosted runners. |
 | C16 · Q1 Windows, Q2 Linux, Q3 macOS, Q4 physical | `6211e37`, `689ad64`, `b2b93d9`, `a19b592`. Package validators and [operator matrix](platform-qualification.md). Windows tests use synthetic profiles. | Run exact-head candidates, verify disposable credentials, native pickers, mixed DPI, X11/Wayland, Keychain and physical offline LAN. |
+
+## Focused loopback checks
+
+Rust 1.101 passed strict Clippy on the MLS and mailbox experiments with
+the configured TLS backend. These tests ran on one Windows host:
+
+- `bafde72` with registration in `f1061b8`: three MLS members exercised
+  ordered self-update, interrupted registration, operator restart, removal
+  and subsequent messaging. The test held the witness in memory.
+- `783366d`: changed bindings and stale handles were refused. A second test
+  exercised publication withdrawal, identical retries and lost ACK recovery.
+  The test controlled the wrapping keys and retained revisions.
 
 ## Process evidence
 
