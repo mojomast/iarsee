@@ -222,18 +222,40 @@ impl Device {
 // Disposable, locked-version fixture only. Never checkpoint an active group.
 #[cfg(test)]
 mod publication {
-    use super::{Device, OpenMlsProvider, OpenMlsRustCrypto, Pin, SUITE, SignatureKeyPair};
+    use super::{
+        Device, KeyPackage, MlsMessageOut, OpenMlsProvider, OpenMlsRustCrypto, Pin, SUITE,
+        SignatureKeyPair,
+    };
     use iarsee_private_store::{Error, Store};
+    use openmls::key_packages::KeyPackageBundle;
+    use openmls::storage::StorageProvider;
     use zeroize::Zeroizing;
 
-    type Entries = Vec<(Vec<u8>, Vec<u8>)>;
+    const VERSION: u8 = 2;
+    const MAX_PUBLICATION_BYTES: usize = 64 * 1024;
 
     #[derive(serde::Serialize, serde::Deserialize)]
     #[serde(deny_unknown_fields)]
-    struct Snapshot<T> {
+    struct Snapshot {
         version: u8,
-        pin: Pin,
-        entries: T,
+        signer: SignatureKeyPair,
+        bundle: KeyPackageBundle,
+    }
+
+    // Use the current-version storage trait and OpenMLS's own lookup key.
+    // No provider entries, group state or caller-supplied references are imported.
+    fn install<S: StorageProvider>(
+        provider: &impl OpenMlsProvider<StorageProvider = S>,
+        bundle: &KeyPackageBundle,
+    ) -> Result<(), Error> {
+        let reference = bundle
+            .key_package()
+            .hash_ref(provider.crypto())
+            .map_err(|_| Error::InvalidSnapshot)?;
+        provider
+            .storage()
+            .write_key_package(&reference, bundle)
+            .map_err(|_| Error::InvalidSnapshot)
     }
 
     impl Device {
@@ -245,19 +267,22 @@ mod publication {
             // Carry only the original identity into the pre-group publication.
             // In particular, discard Alice's outgoing group before publishing.
             self.provider = OpenMlsRustCrypto::default();
-            let package = self.publish().unwrap();
-            let storage = self.provider.storage();
-            self.signer.store(storage).unwrap();
-            let values = storage.values.read().unwrap();
+            let bundle = KeyPackage::builder()
+                .build(SUITE, &self.provider, &self.signer, self.pin.0.clone())
+                .unwrap();
+            let package = MlsMessageOut::from(bundle.key_package().clone())
+                .to_bytes()
+                .unwrap();
             let snapshot = Snapshot {
-                version: 1,
-                pin: self.pin(),
-                entries: values.iter().collect::<Vec<_>>(),
+                version: VERSION,
+                signer: self.signer,
+                bundle,
             };
             let mut bytes = Zeroizing::new(Vec::new());
             serde_json::to_writer(&mut *bytes, &snapshot).unwrap();
+            assert!(bytes.len() <= MAX_PUBLICATION_BYTES);
             assert_eq!(store.commit(0, &bytes).unwrap(), 1);
-            (self.pin(), package)
+            (self.pin, package)
         }
 
         pub(crate) fn take_publication(store: &mut Store, pin: &Pin) -> Result<Self, Error> {
@@ -269,33 +294,28 @@ mod publication {
             // Only the winner may materialize a provider. Even a failed decode
             // burns this publication. Restoring a database backup is out of scope.
             store.commit(1, b"spent")?;
-            let saved: Snapshot<Entries> =
+            if bytes.len() > MAX_PUBLICATION_BYTES {
+                return Err(Error::InvalidSnapshot);
+            }
+            let saved: Snapshot =
                 serde_json::from_slice(&bytes).map_err(|_| Error::InvalidSnapshot)?;
-            if saved.version != 1 || &saved.pin != pin {
+            let package = saved.bundle.key_package();
+            let leaf = package.leaf_node();
+            if saved.version != VERSION
+                || package.ciphersuite() != SUITE
+                || package.last_resort()
+                || !pin.matches(leaf.credential(), leaf.signature_key().as_slice())
+                || saved.signer.public() != pin.signing_key()
+                || saved.signer.signature_scheme() != SUITE.signature_algorithm()
+            {
                 return Err(Error::InvalidSnapshot);
             }
             let provider = OpenMlsRustCrypto::default();
-            let storage = provider.storage();
-            {
-                let mut values = storage.values.write().map_err(|_| Error::InvalidSnapshot)?;
-                for (key, value) in saved.entries {
-                    if values.insert(key, value).is_some() {
-                        return Err(Error::InvalidSnapshot);
-                    }
-                }
-            }
-            let signer =
-                SignatureKeyPair::read(storage, pin.signing_key(), SUITE.signature_algorithm())
-                    .ok_or(Error::InvalidSnapshot)?;
-            if signer.public() != pin.signing_key()
-                || signer.signature_scheme() != SUITE.signature_algorithm()
-            {
-                return Err(Error::InvalidSnapshot);
-            }
+            install(&provider, &saved.bundle)?;
             Ok(Self {
                 provider,
-                signer,
-                pin: saved.pin,
+                signer: saved.signer,
+                pin: pin.clone(),
             })
         }
     }
