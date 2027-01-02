@@ -27,7 +27,7 @@ The fetch step populates Cargo's dependency cache. Tests pass serialized MLS Key
 ## Returning creator and missing chat
 
 Run `cargo test --offline --locked -j1 --manifest-path experiments/mls/Cargo.toml --test group journey::catch_up::`.
-[Two integration tests](tests/group/catch_up.rs) feed real MLS ciphertext
+[Three integration tests](tests/group/catch_up.rs) feed real MLS ciphertext
 through the [room coordinator](../../crates/room-core/src/catch_up.rs).
 Alice learns about a gap from a dependent message. After a timeout an
 authorized peer supplies Bob's missing ciphertext. The receiver verifies
@@ -39,6 +39,15 @@ The fixture supplies pins, current authorization, history sources, timing
 and the target. A successful scheduler commit here means in-memory
 acceptance. A subsequent clean checkpoint tests restoration separately.
 There is no atomic transaction covering the live ratchet and scheduler.
+The relay revocation case moves actual ciphertext over pinned loopback TLS.
+It invalidates both buffered and outstanding work before allowing a new
+source. Transport identity does not authorize group membership.
+
+The [membership checkpoint](src/membership/checkpoint.rs) stores bounded
+role history at a clean boundary. Its bytes are confidential. A host must
+protect them and independently verify the current roster, epoch, pins, roles
+and policy revision before restoring. Outstanding invitations and decisions
+are invalidated. This codec cannot establish freshness or restart a ratchet.
 
 ## Native restart experiment
 

@@ -2,7 +2,8 @@
 
 Choose **Welcome → App Studio**, enter `/appstudio`, or search the command
 palette for **App Studio**. Build and test text, counters and polls offline.
-Studio runs no project code, sends no IRC messages and has no live deployment.
+Studio runs no project code and sends no IRC messages. On matching Independence
+builds you can also share a definition inside a verified two-device LAN room.
 
 ## Make a poll
 
@@ -61,6 +62,30 @@ Changing permissions or disconnecting discards that actor's queued deliveries.
 Rejoining starts without grants. The lab allows 100 accepted events per run
 (including later cancellations) and 32 queued copies. **Stop** clears the run.
 All actors and permissions are synthetic.
+
+## Run a project together
+
+1. Save the [poll you tried locally](screenshots/independence-studio-votes.png).
+   Leave the project on the canvas. Pair through [LAN Rooms](../GUIDE.md#private-lan-rooms).
+2. Choose **Live Studio** in the room. From an open Studio canvas you can
+   also choose **Review in live room…**. Check every label and attribution
+   before you choose **I’m authorized to share · Send offer**. The other
+   device receives a copy even if it declines. Preview votes stay local.
+3. On the other device open **Studio · Review offer**. Inspect the project,
+   SHA-256 digest, attribution and shared-control access. Choose **Decline**
+   or **Approve sharing**. Approval applies only to this room and instance.
+4. Try voting from both devices and changing one vote. Increment a counter.
+   Each device has 50 edits. Choose **Review local copy** or **Review remix**
+   to take a definition into Studio. Save any existing draft before replacing
+   it. Remix requires a separate licensing review. Stop the original session
+   and send a new offer to share the changed version.
+
+One project fits per room. A compact definition can use 2,031 bytes plus
+17 bytes of offer metadata. Larger projects remain usable offline. Editing
+a draft leaves the live definition unchanged. **Stop sharing** invalidates
+queued controls; writes already in progress and copies cannot be recalled.
+Leaving or losing the connection ends live state. A new room needs a new
+offer and approvals; votes and counters start over.
 
 ## Keep or share a project
 

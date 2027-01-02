@@ -19,6 +19,8 @@ You can try a layout and work with its local apps offline. Start with
 2. Choose **Make local copy**. The numbered copy appears under **Local copies**.
    Select its name to return to it after browsing another preset or copy.
    The manager holds up to 16 local copies, including duplicates and imports.
+   Set an optional name at the bottom and choose **Save name**. This label
+   stays in memory for this launch. Clear it to keep just the numbered identity.
 3. In the Creative Studio copy, click **Up** beside Pixel Board to put it
    ahead of Chat. **Up** and **Down** swap neighboring panels, including
    across the boundary between Primary and Secondary.
@@ -124,8 +126,28 @@ choose **Copy selected template**. To review that JSON in another setup,
 choose **Review template from clipboard**, then **Keep current view** or
 **Use for this setup**.
 
-LAN Rooms accepts only a complete, unchanged bundled template. For a custom
-layout, use Workspace Manager instead. Room setup uses only the starting
+This setup clipboard shortcut accepts only a complete, unchanged bundled
+template. A preset determines the starting
 view: Classic and Friends start in Chat, Creative Studio on Pixel Board
 and Developer on Checklist. No local app data or permissions transfer.
 Each room app still needs approval from both participants.
+
+## Use and share a custom room layout
+
+1. Select a [custom Creative Studio copy](screenshots/independence-workspace-copy.png)
+   in `/workspaces`. Move Pixel Board ahead of Chat. Close the panel.
+2. In fresh `/rooms` setup choose **Use Workspace Manager layout**. In a
+   connected room choose **Workspace**. Inspect the selected suggestions
+   and choose **Apply tab layout**. The first supported primary panel opens.
+   All three room tabs remain accessible. **Restore previous layout** undoes
+   one change. Theme, help and widget suggestions stay in the manager.
+3. With a peer using the same build, choose **Share these suggestions**.
+   This sends the displayed Manager selection, which can differ from the
+   room layout. Only the first incoming offer waits for review.
+4. On the other device choose **Workspace · Review**. Decline or choose
+   **Review in Workspace Manager** and **Apply as local copy**. Customize
+   the independent copy, return to `/rooms` and apply or share it separately.
+
+Sharing cannot grant access or start apps. Changing the tab order leaves
+current room approvals intact. A new pairing starts without grants. A
+template carries no local name, positions, live values or Studio project.

@@ -33,7 +33,8 @@ Try the [offline creator tools](GUIDE.md#local-creator-tools-in-independence)
 without a developer toolchain. Use `/appstudio` to edit a poll and try it
 with synthetic participants. Use `/workspaces` to customize a template or
 `/pixels` to draw a sprite. [Review what gets saved and shared](docs/privacy-and-delivery.md)
-before exporting a file. These tools work separately from IRC and LAN chat.
+before exporting a file. In a verified two-device room, [run a poll together](docs/app-studio.md#run-a-project-together)
+or [share a custom tab layout](docs/workspace-manager.md#use-and-share-a-custom-room-layout).
 
 ![Ritz in the offline iarsee Lab with pixel portraits and the channel switchbar](docs/screenshots/ritz-workspace.png)
 

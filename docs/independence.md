@@ -70,6 +70,62 @@ See [roadmap](../PLAN.md) and [existing platform procedure](../PORTING.md).
 
 ## Evidence and handoff · 2027-01-01
 
+### C11–C16 · `473f768` · distribution HOLD
+
+See the [release dashboard and resume notes](independence-dashboard.md)
+and [shared contracts](independence-contracts.md). Continue draft #5 on
+`integration/independence` above `feature/ritz`. The prior pushed `a28df84`
+had 622 local Rust tests. Its Windows candidate's disposable V3 credential
+step passed. Its macOS desktop runner failed to acquire capacity and was
+retried. These results apply to that revision only.
+
+**Windows 11 local:** 309 desktop tests excluding the real credential
+probe, 375 top-level standalone tests and two wall-clock interruption cases
+passed (**686 distinct Rust tests**). The independent guest
+prints a second copy of the Studio test result; count that test once.
+Formatting, strict Clippy, 45 Python checks and generation of three frozen
+notices passed. Two additional Python checks require Unix file modes or
+symlink support. No user credential probe or physical LAN exercise.
+
+The `473f768` Windows executable (SHA-256
+`2628eecf0d1d903340d0049b8c8f7479c62882a4ef6374bdb5952bcdf0d94893`)
+passed the 36-frame private-desktop creator walkthrough in 30.345 seconds
+and the archived SDK passed offline, including the new dashboard. The
+initial archive was assembled during documentation edits; verify the
+repacked copy with its matching basename and checksum. The Linux portable
+core cross-check passed on Windows. It does not exercise Linux desktop UI.
+
+**Separate graphical fixture:** `1e9f2bd` on adapter `4db9486` captured
+34 frames across two sequential synthetic Windows profiles at 125%.
+Alice exported Science Club and an edited workspace. Bob reviewed two
+attributions, opened read-only, independently approved reuse and created
+a new project with Alice's revision as parent. Both workspace app decisions
+were pending at import. The template re-export matched byte for byte
+(`b7fd0d812430154260b0d494420e03877512cf9a6f5644686cf2725c1c0344f6`).
+The adapter substitutes file selections. Keep this fixture off the integration
+branch; the trial covers neither native dialogs nor network transfer.
+
+The [two-process journey](../crates/native/tests/live_studio.rs) exchanges
+custom Creative Studio suggestions and a changed version using pinned TLS.
+App edits still fail without approval. A poll then receives two votes,
+a counter edit and a changed vote. Both replicas observe Park 0, Lake 2,
+counter 3. The guest stops sharing and offers an independently identified
+remix. The host reviews it and increments to 5. A new pairing rejects
+the old workspace binding and app instance. The fixture shares setup cards,
+invitations and synchronization markers through disposable files.
+The [service journey](../experiments/mailbox/service_tests.rs) starts a
+fresh process per operation and checks persistence, wrong-role denials,
+exact duplicate handling, withheld ACK and final removal. Both MLS clients
+and operator keys stay in the test process. Neither test exercises the GUI.
+
+On the Core i7-14650HX Windows host, the optimized
+[reducer benchmark](../crates/studio/examples/live_bench.rs) converged in
+500/500 rounds at 12 controls, 16 lineage entries, 32,768 package bytes
+and 50 edits per actor. Mean startup 26.19 µs per session, local edit
+138.8 ns, catch-up 13.8 µs per pair and view construction 22.97 µs per
+session. This measures local computation. A live offer still has only
+2,031 bytes for compact JSON. No network or rendering timing is inferred.
+
 ### C7–C10 follow-up · `e2ce104` · distribution HOLD
 
 Three independent desktop reviews of `41673b3` led to `801c941` (Studio

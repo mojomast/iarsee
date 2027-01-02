@@ -5,6 +5,12 @@ The test harness uses real MLS messages and disposable identities. There is
 no end-user CLI client yet. Supply your own credential manager to launch the
 commands below and connect their private pipes.
 
+Build from the repository root with `cargo build --locked --offline -j1
+--manifest-path experiments/mailbox/Cargo.toml`. The executable lives in
+the experiment's `target/debug` directory unless you override Cargo's target.
+For a disposable demonstration run `cargo test --locked --offline -j1
+--manifest-path experiments/mailbox/Cargo.toml service_tests::delivery_across_one_shot_service_restarts`.
+
 ## Prepare the route
 
 1. Choose a private `DIRECTORY` outside the repository. Independently verify
@@ -42,3 +48,21 @@ one request and exits. Start a fresh process for each step or retry.
 `mailbox health DIRECTORY` reports only the pending count and total wire
 bytes. It applies expiry using the system clock, even after downtime. Items
 expire after 300 seconds. An empty queue alone cannot confirm delivery.
+
+## Limits and recovery
+
+Each route holds up to four envelopes, 8 KiB per envelope and 16 KiB total.
+The process exits after replying or timing out. Close the input pipe after
+provisioning and bound process lifetime in the supervisor. Use a separate
+directory and keys for each direction. The operator can see public device
+identities, message IDs, timing and sizes. Clients remain responsible for
+sealing messages and verifying the sender. The queue checks framing and
+size; it cannot determine whether a client sent valid MLS ciphertext.
+
+Preserve the two databases, journals and their respective keys together
+after an interrupted write. An incomplete initialization blocks reuse.
+Never run `init` over existing data. Recovery requires opening the same
+authenticated files. Restoring an older valid pair may evade detection,
+and clock changes can affect expiry. There is no supported migration or
+rollback procedure. The service test retains client providers and private
+KeyPackage state in the parent. Desktop delivery stays separate.

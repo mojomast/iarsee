@@ -105,9 +105,9 @@ The legacy trusted-host rooms cannot pass the creator-offline test.
 - **0.2 creator preview:** [App Studio](docs/app-studio.md) and
   [Workspace Manager](docs/workspace-manager.md) support local editing,
   consent review, synthetic simulation, and portable definitions. Complete
-  keyboard-only operation and multi-platform storage testing. Before live
-  poll sharing, bind reviewed versions to both participants' grants and
-  demonstrate revocation, restart and convergence.
+   keyboard-only operation and multi-platform storage testing. Two-device
+   live polls and counters now bind both decisions to the room and exact
+   version. Next, recover values after independent restart and reapproval.
 - **0.6:** extend the graphical tools with the SDK starter workflow.
   The source checkout's offline CLI can compare two validated
   projects. Review source and licenses before remixing;

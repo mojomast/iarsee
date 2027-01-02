@@ -15,8 +15,10 @@ message or receive only. Ordinary live chat still ends on exit.
 Create and simulate a poll in [App Studio](docs/app-studio.md), customize
 a [workspace](docs/workspace-manager.md) or draw a sprite. Each tool
 can exchange unencrypted JSON files. A saved device can keep one encrypted
-project and one template through an explicit save and review. No automatic
-restore, app approvals or live poll sharing are included.
+project and one template through an explicit save and review. Two matching
+clients can offer a compact Studio poll or counter in a verified room and
+exchange custom tab layouts. Each new session requires fresh approval.
+Shared values end with the connection.
 
 The Tailcat preview includes resumable transfers and paired definitions.
 The three-person MLS and asynchronous mailbox experiments remain isolated

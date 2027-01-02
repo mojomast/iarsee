@@ -74,10 +74,19 @@ An app contains a declarative project and its source claims. The editor
 cannot authenticate authorship or licensing. Opening a project for review
 does not execute received code or give it access to conversations.
 
+Live Studio sends the definition and attribution when you send the offer.
+Approval enables a new shared set of polls and counters, scoped to the
+authenticated room, package digest and instance. Disconnection clears
+live state. A workspace offer sends selected suggestions only. The peer
+can retain either definition. Use matching builds: an older client may
+close the connection on receiving an unfamiliar operation.
+
 The [group fixture](../experiments/mls/README.md) and [mailbox
 fixture](../experiments/mailbox/README.md) are separate experiments.
 They rely on supplied trust and test state. The mailbox can recover an
 authenticated staged record, but a crash before staging can still require
-a new session. No running mailbox service, production group chat or
-unattended delivery is available. See the [verification ledger](independence.md)
+a new session. The [experimental listener](../experiments/mailbox/service.md)
+accepts one authenticated loopback operation at a time. Its operator sees
+route identities, timing, IDs and sizes. The desktop has no mailbox
+connection, production group chat or unattended delivery. See the [verification ledger](independence.md)
 for current evidence and untested conditions.

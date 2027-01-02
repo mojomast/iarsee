@@ -232,8 +232,9 @@ To use a suggestion, copy the JSON and choose **Review template from
 clipboard** in your own setup. Check the proposed starting view. Choose
 **Keep current view** to go back unchanged or **Use for this setup** to
 select it once. Esc cancels the entire setup and clears the entered details.
-LAN rooms accept only the four built-in templates, up
-to 8 KiB. The desktop uses only the starting view. Your theme, saved layout
+The setup clipboard accepts only the four built-in templates, up
+to 8 KiB. For a custom layout, [select it in Workspace Manager](docs/workspace-manager.md#use-and-share-a-custom-room-layout)
+and use **Apply tab layout**. Your theme, saved layout
 and window positions stay local. Pairing, fingerprint verification and each
 app approval are separate steps. Reconnect always starts in Classic.
 
@@ -256,10 +257,11 @@ function key in `/keys`. No developer tools or network are required.
 
 - [App Studio](docs/app-studio.md) (`/appstudio`): edit and simulate a poll,
   inspect the JSON and review a received `.iarsee-app`. `/studio` still opens
-  Script Studio. A reviewed project runs only with synthetic participants.
+   Script Studio. Use [Live Studio](docs/app-studio.md#run-a-project-together)
+   to offer a compact definition in a verified room.
 - [Workspace Manager](docs/workspace-manager.md) (`/workspaces`): customize
   a preset, enable local tools and exchange `.iarsee-workspace` templates.
-  The desktop theme and your LAN room stay separate.
+   Share a layout in a LAN room while keeping your desktop theme local.
 - [Sprite Editor](docs/workspace-manager.md#draw-a-separate-sprite)
   (`/pixels`): draw on a local canvas and exchange `.iarsee-sprite` files.
 
