@@ -1,65 +1,11 @@
 //! One independent recovery copy in the existing encrypted Studio slot.
 //! No device credentials, invitations, grants, phase or runnable content.
 use super::*;
-use iarsee_studio::{
-    View,
-    live::{Edit, Live},
-};
+pub(crate) use iarsee_native::studio::History;
+use iarsee_studio::live::Edit;
+#[cfg(test)]
+use iarsee_studio::live::Live;
 use sha2::{Digest, Sha256};
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct History {
-    pub local_pin: [u8; 32],
-    pub peer_pin: [u8; 32],
-    pub room: [u8; 32],
-    pub instance: [u8; 16],
-    pub digest: [u8; 32],
-    pub project: Project,
-    pub local_actor: usize,
-    pub edits: [Vec<Edit>; 2],
-}
-
-impl History {
-    /// Rebuild only to validate and display. Never return a writable session.
-    pub(crate) fn review(&self, owner: [u8; 32]) -> Result<View, String> {
-        if self.local_pin != owner
-            || self.local_pin == self.peer_pin
-            || [owner, self.peer_pin, self.room].contains(&[0; 32])
-            || self.instance == [0; 16]
-            || self.local_actor > 1
-            || self.edits.iter().any(|edits| edits.len() > 50)
-        {
-            return Err(INVALID_INPUT.into());
-        }
-        let package =
-            Zeroizing::new(iarsee_studio::export(&self.project).map_err(|_| INVALID_INPUT)?);
-        let digest: [u8; 32] = Sha256::digest(&*package).into();
-        if self.digest != digest
-            || serde_json::to_vec(&self.project)
-                .map_err(|_| INVALID_INPUT)?
-                .len()
-                > 2048 - 17
-        {
-            return Err(INVALID_INPUT.into());
-        }
-        let mut live = Live::new(&self.project).map_err(|_| INVALID_INPUT)?;
-        for (actor, edits) in self.edits.iter().enumerate() {
-            for (i, edit) in edits.iter().enumerate() {
-                live.apply(actor, i as u64 + 1, edit.clone())
-                    .map_err(|_| INVALID_INPUT)?;
-            }
-        }
-        Ok(live.view())
-    }
-
-    pub(crate) fn binding(&self) -> iarsee_native::SessionBinding {
-        iarsee_native::SessionBinding {
-            room: self.room,
-            local_pin: self.local_pin,
-            peer_pin: self.peer_pin,
-        }
-    }
-}
 
 #[derive(Default, Debug, PartialEq, Eq)]
 pub(super) struct Record {
@@ -116,7 +62,7 @@ impl Slot {
         if self.kind != Kind::Studio {
             return Err(INVALID_INPUT.into());
         }
-        h.review(*owner)?;
+        h.review(*owner).map_err(|_| INVALID_INPUT)?;
         let project = Zeroizing::new(iarsee_studio::export(&h.project).map_err(|_| INVALID_INPUT)?);
         let mut bytes = Zeroizing::new(Vec::with_capacity(definition.len() + project.len() + 512));
         bytes.extend_from_slice(self.header);
@@ -275,6 +221,47 @@ mod tests {
                 ],
             ],
         }
+    }
+
+    #[tokio::test]
+    async fn only_the_restored_device_can_stage_the_reopened_encrypted_history() {
+        use iarsee_native::Service;
+        let rt = tokio::runtime::Handle::current();
+        let original = Service::new(&rt);
+        let owner = original.device_pin().unwrap();
+        let credentials = original.save_device().unwrap();
+        let peer = Service::new(&rt);
+        let h = History {
+            local_pin: owner,
+            peer_pin: peer.device_pin().unwrap(),
+            ..interrupted()
+        };
+        let dir = TestDirectory::new();
+        let vault = FakeVault::default();
+        let slot = Slot::new(&dir.profile().directory, Kind::Studio).unwrap();
+        slot.transaction(&vault, owner, WriteHistory(0, None, Some(h)))
+            .unwrap();
+        drop(slot);
+        drop(original);
+        let slot = Slot::new(&dir.profile().directory, Kind::Studio).unwrap();
+        let mut restored = Service::new(&rt);
+        let (revision, review) = slot.transaction(&vault, owner, ReadHistory).unwrap();
+        let reviewed = review.history.unwrap();
+        assert!(
+            restored
+                .stage_studio_history(&reviewed, reviewed.clone())
+                .is_err()
+        );
+        restored.restore_device(&credentials).unwrap();
+        let (again, current) = slot.transaction(&vault, owner, ReadHistory).unwrap();
+        assert_eq!(again, revision);
+        restored
+            .stage_studio_history(&reviewed, current.history.unwrap())
+            .unwrap();
+        assert_eq!(restored.studio_history(), Some(reviewed));
+        restored.review_retry_card(&peer.card().unwrap()).unwrap();
+        assert!(restored.session_binding().is_none());
+        assert!(restored.poll().is_none());
     }
 
     #[test]
