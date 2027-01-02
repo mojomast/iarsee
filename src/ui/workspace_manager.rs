@@ -59,11 +59,20 @@ enum Selection {
 
 struct Local {
     source: &'static str,
+    display_name: Option<String>,
     original: Template,
     launcher: Launcher,
 }
 
+const NAME_BYTES: usize = 48;
 type Feedback = Result<&'static str, &'static str>;
+
+fn check_name(text: &str) -> Result<(), &'static str> {
+    if text.len() > NAME_BYTES || text.contains(crate::plugins::unsafe_display_char) {
+        return Err("Use one line of plain text, up to 48 UTF-8 bytes.");
+    }
+    Ok(())
+}
 
 pub(super) struct Manager {
     generation: Arc<()>,
@@ -71,6 +80,8 @@ pub(super) struct Manager {
     selected: Selection,
     pending: Option<Template>,
     feedback: Feedback,
+    name_input: Option<Entity<InputState>>,
+    name_feedback: Feedback,
 }
 
 impl Manager {
@@ -81,6 +92,8 @@ impl Manager {
             selected: Selection::Preset(BundledTemplate::Classic),
             pending: None,
             feedback: Ok(""),
+            name_input: None,
+            name_feedback: Ok(""),
         }
     }
 
@@ -91,6 +104,9 @@ impl Manager {
 
     pub(super) fn invalidate(&mut self) {
         self.generation = Arc::new(());
+        // A new field also discards selection, undo history and queued input.
+        self.name_input = None;
+        self.name_feedback = Ok("");
     }
 
     fn accepts(&self, generation: &Arc<()>, overlay: Option<Overlay>, blocked: bool) -> bool {
@@ -104,9 +120,31 @@ impl Manager {
         self.invalidate();
     }
 
-    // Copy names are always a fixed label and a slot number, even after repeated duplication.
-    fn name(&self, index: usize) -> String {
+    fn identity(&self, index: usize) -> String {
         format!("{} #{}", self.copies[index].source, index + 1)
+    }
+
+    fn rename(&mut self, text: &str) -> Feedback {
+        if self.reviewing() {
+            return Err("Finish reviewing the template first.");
+        }
+        let local = self.local_mut()?;
+        check_name(text)?;
+        let name = text.trim();
+        local.display_name = (!name.is_empty()).then(|| name.to_owned());
+        self.invalidate();
+        Ok(if name.is_empty() {
+            "Default name restored."
+        } else {
+            "Name saved for this session."
+        })
+    }
+
+    fn submit_name(&mut self, cx: &Context<Iarsee>) {
+        if let Some(input) = &self.name_input {
+            let value = input.read(cx).value();
+            self.name_feedback = self.rename(&value);
+        }
     }
 
     pub(super) fn selected_launcher(&self) -> Option<&Launcher> {
@@ -142,6 +180,7 @@ impl Manager {
         }
         self.copies.push(Local {
             source,
+            display_name: None,
             original: launcher.manifest().template(),
             launcher,
         });
@@ -336,6 +375,12 @@ impl Iarsee {
             }))
     }
 
+    // Keep the numbered identity outside the potentially truncated user text.
+    fn workspace_label(&self, index: usize) -> Option<Div> {
+        let name = self.workspace_manager.copies[index].display_name.as_ref()?;
+        Some(div().max_w(px(150.)).truncate().child(format!(" · {name}")))
+    }
+
     fn workspace_picker(&self, cx: &Context<Self>) -> Div {
         let manager = &self.workspace_manager;
         let t = &self.ws.theme;
@@ -374,10 +419,11 @@ impl Iarsee {
                         self.workspace_button(
                             cx,
                             ("workspace-local", i),
-                            manager.name(i),
+                            manager.identity(i),
                             manager.selected == choice,
                             select(choice),
                         )
+                        .children(self.workspace_label(i))
                     })),
             );
         }
@@ -525,17 +571,18 @@ impl Iarsee {
         decisions
     }
 
+    fn workspace_option(&self, button: Stateful<Div>) -> Stateful<Div> {
+        let accent = self.ws.theme.accent;
+        button
+            .min_h(px(32.))
+            .text_size(px(13.))
+            .tab_index(0)
+            .tab_stop(true)
+            .focus(move |s| s.border_color(rgb(accent)))
+    }
+
     fn workspace_options(&self, shared: &SharedSuggestions, cx: &Context<Self>) -> Div {
         let t = &self.ws.theme;
-        let accent = t.accent;
-        let option = |button: Stateful<Div>| {
-            button
-                .min_h(px(32.))
-                .text_size(px(13.))
-                .tab_index(0)
-                .tab_stop(true)
-                .focus(move |s| s.border_color(rgb(accent)))
-        };
         let mut section = col()
             .flex_none()
             .gap_2()
@@ -556,7 +603,7 @@ impl Iarsee {
                 "Add"
             };
             let name = panel_name(help_panel(topic));
-            help = help.child(option(self.workspace_button(
+            help = help.child(self.workspace_option(self.workspace_button(
                 cx,
                 ("workspace-help", i),
                 format!("{action} {name} help"),
@@ -583,7 +630,7 @@ impl Iarsee {
                 "Add"
             };
             let name = panel_name(panel);
-            requests = requests.child(option(self.workspace_button(
+            requests = requests.child(self.workspace_option(self.workspace_button(
                 cx,
                 ("workspace-request", i),
                 format!("{action} {name} request"),
@@ -598,19 +645,101 @@ impl Iarsee {
         section.child(requests)
     }
 
+    fn workspace_name_field(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<InputState> {
+        let manager = &mut self.workspace_manager;
+        if let Some(field) = &manager.name_input {
+            return field.clone();
+        }
+        let mut previous = manager.copies[index]
+            .display_name
+            .clone()
+            .unwrap_or_default();
+        let field = cx.new(|cx| InputState::new(window, cx).placeholder("Optional name"));
+        if !previous.is_empty() {
+            field.update(cx, |s, cx| s.set_value(previous.clone(), window, cx));
+        }
+        let generation = manager.generation();
+        cx.subscribe_in(&field, window, move |this, field, event, window, cx| {
+            match event {
+                InputEvent::Blur if this.focused_field == Some(field.entity_id()) => {
+                    this.focused_field = None;
+                }
+                _ if !this.workspace_action_current(&generation) => return,
+                InputEvent::Focus => this.focused_field = Some(field.entity_id()),
+                InputEvent::PressEnter { .. } => {
+                    window.focus(&this.panel_focus, cx);
+                    this.workspace_manager.submit_name(cx);
+                }
+                InputEvent::Change => {
+                    let value = field.read(cx).value();
+                    if let Err(error) = check_name(&value) {
+                        // Drop the rejected paste from the field's undo history, too.
+                        field.update(cx, |s, cx| {
+                            *s = InputState::new(window, cx).placeholder("Optional name");
+                            s.set_value(previous.clone(), window, cx);
+                            s.focus(window, cx);
+                        });
+                        this.workspace_manager.name_feedback = Err(error);
+                    } else if previous != value[..] {
+                        previous = value.to_string();
+                        this.workspace_manager.name_feedback = Ok("");
+                    }
+                }
+                _ => return,
+            }
+            cx.notify();
+        })
+        .detach();
+        manager.name_input = Some(field.clone());
+        field
+    }
+
+    fn workspace_feedback(&self, feedback: Feedback) -> Option<Div> {
+        match feedback {
+            Ok("") => None,
+            Ok(text) => Some(tag(text, self.ws.theme.secondary)),
+            Err(text) => Some(tag(text, self.ws.theme.warning)),
+        }
+    }
+
+    fn workspace_name_editor(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let field = self.workspace_name_field(index, window, cx);
+        let manager = &self.workspace_manager;
+        let t = &self.ws.theme;
+        let save = self.workspace_button(cx, "workspace-rename", "Save name", false, |m, cx| {
+            m.submit_name(cx);
+            Ok("")
+        });
+        col().flex_none().gap_2()
+            .child(tag(format!("LOCAL NAME · {}", manager.identity(index)), t.accent))
+            .child(self.panel_note(format!("This session only · Never exported · Up to {NAME_BYTES} UTF-8 bytes. Save a blank name to restore the default.")))
+            .child(row().gap_2()
+                .child(self.panel_input(&field).flex_1().min_w_0())
+                .child(self.workspace_option(save)))
+            .children(self.workspace_feedback(manager.name_feedback))
+    }
+
     pub(super) fn workspace_manager_panel(
         &mut self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let t = &self.ws.theme;
         let manager = &self.workspace_manager;
-        let mut panel = col().flex_none().gap_2();
-        match manager.feedback {
-            Ok("") => {}
-            Ok(text) => panel = panel.child(tag(text, t.secondary)),
-            Err(text) => panel = panel.child(tag(text, t.warning)),
-        }
+        let mut panel = col()
+            .flex_none()
+            .gap_2()
+            .children(self.workspace_feedback(manager.feedback));
         if let Some(template) = &manager.pending {
             return panel
                 .child(tag("REVIEW WORKSPACE TEMPLATE", t.accent))
@@ -638,10 +767,16 @@ impl Iarsee {
             Selection::Local(i) => {
                 let local = &manager.copies[i];
                 let revision = local.launcher.manifest().revision().get();
-                panel = panel.child(tag(
-                    format!("{} · Revision {revision}", manager.name(i)),
-                    t.accent,
-                ));
+                panel = panel.child(
+                    row()
+                        .text_size(px(11.))
+                        .text_color(rgb(t.accent))
+                        .child(tag(
+                            format!("{} · Revision {revision}", manager.identity(i)),
+                            t.accent,
+                        ))
+                        .children(self.workspace_label(i)),
+                );
                 actions = actions.child(self.workspace_button(
                     cx,
                     "workspace-duplicate",
@@ -675,7 +810,7 @@ impl Iarsee {
         if manager.selected_launcher().is_some() {
             panel = panel.child(self.workspace_options(template.shared(), cx));
         }
-        panel.child(tag("TEMPLATE JSON", t.muted))
+        panel = panel.child(tag("TEMPLATE JSON", t.muted))
             .child(self.panel_note("Only suggestions and permission requests are exported. Clipboard history may keep a copy."))
             .child(row().gap_2().flex_wrap()
                 .child(self.workspace_button(cx, "workspace-export", "Copy JSON to clipboard", false, |m, cx| {
@@ -685,7 +820,11 @@ impl Iarsee {
                 .child(self.workspace_button(cx, "workspace-import", "Review JSON from clipboard", false, |m, cx| {
                     let text = cx.read_from_clipboard().and_then(|item| item.text());
                     m.review_json(text.as_deref().unwrap_or_default().as_bytes())
-                })))
+                })));
+        if let Selection::Local(index) = manager.selected {
+            panel = panel.child(self.workspace_name_editor(index, window, cx));
+        }
+        panel
     }
 }
 
@@ -706,6 +845,69 @@ mod tests {
             .entries()
             .filter_map(|entry| entry.review)
             .collect()
+    }
+
+    #[test]
+    fn local_names_are_bounded_clearable_and_rejected_during_review() {
+        let mut manager = Manager::new();
+        assert!(manager.rename("Preset").is_err());
+        manager.copy_selected().unwrap();
+        let name = "文".repeat(super::NAME_BYTES / 3);
+        manager.rename(&name).unwrap();
+        let generation = manager.generation();
+        assert!(manager.rename(&format!("{name}x")).is_err());
+        for invalid in [
+            "two\nlines",
+            "\tleading",
+            "bidi\u{202e}",
+            "line\u{2028}break",
+        ] {
+            assert!(manager.rename(invalid).is_err());
+        }
+        assert!(manager.accepts(&generation, Some(Overlay::Workspaces), false));
+        manager.review_file(manager.selected_template());
+        assert!(manager.rename("Other").is_err());
+        manager.decline_import().unwrap();
+        assert_eq!(manager.copies[0].display_name.as_ref(), Some(&name));
+        manager.rename("   ").unwrap();
+        assert_eq!(manager.copies[0].display_name, None);
+    }
+
+    #[test]
+    fn local_names_leave_identity_reviews_and_exports_unchanged() {
+        let mut manager = Manager::new();
+        manager.select(Selection::Preset(BundledTemplate::Friends));
+        manager.copy_selected().unwrap();
+        manager
+            .decide(Application::Checklist, AppReview::Enabled)
+            .unwrap();
+        let generation = manager.generation();
+        let launcher = manager.selected_launcher().unwrap();
+        let id = launcher.manifest().id();
+        let revision = launcher.manifest().revision();
+        let exported = manager.export().unwrap();
+        manager.rename("  Weekends  ").unwrap();
+        assert!(!manager.accepts(&generation, Some(Overlay::Workspaces), false));
+        assert_eq!(manager.identity(0), "Friends #1");
+        assert_eq!(manager.copies[0].display_name.as_deref(), Some("Weekends"));
+        assert_eq!(manager.export().unwrap(), exported);
+        assert_eq!(reviews(&manager), [AppReview::Enabled]);
+        let launcher = manager.selected_launcher().unwrap();
+        assert_eq!(launcher.manifest().id(), id);
+        assert_eq!(launcher.manifest().revision(), revision);
+
+        manager.copy_selected().unwrap();
+        assert_eq!(manager.copies[1].display_name, None);
+        manager.rename("Weekends").unwrap();
+        assert_eq!(manager.identity(1), "Friends #2");
+        manager.review_json(exported.as_bytes()).unwrap();
+        manager.apply_import().unwrap();
+        assert_eq!(manager.identity(2), "Imported #3");
+        assert_eq!(manager.copies[2].display_name, None);
+        manager.select(Selection::Local(0));
+        manager.rename("").unwrap();
+        assert_eq!(manager.copies[1].display_name.as_deref(), Some("Weekends"));
+        assert_eq!(manager.selected_launcher().unwrap().manifest().id(), id);
     }
 
     #[test]
