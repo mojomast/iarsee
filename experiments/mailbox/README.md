@@ -138,6 +138,44 @@ result was discarded, the new client checks for the original receipt and
 an empty queue without sending another ACK. An empty queue alone could
 also mean expiry. Neither restart receives a private MLS publication key.
 
+### Persistent directed endpoints
+
+`irc_mailbox::persistent::Endpoint` is a separate experimental API. Use a
+serialized worker, an exclusive private directory and distinct random keys
+for identity and state. Keep the expected revision independently. Never take
+it from a restored database or lower it to reopen one. Changes can commit
+before the process reports success. If the host cannot reconcile the exact
+revision, stop and preserve the profile.
+
+1. Create each endpoint once. Compare its public TLS card, MLS identity and
+   signing key independently with the other party. Give the reviewed public
+   pairs to `registration` and the [operator](service.md#embedded-operator).
+   Compare the service card separately before confirming `Endpoint::review`.
+2. Publish the recipient's public KeyPackage. Keep the private bundle in its
+   encrypted profile. The sender seals once and can reopen and retry the
+   identical ciphertext with fresh invitations. Queue storage is pending.
+3. The recipient reserves the exact head before opening it. A successful
+   protected replacement stores the accepted text and full receipt together.
+   `prepare_ack` checks the observed head against the latest receipt. Sending
+   the ACK takes another invitation. Loss of its result requires a new peek.
+4. Independently verify the delivery ID, envelope digest and route before
+   confirming a transition. `Retire` discards the sender's retry. `Rotate`
+   preserves the recipient receipt and publishes a fresh package. `Replace`
+   abandons an interrupted opening without reusing its package or producing
+   a receipt. This cannot recover the interrupted plaintext. Coordinate a
+   fresh delivery with a higher ID. Never substitute queue disappearance for
+   confirmation from the other party.
+5. Review an oldest prefix before removing local receipts. The newest
+   receipt and replay floor survive. At most four receipts and 256 retired
+   sender package references are supported. No automatic archival or secure
+   erasure is provided.
+
+`tests/process_delivery.rs` runs sequential endpoint processes on loopback.
+Each endpoint generates its own private material. The parent controls storage
+keys, expected revisions and the service; the reverse route uses fresh
+profiles. This scenario discards the ACK result after processing. It does
+not test a power failure, independent revision custody or physical devices.
+
 ### Native client library
 
 `irc_mailbox::client::Client::new` borrows a local TLS device and a separately
