@@ -47,6 +47,11 @@ advance an integration gate. Each worker owns its listed paths only.
 | C3 delivery | `8541c9b`, `team-tls-replay`, `crates/delivery` dev dependencies, tests and README | direct TLS + encrypted queues → lost receipt across restart | VERIFIED `b5e1a89` (worker `acd75d4`), 25 tests | distinct stores, fresh invitation and no duplicate |
 | C3 queue | `b5e1a89`, `team-queue`, `crates/delivery` API, tests and README | reviewed front item → committed intent before write | VERIFIED `e7e2fe0` (worker `9d6ea15`), 29 tests | reject stale revisions and mismatched attempts |
 | C3 desktop | `8541c9b`, coordinator, `src/ui/rooms*`, native retry budget, tests, documentation and `target/team-pair` | reconnect API → explicit host and guest flows, previous chat read-only | VERIFIED `46735fb`, `4f07ba6`, fixture `6e32817` | preserve drafts on cancellation; never resend or regrant |
+| C4 storage | `f2133b9`, `team-outbox-vault`, `src/peers/identity*` | encrypted checkpoint → one leased outbox per saved profile | VERIFIED `a351805` (worker `b1cc924`), four simulated-vault tests | fail closed on key, binding or revision changes |
+| C4 exchange | `f2133b9`, `team-text-link`, `crates/native` source and standalone manifests | pinned TLS + protected queue → one reviewed text per direction | VERIFIED `755bdb2` (worker `979dd6a`), five exchange tests | commit before write and receipt, cancellation, no replay of other frames |
+| C4 restart | `f2133b9`, `team-restart-qa`, `crates/native/tests/exchange.rs` | exchange API → two restored devices and encrypted stores | VERIFIED `601736d` (worker `da323ce`), six integration tests | test receipt loss, receive-only and mismatched bindings |
+| C4 desktop | `f2133b9`, coordinator, `src/ui/rooms*`, IRC guards, root lock, docs and isolated `target/team-pair` | saved devices and live verified session → explicit creation, offline queue and reviewed exchange | VERIFIED on loopback `0fc30f8`, `77db4b1`, fixture `392bfdf` | no automatic traffic, display pending and received text separately |
+| C4 review | `0fc30f8` code, two read-only reviewers, Rooms UI and docs | verify cancellation, retention, keyboard review and current product claims | COMPLETE | retain uncertain writes, serialize cancelled vault work, clarify restart scope |
 
 Checkpoint order: **A** two encrypted headless clients, **B** two LAN
 desktops, **C** protected restart and catch-up, **D** group without
@@ -59,9 +64,10 @@ See [roadmap](../PLAN.md) and [existing platform procedure](../PORTING.md).
 **HOLD.** A passed on Windows loopback. B requires two physical desktops
 with external connectivity independently blocked. C supports manual device
 restore, manual reconnect while both clients remain open, one explicit
-local draft and a separate chat copy via the
-[checkpoint library](../crates/delivery/README.md). Unsaved text, the live
-outbox and app grants still end at exit. A restored valid old database
+local draft, a separate chat copy and a manually provisioned
+[protected text outbox](../GUIDE.md#queue-text-for-delivery-after-restart).
+Only explicitly queued text participates in restart delivery. Live chat,
+unqueued text and app grants still end at exit. A restored valid old database
 cannot be detected reliably; keep live ratchet state out of this store.
 D uses in-memory providers and a trusted test sequencer. E covers two
 live clients and separate synthetic three-way convergence. F has no
@@ -141,7 +147,7 @@ and macOS results. No signed Independence installer or public release.
   a simulated vault. See [real-device checks](../DEVELOPMENT.md#lan-room-recovery-checks).
 - `45f73c9683efe5890081952f45b6384991287362` (desktop `20f09c4`):
   182 desktop tests passed again after the accessibility fix. Unsigned
-  `target/iarsee-windows-dev.zip`, 139 files, 29,574,080 bytes, SHA-256
+  `target/iarsee-45f73c9.zip`, 139 files, 29,574,080 bytes, SHA-256
   `55309a7985cee91900ffc3105e5fda040c8d29c0e6ce345b51ea35fe25330b39`.
   Extracted `target/Independence-55309A79/iarsee-windows-dev/iarsee.exe`,
   SHA-256 `53695afc9ef4f0ee34c0fa4b70b8b2d5a348d3cabea1cb07c4f6e4df8b023a12`.
@@ -176,7 +182,7 @@ and macOS results. No signed Independence installer or public release.
   another write. The sender checks the reviewed revision, sequence and
   attempt against one authenticated snapshot. A first submission checks
   the revision again on commit. Preparation does not reserve a message or
-  make a network write atomic. Desktop chat still lacks durable delivery.
+  make a network write atomic. This test predates desktop outbox support.
 - `14f5ecbed401284dc2c45a6f6eb880d38fc02d6b` adds two opt-in wall-clock
   tests. All 24 native tests passed with `--include-ignored`, bringing
   distinct standalone coverage to 111. On Windows loopback a missing
@@ -186,13 +192,60 @@ and macOS results. No signed Independence installer or public release.
   acknowledgement and 15.33 ms concurrent pixel convergence. These
   measurements exclude human pairing and physical network conditions.
 - Windows development ZIP at `14f5ecb` (desktop code `4f07ba6`):
-  `target/iarsee-windows-dev.zip`, 139 files, 29,613,625 bytes, SHA-256
+  `target/iarsee-14f5ecb.zip`, 139 files, 29,613,625 bytes, SHA-256
   `8a2731e8da83da74e7c1737e605e135c0c66cad37063f2559e5d0f6249e0e36b`.
   Extracted `target/Independence-8A2731E8/iarsee-windows-dev/iarsee.exe`,
   SHA-256 `c61ec3f2c4b6260f4536ac871cd6e5783d052187a66a0164db6caed8f8baf5de`.
   Archive and eight workers passed verification, including plugin signing,
   tamper rejection and update. Caption hit tests and 840 × 560 dialog
   scrolling passed. The desktop binary is unsigned. Use matching builds.
+- `77db4b1622847d553c38e2cb8f7b73b340403a74`: 190 desktop tests, 120
+  standard standalone tests across nine manifests and two additional
+  wall-clock native tests passed on Windows. Formatting, locked offline
+  Clippy with warnings denied, and frozen dependency notices passed.
+  The [exchange tests](../crates/native/tests/exchange.rs) restore two
+  services and encrypted databases. They cover receive-only, swapped
+  roles, explicit retry, duplicate and conflicting replay, wrong pins or
+  outbox ID, ordinary room isolation and cancellation while listening.
+  The desktop retains an uncertain local write with its original sequence,
+  attempt ID and exact text for manual retry. Closing discards the view;
+  a blocking write can still finish. A separate empty lock file survives
+  normal deletion. A missing key or inconsistent database blocks reuse.
+- `392bfdf56dff92f9e259a90e6e692eee099973c3` on the isolated fixture
+  branch passed all four Windows loopback scenarios below against `77db4b1`.
+  The outbox runs exited and relaunched both clients using disposable
+  profiles. A synthetic save-result loss left the original text available;
+  retry produced one pending item. After restart, the receive-only guest
+  committed one incoming item, withheld its own reply and dropped the
+  receipt. The host showed delivery unconfirmed. A fresh exchange reported
+  the duplicate and delivered the reply. Both clients read exactly one
+  incoming message and confirmed local deletion. See `host-box-retry-save.png`,
+  `host-box-interrupted.png` and `guest-box-received.png` in `target/team-pair`.
+  The other two runs verified fresh reconnect, draft and receipt isolation,
+  Pixel Board consent and drawing, plus independent offline copy recovery.
+
+### Reproducing paired desktop checks
+
+Use only the local `independence/paired-desktops` worktree in
+`target/team-pair`, with the **debug** build. This branch deliberately
+substitutes private child-process pipes for clipboard operations and an
+in-memory test vault for OS credentials. Use synthetic profiles and text
+only. Never package the fixture. From that worktree, build with
+`cargo build --locked --offline -j 1` and run `python -B pair_smoke.py`
+once for each set of environment variables:
+
+| Scenario | `PAIR_OUTBOX` | `PAIR_LOST_ACK` | `PAIR_INTERRUPT` |
+| --- | --- | --- | --- |
+| Live chat, drawing and offline copies | 0 | 0 | 0 |
+| Interrupted live chat and fresh reconnect | 0 | 0 | 1 |
+| Queue, restart both clients and exchange | 1 | 0 | 0 |
+| Lose local save result, then drop peer receipt after commit | 1 | 1 | 0 |
+
+The parent keeps synthetic vault entries in memory across child exits.
+The encrypted outboxes and lock markers persist in the disposable
+profiles across restarts. The fixture addresses its own Windows processes and binds
+`127.0.0.1`. It cannot establish physical LAN reachability, human review,
+OS prompt handling, machine restart recovery or backup rollback detection.
 
 ## Follow-up decisions
 
@@ -203,9 +256,13 @@ and macOS results. No signed Independence installer or public release.
 - Use [existing-only SQLite opens](https://docs.rs/rusqlite/0.37.0/rusqlite/struct.OpenFlags.html)
   on published state. Keep UI cancellation separate from writes already
   running in [blocking tasks](https://docs.rs/tokio/latest/tokio/task/fn.spawn_blocking.html).
-- Next: agree a persistent conversation ID independently of invitations,
-  persist text before transmission and authenticated acceptance before
-  acknowledgement, then test explicit catch-up after process restart.
-  Retry text using its own sequences. Never replay the room event stream:
-  it also carries app permissions and Leave. A fresh session requires new
-  app approvals. Include timeout, changed pins and stale completion tests.
+- C4 assigns an independent random ID during live pairing. The setup code
+  includes the live session digest and both device fingerprints. The users
+  must compare the ID and fingerprints before creating their local stores.
+  Exchange uses its own version marker, sequences and receipts within a
+  fresh pinned TLS connection. Never replay the room event stream: it also
+  carries app permissions and Leave. A fresh session requires new grants.
+- Next: run the [operator walkthrough](../DEVELOPMENT.md) on two physical
+  machines using disposable OS accounts. Check real vault cancellation,
+  interrupted deletion, conflicting processes, interrupted receipt and
+  restore after power loss. Keep distribution on hold pending those results.
