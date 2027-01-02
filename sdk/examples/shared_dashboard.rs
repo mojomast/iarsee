@@ -346,3 +346,123 @@ fn public_completion_counts_survive_replay_without_private_tasks() -> Result<(),
     assert_eq!(run(0)?, run(7)?);
     Ok(())
 }
+
+// C24.18: the task widget is a separate destination from the poll dashboard.
+#[test]
+fn reviewed_task_widget_replaces_totals_only_after_authorized_delivery() -> Result<(), Error> {
+    use iarsee_sdk::{
+        shared::checklist::{Checklist, Item},
+        transfer::{Direction, Payload, Quota, Request, Review, Source, TASK_WIDGET},
+    };
+
+    fn run(include_private: bool) -> Result<[(u8, u8); 2], Error> {
+        let endpoint = |package: &'static str, instance: u8, actor: u8| Grant {
+            participant: Participant {
+                scope: Scope {
+                    room: SCOPE.room,
+                    instance: [instance; 32],
+                    package,
+                },
+                pseudonym: [actor; 32],
+            },
+            generation: 1,
+            permission: Permission::Write,
+        };
+        let producer = endpoint(Checklist::PACKAGE, 6, 8);
+        let consumer = endpoint(TASK_WIDGET, 7, 9);
+        let mut tasks = Replica::<Checklist>::open(VERSION, producer, 0)?;
+        let mut head = 0;
+        let mut quota = Quota::new(2, 4);
+        let mut widget = (0, 0);
+        let mut history = [widget; 2];
+
+        // The host owns visibility. Filter before assigning slots or revisions:
+        // Source::Tasks counts every occupied slot in the supplied checklist.
+        for (round, expected) in [(1, 1), (0, 2)].into_iter().enumerate() {
+            let mut local = vec![(true, round == 1), (true, true)];
+            if include_private {
+                local.insert(0, (false, false));
+                local.insert(2, (false, true));
+            }
+            for (slot, (_, done)) in local
+                .into_iter()
+                .filter(|&(visible, _)| visible)
+                .enumerate()
+            {
+                if tasks
+                    .state()?
+                    .item(slot as u8)
+                    .is_some_and(|(_, old)| old == done)
+                {
+                    continue;
+                }
+                let effect = tasks.propose(Item {
+                    slot: slot as u8,
+                    label: "Shared".into(),
+                    done,
+                })?;
+                effect.authorize(producer.participant.scope, producer.participant, producer)?;
+                tasks
+                    .state()?
+                    .transition(producer.participant, &effect.operation)?;
+                head += 1;
+                assert_eq!(
+                    tasks.receive(head, &effect, producer.participant, producer)?,
+                    Delivery::Applied
+                );
+            }
+            assert_eq!(head, 2 + round as u64);
+            let current = || Request {
+                producer,
+                consumer,
+                resource: [10; 32],
+                revision: head,
+            };
+            let source = Source::Tasks(&tasks);
+            let before = widget;
+            // Each attempt starts with a new trusted review. Withdraw one
+            // permission after approval, then restore it for the next attempt.
+            for revoked in [Some(Direction::Export), Some(Direction::Import), None] {
+                let review =
+                    Review::prepare(current(), source, &quota, |_, target| *target == current())?;
+                let (request, preview) = review.preview();
+                assert_eq!(*request, current());
+                assert_eq!(
+                    preview,
+                    &Payload::TaskCounts {
+                        open: expected.0,
+                        done: expected.1
+                    }
+                );
+                assert_eq!(widget, before);
+                // Simulate explicit confirmation of this exact preview.
+                let approved = review.approve();
+                let result = approved
+                    .deliver(current(), source, &mut quota, |side, target| {
+                        *target == current() && Some(side) != revoked
+                    })
+                    .and_then(|payload| {
+                        let Payload::TaskCounts { open, done } = payload else {
+                            return Err(Error::InvalidOperation);
+                        };
+                        widget = (open, done);
+                        Ok(())
+                    });
+                if revoked.is_some() {
+                    assert_eq!(result, Err(Error::Unauthorized));
+                    assert_eq!(widget, before);
+                } else {
+                    result?;
+                    assert_eq!(widget, expected);
+                }
+            }
+            history[round] = widget;
+        }
+        Ok(history)
+    }
+
+    let public = run(false)?;
+    assert_eq!(public, [(1, 1), (0, 2)]);
+    assert_eq!(run(true)?, public);
+    Ok(())
+}
