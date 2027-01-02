@@ -154,7 +154,9 @@ remembered open fails. This option never connects or approves a send.
    The guest shares a device card. The host reviews and confirms to create
    a fresh invitation, then the guest reviews and confirms. Check the host
    address and port, both fingerprints and any outgoing text. Cancelling
-   cannot recall submitted text.
+   cannot recall submitted text. If you cancel after a matching device
+   acknowledgement but before your client confirms saving it, the notice
+   distinguishes the peer's acknowledgement from the local receipt.
    Both devices must be reachable at the same time.
 5. Reopen to review the result. Each direction exchanges at most one
    message. An acknowledgement means the peer device committed the message.

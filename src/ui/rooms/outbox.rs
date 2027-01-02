@@ -1,7 +1,7 @@
 //! Explicit, one-message exchanges. The live chat never enqueues a line.
 use super::*;
 use crate::{
-    native::exchange::{Exchange, Report},
+    native::exchange::{Exchange, Observation, Report},
     peers::identity::outbox as store,
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -347,14 +347,21 @@ impl Work {
         }
     }
 
-    fn stop_exchange(self, result: &mut oneshot::Receiver<Result<Reply, String>>) -> String {
+    fn stop_exchange(
+        self,
+        result: &mut oneshot::Receiver<Result<Reply, String>>,
+        observation: Option<&Observation>,
+    ) -> String {
         // Close first: a concurrent send either succeeded before close, or
         // observes the closed receiver. Never reopen a cancelled text view.
         result.close();
         match result.try_recv() {
             Ok(Ok(Reply::Exchanged(report))) => self.exchange_notice(Ok(report)),
             Ok(Err(error)) => self.exchange_notice(Err(error)),
-            _ => self.stopped().into(),
+            _ => observation.and_then(Observation::interrupted).map_or_else(
+                || self.stopped().into(),
+                |reason| self.exchange_notice(Err(reason)),
+            ),
         }
     }
 
@@ -377,6 +384,7 @@ struct Job {
     invitation: Option<oneshot::Receiver<String>>,
     code: Option<String>,
     work: Work,
+    observation: Option<Observation>,
 }
 
 impl Drop for Job {
@@ -524,12 +532,14 @@ impl Rooms {
             invitation: None,
             code: None,
             work: Work::Storage,
+            observation: None,
         }));
     }
 
     fn exchange(&mut self, exchange: Exchange, endpoint: Endpoint, send: bool) {
         let (tx, result) = oneshot::channel();
         let (sender, invitation) = oneshot::channel();
+        let observation = exchange.observe();
         let task = self.runtime.spawn(async move {
             let report = match endpoint {
                 Endpoint::Host(ip, card) => exchange.host(ip, card, sender).await,
@@ -541,6 +551,7 @@ impl Rooms {
             task,
             result,
             invitation: Some(invitation),
+            observation: Some(observation),
             code: None,
             work: if send {
                 Work::SendFirst
@@ -559,7 +570,10 @@ impl Rooms {
                 State::Job(job)
                     if job.work != Work::Storage && self.identity.saved(&self.service) =>
                 {
-                    Some(job.work.stop_exchange(&mut job.result))
+                    Some(
+                        job.work
+                            .stop_exchange(&mut job.result, job.observation.as_ref()),
+                    )
                 }
                 State::Job(job) => {
                     if job.work == Work::Storage {
@@ -977,7 +991,7 @@ mod tests {
                 duplicate: false,
             };
             assert!(tx.send(Ok(Reply::Exchanged(report))).is_ok());
-            let notice = work.stop_exchange(&mut rx);
+            let notice = work.stop_exchange(&mut rx, None);
             assert!(notice.contains("One new message saved"));
             assert_eq!(
                 notice.contains("Delivered to device"),
@@ -986,10 +1000,10 @@ mod tests {
 
             let (tx, mut rx) = oneshot::channel();
             assert!(tx.send(Err("Stop retrying.".into())).is_ok());
-            assert!(work.stop_exchange(&mut rx).contains("Stop retrying."));
+            assert!(work.stop_exchange(&mut rx, None).contains("Stop retrying."));
 
             let (tx, mut rx) = oneshot::channel();
-            assert_eq!(work.stop_exchange(&mut rx), work.stopped());
+            assert_eq!(work.stop_exchange(&mut rx, None), work.stopped());
             assert!(tx.send(Err("late".into())).is_err());
         }
     }

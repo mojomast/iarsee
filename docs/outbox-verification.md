@@ -10,7 +10,11 @@ These tests cover interrupted setup, missing or incorrect keys, stale review,
 exclusive access, missing or damaged lock markers and denial of key removal
 after a successful read. They also simulate removal that succeeds but reports
 failure. The remaining ciphertext blocks replacement, while the device and
-both independent copies stay readable. These tests need no OS credentials.
+both independent copies stay readable. A second valid history with the same
+binding, revision and sequence must fail the original deletion review. This
+check compares the authenticated payload against the still-live review.
+Older valid snapshots can go undetected when no independent review survives.
+These tests need no OS credentials.
 
 ## Optional native vault probe
 
@@ -71,7 +75,8 @@ until cleanup is confirmed.
   for the synthetic text, layout record and raw keys.
 - A second process cannot inspect or open the outbox while the parent holds
   its lease. Deletion also fails. After release, wrong peer, duplicate creation
-  and stale deletion attempts leave the checkpoint recoverable.
+  and stale deletion attempts leave the checkpoint recoverable. A changed
+  content digest also blocks deletion at the correct revision.
 - A fresh test process retrieves the keys from the OS, verifies the binding,
   sequence, attempt ID and body, and reads both copies. After reviewed outbox
   deletion another process confirms its absence and recovers the draft and

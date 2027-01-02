@@ -11,7 +11,7 @@ use iarsee_room_core::printable;
 use std::{fs::File, net::Ipv4Addr, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    sync::oneshot,
+    sync::{oneshot, watch},
     task::spawn_blocking,
     time::timeout,
 };
@@ -33,6 +33,7 @@ pub struct Exchange {
     device: Device,
     review: Review,
     store: Leased,
+    progress: watch::Sender<Progress>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -47,11 +48,25 @@ pub struct Report {
 
 // Keep observed effects outside the timed future. A cancelled blocking write
 // may still finish, so only report a save after the worker confirms it.
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 struct Progress {
     offered: bool,
     incoming: Option<InboundStatus>,
     matching_receipt: bool,
+}
+
+/// Read-only, per-attempt evidence for a caller abandoning the exchange.
+/// Contains no message, device or conversation identifiers.
+pub struct Observation(watch::Receiver<Progress>);
+
+impl Observation {
+    /// An ACK is evidence of peer acceptance, even while the local receipt
+    /// commit is pending. Prefer a completed exchange result when available.
+    pub fn interrupted(&self) -> Option<String> {
+        let progress = *self.0.borrow();
+        (progress.matching_receipt || progress.incoming.is_some())
+            .then(|| progress.failure(STOPPED.into()))
+    }
 }
 
 impl Progress {
@@ -148,11 +163,16 @@ impl Exchange {
         Ok(Self {
             device,
             review: Review::new(reviewed, send_front)?,
+            progress: watch::channel(Progress::default()).0,
             store: Leased {
                 delivery,
                 _lease: lease,
             },
         })
+    }
+
+    pub fn observe(&self) -> Observation {
+        Observation(self.progress.subscribe())
     }
 
     pub fn review_card(&self, card: &str) -> Result<String, String> {
@@ -179,9 +199,9 @@ impl Exchange {
         card: String,
         invitation: oneshot::Sender<String>,
     ) -> Result<Report, String> {
-        let mut progress = Progress::default();
+        self.review_card(&card)?;
+        let progress = self.progress;
         timeout(TOTAL, async {
-            self.review_card(&card)?;
             let review = self.review;
             let (store, ()) = self.store.apply(move |db| review.check(db)).await?;
             let host = Host::bind(&self.device, ip, &card)
@@ -190,28 +210,28 @@ impl Exchange {
             invitation.send(host.invitation()).map_err(|_| STOPPED)?;
             // Direct bounds both accept and TLS by the invitation's 120 s deadline.
             let channel = host.accept().await.map_err(|_| STOPPED)?;
-            transfer(channel, true, review, store, &mut progress).await
+            transfer(channel, true, review, store, &progress).await
         })
         .await
         .unwrap_or_else(|_| Err(STOPPED.into()))
-        .map_err(|reason| progress.failure(reason))
+        .map_err(|reason| progress.borrow().failure(reason))
     }
 
     pub async fn join(self, invite: String) -> Result<Report, String> {
-        let mut progress = Progress::default();
+        self.review_invite(&invite)?;
+        let progress = self.progress;
         timeout(TOTAL, async {
-            self.review_invite(&invite)?;
             let review = self.review;
             let (store, ()) = self.store.apply(move |db| review.check(db)).await?;
             let channel = timeout(IO_LIMIT, iarsee_direct::join(&self.device, &invite))
                 .await
                 .map_err(|_| STOPPED)?
                 .map_err(|_| STOPPED)?;
-            transfer(channel, false, review, store, &mut progress).await
+            transfer(channel, false, review, store, &progress).await
         })
         .await
         .unwrap_or_else(|_| Err(STOPPED.into()))
-        .map_err(|reason| progress.failure(reason))
+        .map_err(|reason| progress.borrow().failure(reason))
     }
 }
 
@@ -300,7 +320,7 @@ async fn transfer(
     host: bool,
     review: Review,
     store: Leased,
-    progress: &mut Progress,
+    progress: &watch::Sender<Progress>,
 ) -> Result<Report, String> {
     confirm(&mut io, host, review.binding.room).await?;
     // Both sides prepare before either applies incoming data: a receive could
@@ -314,7 +334,7 @@ async fn transfer(
             None => review.check(db).map(|()| None),
         })
         .await?;
-    progress.offered = item.is_some();
+    progress.send_modify(|p| p.offered = item.is_some());
     offer(&mut io, item).await?;
 
     let incoming = frame(&mut io, HEADER + MAX_TEXT).await?;
@@ -324,10 +344,10 @@ async fn transfer(
         }
         let sequence = u64::from_be_bytes(incoming[1..HEADER].try_into().map_err(|_| INVALID)?);
         check_text(&incoming[HEADER..])?;
-        (store, progress.incoming) = store
+        let status;
+        (store, status) = store
             .apply(move |db| {
                 db.receive(sequence, &incoming[HEADER..])
-                    .map(Some)
                     .map_err(|error| match error {
                         Error::SequenceConflict
                         | Error::SequenceGap { .. }
@@ -337,6 +357,7 @@ async fn transfer(
                     })
             })
             .await?;
+        progress.send_modify(|p| p.incoming = Some(status));
         write(&mut io, &ack(sequence))
             .await
             .map_err(|_| "Could not send a receipt.")?;
@@ -345,15 +366,16 @@ async fn transfer(
         if frame(&mut io, HEADER).await?.as_slice() != ack(sequence) {
             return Err(INVALID.into());
         }
-        progress.matching_receipt = true;
+        progress.send_modify(|p| p.matching_receipt = true);
         store
             .apply(move |db| db.acknowledge(sequence).map_err(|_| STORE.into()))
             .await?;
     }
+    let incoming = progress.borrow().incoming;
     Ok(Report {
         sent: review.front.is_some(),
-        received: progress.incoming == Some(InboundStatus::Accepted),
-        duplicate: progress.incoming == Some(InboundStatus::Duplicate),
+        received: incoming == Some(InboundStatus::Accepted),
+        duplicate: incoming == Some(InboundStatus::Duplicate),
     })
 }
 
@@ -383,15 +405,20 @@ mod tests {
     type Transfer = tokio::task::JoinHandle<Result<Report, String>>;
 
     fn start(store: Leased, send: bool) -> (Transfer, DuplexStream) {
+        let (task, peer, _) = start_observed(store, send);
+        (task, peer)
+    }
+
+    fn start_observed(store: Leased, send: bool) -> (Transfer, DuplexStream, Observation) {
         let review = Review::new(&store.delivery.checkpoint().unwrap(), send).unwrap();
         let (local, peer) = duplex(8192);
+        let (progress, rx) = watch::channel(Progress::default());
         let task = tokio::spawn(async move {
-            let mut progress = Progress::default();
-            transfer(local, true, review, store, &mut progress)
+            transfer(local, true, review, store, &progress)
                 .await
-                .map_err(|reason| progress.failure(reason))
+                .map_err(|reason| progress.borrow().failure(reason))
         });
-        (task, peer)
+        (task, peer, Observation(rx))
     }
 
     #[test]
@@ -420,6 +447,70 @@ mod tests {
 
     fn text(seq: u64, body: &[u8]) -> Vec<u8> {
         [b"T".as_slice(), &seq.to_be_bytes(), body].concat()
+    }
+
+    #[test]
+    fn cancel_after_ack_preserves_peer_evidence_while_receipt_commit_is_pending() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            for deny_commit in [false, true] {
+                let dir = tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+                let mut store = open(&dir);
+                store.delivery.enqueue(1, [5; 16], b"sent", false).unwrap();
+                let (task, mut peer, mut observation) = start_observed(store, true);
+                confirm(&mut peer, false, BINDING.room).await.unwrap();
+                assert_eq!(
+                    frame(&mut peer, HEADER + MAX_TEXT)
+                        .await
+                        .unwrap()
+                        .as_slice(),
+                    text(1, b"sent")
+                );
+                assert!(observation.interrupted().is_none());
+                write(&mut peer, &text(1, b"reply")).await.unwrap();
+                assert_eq!(frame(&mut peer, HEADER).await.unwrap().as_slice(), ack(1));
+                let partial = observation.interrupted().unwrap();
+                assert!(
+                    partial.contains("Incoming message saved")
+                        && partial.contains("may have arrived")
+                );
+
+                // Occupy the only blocking worker before the ACK arrives.
+                // A directory at SQLite's journal path prevents the next write.
+                let journal = dir.path().join("texts.sqlite-journal");
+                if deny_commit {
+                    std::fs::create_dir(&journal).unwrap();
+                }
+                let (resume, pause) = oneshot::channel::<()>();
+                let blocker = spawn_blocking(move || pause.blocking_recv());
+                write(&mut peer, &ack(1)).await.unwrap();
+                timeout(IO_LIMIT, observation.0.wait_for(|p| p.matching_receipt))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(!task.is_finished());
+                task.abort();
+                assert!(task.await.unwrap_err().is_cancelled());
+                let notice = observation.interrupted().unwrap();
+                assert_eq!(notice, format!("{RECEIPT} Incoming message saved."));
+                resume.send(()).unwrap();
+                blocker.await.unwrap().unwrap();
+                // A fence behind the detached commit on this one-worker pool.
+                spawn_blocking(|| ()).await.unwrap();
+                if deny_commit {
+                    std::fs::remove_dir(journal).unwrap();
+                }
+                let state = open(&dir).delivery.checkpoint().unwrap();
+                assert_eq!(state.acknowledged_through, u64::from(!deny_commit));
+                assert_eq!(state.pending.len(), usize::from(deny_commit));
+                assert_eq!(state.inbound_replay.len(), 1);
+                assert_eq!(observation.interrupted().unwrap(), notice);
+            }
+        });
     }
 
     #[tokio::test]
