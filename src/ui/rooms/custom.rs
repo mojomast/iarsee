@@ -1,4 +1,4 @@
-//! A reviewed layout changes only the local order and starting tab of a LAN room.
+//! Local room extensions. A reviewed layout changes only tab order and focus.
 use super::{Iarsee, Overlay, Stage, col, row, tag};
 use gpui_kit::{
     Context, Div, InteractiveElement, ParentElement, Stateful, StatefulInteractiveElement, Styled,
@@ -14,6 +14,8 @@ struct Selection {
 
 #[derive(Default)]
 pub(in crate::ui) struct Custom {
+    // Cleared with the other transient extensions on leave or interruption.
+    pub(super) history: super::studio::HistoryState,
     selected: Option<Selection>,
     // Some(None) restores the preset still held by Rooms. None means no undo.
     previous: Option<Option<Selection>>,

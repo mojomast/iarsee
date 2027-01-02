@@ -1,8 +1,12 @@
-//! Two explicit, device-owned snapshots. Only inert definitions cross this boundary.
+//! Device-owned definitions and an optional, inactive Studio edit history.
 //! The caller checks the active saved device before dispatch and again on completion.
 use super::*;
 use iarsee_studio::Project;
 use iarsee_workspaces::Template;
+
+mod history;
+pub(crate) use history::{History, load_history, save_history};
+use history::{Record, Transaction};
 
 const INVALID: &str = "The protected definition could not be verified. No replacement was made.";
 const WRONG_OWNER: &str = "This definition belongs to a different saved device.";
@@ -164,6 +168,16 @@ impl Slot {
         owner: [u8; 32],
         request: Request<'_>,
     ) -> Result<(u64, Option<Definition>), String> {
+        self.transaction(vault, owner, Transaction::Definition(request))
+            .map(|(revision, record)| (revision, record.definition))
+    }
+
+    fn transaction(
+        &self,
+        vault: &impl Vault,
+        owner: [u8; 32],
+        request: Transaction<'_>,
+    ) -> Result<(u64, Record), String> {
         let p = &self.profile;
         let directory = &p.directory;
         let path = directory.join(self.file);
@@ -177,25 +191,23 @@ impl Slot {
         let reserved = file_len(&staging)?;
         let (existing, revision, current) = match (self.checked_len()?, key, reserved) {
             // Only an empty reservation without a key can retry a denied first save.
-            (None, None, None | Some(0)) => (None, 0, None),
+            (None, None, None | Some(0)) => (None, 0, Record::default()),
             (Some(1..), Some(entry), None) => {
                 let store = open_published(&path, &entry).map_err(|_| INVALID)?;
                 let (revision, bytes) = store.read().map_err(|_| INVALID)?.ok_or(INVALID)?;
-                let value = self.decode(&owner, &Zeroizing::new(bytes))?;
+                let value = self.decode_record(&owner, &Zeroizing::new(bytes))?;
                 (Some(store), revision, value)
             }
             _ => return Err(INVALID.into()),
         };
-        let Request::Save(expected, reviewed, value) = request else {
+        let mut current = current;
+        if !current.apply(self.kind, revision, request)? {
             return Ok((revision, current));
-        };
-        if revision != expected || current.as_ref() != reviewed {
-            return Err(CHANGED.into());
         }
-        if revision == 0 && value.is_none() {
-            return Ok((0, None));
+        if revision == 0 && current == Record::default() {
+            return Ok((0, current));
         }
-        let record = self.encode(&owner, value.as_ref())?;
+        let record = self.encode_record(&owner, &current)?;
         let mut store = match existing {
             Some(store) => store,
             None => {
@@ -212,7 +224,7 @@ impl Slot {
             }
         };
         let next = store
-            .commit(expected, &record)
+            .commit(revision, &record)
             .map_err(|error| match error {
                 iarsee_private_store::Error::Conflict { .. } => CHANGED,
                 _ => UNCERTAIN,
@@ -227,7 +239,7 @@ impl Slot {
             publish(&staging, &path).map_err(|_| UNCERTAIN)?;
             sync_directory(directory).map_err(|_| UNCERTAIN)?;
         }
-        Ok((next, value))
+        Ok((next, current))
     }
 }
 
