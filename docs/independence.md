@@ -72,6 +72,31 @@ See [roadmap](../PLAN.md) and [existing platform procedure](../PORTING.md).
 
 ### C5 and C6 integration
 
+#### Process interruption · `cbb3daa` · distribution HOLD
+
+- On `66df97a`, all six [desktop](https://github.com/mojomast/iarsee/actions/runs/53230170045)
+  and [candidate](https://github.com/mojomast/iarsee/actions/runs/53230169921)
+  jobs passed. The Windows job exercised four disposable Credential Manager
+  entries and required the V2 cleanup marker. The Windows ZIP, extracted
+  Debian package and macOS bundle each passed their offline SDK checks.
+  The newer digest check and customized starter still require hosted validation.
+- `b099747` covers two [process interruption boundaries](outbox-verification.md#process-interruption-checks).
+  Killing a writer with an open journal left all 64 replay entries intact.
+  In another child, both sides used the native transfer over duplex streams.
+  Exit 73 occurred after inbound commit and before the ACK's first byte.
+  Both leases were reacquired. A reviewed retry acknowledged only the
+  original item; its receiver's revision and contents were unchanged.
+  The second item stayed queued. No physical network or power loss was involved.
+- `cbb3daa` integrates the group worker's separate failed-publication test.
+  Bob's child wrote a reply to its private pipe and exited before suspending.
+  The fixture withheld the result and Alice and Charlie converged without
+  that reply. Bob remained on the roster without recoverable current state.
+- Local rerun: **504 distinct Rust tests** (251 desktop with the real vault
+  excluded, 251 standard standalone and two additional native timeouts).
+  Standalone formatting and strict Clippy passed. Twenty Python checks
+  passed. Changes after `e580fdf` affect tests, tooling and documentation.
+  The unsigned preview below remains the verified desktop binary.
+
 #### Reviewed delivery and portable setup · `e580fdf` · distribution HOLD
 
 - **Coordinator, messaging:** `4ff6cd2`, `6c178db` check the reviewed
