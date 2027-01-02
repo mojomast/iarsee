@@ -1,6 +1,9 @@
 //! Private rooms have a dedicated queue, channel and event sink. This crate
 //! has no dependency on the desktop, Lab, IRC, log store or plugin workers.
 #![forbid(unsafe_code)]
+/// Synthetic audio and a same-process loopback transport only.
+pub mod voice;
+
 mod apps;
 pub mod exchange;
 mod retry;
@@ -8,7 +11,6 @@ mod retry;
 mod retry_tests;
 pub mod studio;
 pub mod sync;
-pub mod voice;
 mod workspace;
 use apps::{Apps, Command, Gate};
 pub use apps::{Panel, Snapshot};
