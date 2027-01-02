@@ -23,6 +23,17 @@ Keep the original SDK and package readers available through migration testing.
 
 ## Local demonstrations
 
+The current integration wave adds a reviewed SDK host (`2d24d5b`), separate
+export/import consent lifetimes (`f3ca8e8`) and packaged host sources
+(`4174784`). The examples use controlled data. Desktop transfer acceptance
+and a timed onboarding session are outstanding.
+
+The Studio preview and catalog review changes (`9ca563f`) await graphical
+verification. The community directory (`5b85a1a`) requires a current host
+policy and dedicated protected store. The synthetic voice panel (`63ec422`)
+has manual frame controls only. No capture, playback hardware or live
+transport was used.
+
 Run from the repository root with a populated Cargo cache:
 
 ```sh
