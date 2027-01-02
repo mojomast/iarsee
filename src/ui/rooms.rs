@@ -1067,10 +1067,17 @@ impl Iarsee {
         let mut changed = rooms.poll_layout(visible) || stored;
         let outbox_changed = rooms.poll_outbox(visible, window, cx);
         if outbox_changed {
-            self.dialog_scroll = ScrollHandle::default();
-            rooms.keyboard = None;
-            if visible {
-                window.focus(&self.panel_focus, cx);
+            let keep_cancel = visible
+                && rooms
+                    .outbox
+                    .as_ref()
+                    .is_some_and(|screen| keys::retain_cancel(rooms.keyboard, &screen.order()));
+            if !keep_cancel {
+                self.dialog_scroll = ScrollHandle::default();
+                rooms.keyboard = None;
+                if visible {
+                    window.focus(&self.panel_focus, cx);
+                }
             }
             changed = true;
         }
