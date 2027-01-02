@@ -71,6 +71,7 @@ fn label(choice: Choice) -> &'static str {
         Plan(Call::RecoverHead(_)) => "Review recovery",
         Plan(Call::SendAck(_)) => "Review acknowledgement",
         Run => "Approve this request once",
+        Supervise => "Approve one background receive",
         Older(1) => "Review oldest receipt",
         Older(2) => "Review oldest two",
         Older(_) => "Review oldest three",
@@ -236,6 +237,7 @@ impl Iarsee {
                     .child(format!("{:?}",body.as_str()))
                     .child(note("The clipboard still holds your text. Queuing uses local storage only.")),
                 Screen::Network(call) => panel.child(tag("ONE NETWORK REQUEST",t.warning))
+                    .when(*call == Call::PeekAndAccept, |p| p.child(note("A background receive checks once while this panel stays open. Pause or close to cancel. An in-flight request may finish. No automatic acknowledgement or retry.")))
                     .child(self.panel_note(operation(*call)))
                     .child(note(if m.invitation.is_some() {"Invitation held for this request only. Go back to discard it. The service can observe timing and size."} else {"Paste a new invitation for this request only. Clipboard history may retain it. Pasting will preview the destination without connecting."}))
                     .when_some(m.invitation.as_ref(),|p,i|p

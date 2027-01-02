@@ -10,6 +10,7 @@ mod custody;
 mod handoff;
 mod onboarding;
 pub(super) mod settings;
+mod sync;
 #[cfg(test)]
 mod tests;
 mod view;
@@ -54,6 +55,7 @@ pub(in crate::ui) enum Choice {
     ConfirmChange,
     Plan(Call),
     Run,
+    Supervise,
     Older(usize),
     Remove,
     Back,
@@ -79,6 +81,7 @@ enum Screen {
 
 #[derive(Default)]
 pub(super) struct Panel {
+    runtime: Option<tokio::runtime::Handle>,
     preference_job: Option<settings::PreferenceJob>,
     preference_revision: Option<(Pin, u64)>,
     settings: Settings,
@@ -174,7 +177,15 @@ impl Panel {
             }
             Screen::Network(_) => {
                 if self.invitation.is_some() {
-                    vec![Back, Run]
+                    let mut actions = vec![Back, Run];
+                    if self.runtime.is_some()
+                        && matches!(self.screen, Screen::Network(Call::PeekAndAccept))
+                        && self.approved(Call::PeekAndAccept)
+                        && self.snapshot.as_ref().is_some_and(sync::eligible)
+                    {
+                        actions.push(Supervise);
+                    }
+                    actions
                 } else {
                     vec![Back, PasteInvite]
                 }
@@ -508,6 +519,26 @@ impl Panel {
                     self.start(Intent::PrepareRemoval(s.scope, count));
                 }
             }
+            Supervise => {
+                let (Some(host), Some(snapshot), Some(invitation), Some(runtime)) = (
+                    self.host.as_deref_mut(),
+                    self.snapshot.take(),
+                    self.invitation.take(),
+                    self.runtime.clone(),
+                ) else {
+                    self.fail("Receive unavailable. Reopen the protected profile.");
+                    return;
+                };
+                if !snapshot.scope.route.valid(owner) {
+                    self.fail("The reviewed owner changed. Reopen the protected profile.");
+                    return;
+                }
+                self.approval = None;
+                self.contact = Contact::Waiting(Call::PeekAndAccept);
+                self.screen = Screen::Waiting(Pending::supervised_receive(
+                    host, &snapshot, invitation, runtime,
+                ));
+            }
             Queue | Run | Remove => {
                 let Some(scope) = self.snapshot.as_ref().map(|s| s.scope) else {
                     return;
@@ -555,6 +586,7 @@ impl Rooms {
             .identity
             .saved_owner(&self.service)
             .filter(|_| self.identity.busy().is_none());
+        self.mailbox.runtime = Some(self.runtime.clone());
         self.mailbox.act(op, owner, || {
             cx.read_from_clipboard()
                 .and_then(|item| item.text())
