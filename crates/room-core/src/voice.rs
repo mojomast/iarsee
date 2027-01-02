@@ -12,6 +12,7 @@ pub enum Phase {
     Incoming,
     Outgoing,
     Answered,
+    Held,
     Ended,
 }
 
@@ -29,6 +30,7 @@ pub struct VoiceCall {
     permitted: bool,
     focused: bool,
     muted: bool,
+    deafened: bool,
     button: Button,
 }
 
@@ -43,6 +45,7 @@ impl VoiceCall {
             permitted: false,
             focused: false,
             muted: false,
+            deafened: false,
             button: Button::Up,
         })
     }
@@ -100,7 +103,53 @@ impl VoiceCall {
         self.button = Button::Up;
     }
 
-    /// Apply a complete snapshot of trusted local controls. A held button
+    /// Local hold suspends both directions without clearing mute or deafen.
+    pub fn hold(&mut self, peer: MemberId, session: InstanceId) -> Result<(), Error> {
+        self.check(peer, session)?;
+        if self.phase != Phase::Answered {
+            return Err(Error::Unauthorized);
+        }
+        self.phase = Phase::Held;
+        self.interrupt_press();
+        Ok(())
+    }
+
+    /// Only an explicit, focused local action can resume this session.
+    pub fn resume(&mut self, peer: MemberId, session: InstanceId) -> Result<(), Error> {
+        self.check(peer, session)?;
+        if self.phase != Phase::Held || !self.permitted || !self.focused {
+            return Err(Error::Unauthorized);
+        }
+        self.phase = Phase::Answered;
+        Ok(())
+    }
+
+    /// The host reports a local input or output change before using the
+    /// replacement. Reconfirm permission and explicitly resume an active call.
+    pub fn device_changed(&mut self) {
+        self.permitted = false;
+        if self.phase == Phase::Answered {
+            self.phase = Phase::Held;
+        }
+        self.interrupt_press();
+    }
+
+    pub fn set_deafened(&mut self, deafened: bool) {
+        if self.phase == Phase::Ended {
+            return;
+        }
+        self.deafened = deafened;
+        if deafened {
+            self.interrupt_press();
+        }
+    }
+
+    /// Mute affects only local transmission. Deafen blocks both directions.
+    pub fn may_play(&self, source: MemberId, session: InstanceId) -> bool {
+        self.check(source, session).is_ok() && self.phase == Phase::Answered && !self.deafened
+    }
+
+    /// Update local permission, focus and input mute. A held button
     /// cannot start again via auto-repeat when a control is restored.
     pub fn controls(&mut self, permitted: bool, focused: bool, muted: bool) {
         if self.phase == Phase::Ended {
@@ -109,13 +158,23 @@ impl VoiceCall {
         self.permitted = permitted;
         self.focused = focused;
         self.muted = muted;
-        if self.button == Button::Talking && !self.ready() {
+        if !self.ready() {
+            self.interrupt_press();
+        }
+    }
+
+    fn interrupt_press(&mut self) {
+        if self.button == Button::Talking {
             self.button = Button::AwaitRelease;
         }
     }
 
     fn ready(&self) -> bool {
-        self.phase == Phase::Answered && self.permitted && self.focused && !self.muted
+        self.phase == Phase::Answered
+            && self.permitted
+            && self.focused
+            && !self.muted
+            && !self.deafened
     }
 
     pub fn push_to_talk(&mut self, down: bool) {
@@ -208,6 +267,88 @@ mod tests {
         call.peer_disconnect(PEER, CALL).unwrap();
         assert!(!call.may_transmit(PEER, CALL));
         assert_eq!(call.peer_answer(PEER, CALL), Err(Error::Closed));
+    }
+
+    #[test]
+    fn hold_requires_an_answer_and_resume_is_local_and_session_bound() {
+        let mut call = VoiceCall::outgoing(&room(), CALL).unwrap();
+        call.controls(true, true, false);
+        assert!(call.hold(PEER, CALL).is_err());
+        assert!(call.resume(PEER, CALL).is_err());
+        assert!(!call.may_play(PEER, CALL));
+        call.peer_answer(PEER, CALL).unwrap();
+        call.push_to_talk(true);
+        assert!(call.may_transmit(PEER, CALL));
+        call.hold(PEER, CALL).unwrap();
+        assert!(!call.may_transmit(PEER, CALL));
+        assert!(!call.may_play(PEER, CALL));
+        assert!(call.peer_answer(PEER, CALL).is_err());
+        assert!(call.resume(PEER, OTHER).is_err());
+        assert!(call.resume(MemberId(ROOM, LOCAL), CALL).is_err());
+        call.controls(true, false, false);
+        assert!(call.resume(PEER, CALL).is_err());
+        call.controls(true, true, false);
+        assert_eq!(call.phase(), Phase::Held);
+        call.resume(PEER, CALL).unwrap();
+        assert!(call.may_play(PEER, CALL));
+        call.push_to_talk(true);
+        assert!(!call.may_transmit(PEER, CALL));
+        call.push_to_talk(false);
+        call.push_to_talk(true);
+        assert!(call.may_transmit(PEER, CALL));
+    }
+
+    #[test]
+    fn deafen_survives_hold_and_cannot_restore_a_press_or_clear_mute() {
+        let mut call = VoiceCall::incoming(&room(), PEER, CALL).unwrap();
+        call.controls(true, true, false);
+        call.answer(PEER, CALL).unwrap();
+        assert!(!call.may_play(PEER, OTHER));
+        assert!(!call.may_play(MemberId(ROOM, LOCAL), CALL));
+        call.push_to_talk(true);
+        call.set_deafened(true);
+        assert!(!call.may_play(PEER, CALL));
+        assert!(!call.may_transmit(PEER, CALL));
+        call.set_deafened(false);
+        call.push_to_talk(true);
+        assert!(!call.may_transmit(PEER, CALL));
+        call.set_deafened(true);
+        call.controls(true, true, true);
+        call.hold(PEER, CALL).unwrap();
+        call.resume(PEER, CALL).unwrap();
+        assert!(!call.may_play(PEER, CALL));
+        call.set_deafened(false);
+        assert!(call.may_play(PEER, CALL));
+        call.push_to_talk(false);
+        call.push_to_talk(true);
+        call.controls(true, true, false);
+        assert!(!call.may_transmit(PEER, CALL));
+    }
+
+    #[test]
+    fn device_change_requires_permission_resume_and_a_new_press() {
+        let mut call = VoiceCall::outgoing(&room(), CALL).unwrap();
+        call.controls(true, true, false);
+        call.peer_answer(PEER, CALL).unwrap();
+        call.push_to_talk(true);
+        call.device_changed();
+        assert!(!call.may_transmit(PEER, CALL));
+        assert!(call.resume(PEER, CALL).is_err());
+        call.controls(true, true, false);
+        assert!(!call.may_play(PEER, CALL));
+        call.resume(PEER, CALL).unwrap();
+        call.push_to_talk(true);
+        assert!(!call.may_transmit(PEER, CALL));
+        call.push_to_talk(false);
+        call.push_to_talk(true);
+        assert!(call.may_transmit(PEER, CALL));
+        call.device_changed();
+        call.peer_disconnect(PEER, CALL).unwrap();
+        call.device_changed();
+        call.controls(true, true, false);
+        assert_eq!(call.resume(PEER, CALL), Err(Error::Closed));
+        assert!(!call.may_play(PEER, CALL));
+        assert!(!call.may_transmit(PEER, CALL));
     }
 
     #[test]
