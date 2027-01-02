@@ -18,6 +18,9 @@ const LIMIT: usize = 16 * 1024;
 const HISTORY_LIMIT: usize = 256;
 const TOOL: Panel = Panel::Application(Application::PixelBoard);
 
+#[path = "catch_up.rs"]
+mod catch_up;
+
 #[path = "poll.rs"]
 mod poll;
 
