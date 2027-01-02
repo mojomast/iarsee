@@ -93,19 +93,24 @@ The legacy trusted-host rooms cannot pass the creator-offline test.
   protected storage, delivery and recovery. The preview supports manual
   reconnect, offline draft and chat copies, and reviewed delivery from a
   separate protected outbox after restart. Both devices must be reachable.
-  Keep experiments isolated where these guarantees are incomplete.
-  Validate a portable template
-  with two clean profiles. Require a separate choice for each app.
+  Personal room layouts now save a starting view and two window rectangles
+  under a separate key. Verify restart on each platform and changes of
+  display before relying on placement. Validate a portable template with
+  two clean profiles. Require a separate choice for each app.
 - **0.3–0.5:** extend protected recovery to app state, introduce
-  versioned resources and revocable transfers. Start with a pixel editor
-  handing a single sprite to a viewer. Add polls, personal notes,
+  versioned resources and revocable transfers. Bring the isolated sprite
+  handoff and SDK poll into reviewed room apps. Add personal notes,
   dashboards and tasks. Separate saved edits from transient presence.
 - **0.6:** integrate the offline Studio editor, event simulator and SDK
   starter with Script Studio. Review source and licenses before remixing;
   preserve lineage and issue new identities. Extend signed packages with
   inspect, disable, update, rollback, export, deletion and uninstall.
   Keep receipt, installation, trust, grants and execution distinct.
-- **0.7–0.9:** verified communities, shared launchers, documents, games
+- **0.7–0.9:** before enabling groups on the desktop, test durable
+  freshness, crash recovery after MLS processing, membership contention
+  and authenticated catch-up across independent processes. The experimental
+  mailbox must preserve a message through an interrupted inbox write.
+  Then add verified communities, shared launchers, documents, games
   and dashboards. Templates suggest layouts, themes and tools. Test
   Friends, Arcade, Personal and Music Room after their components work.
   Keep notifications, network, automation, typography, contrast, motion

@@ -75,7 +75,7 @@ when changing either path.
 ### LAN room recovery checks
 
 Run `python -B scripts/check_independence.py --offline --target-dir crates/native/target`
-for the nine standalone manifests after populating the Cargo cache. The
+for the eleven standalone manifests after populating the Cargo cache. The
 two real-time native timeout checks run separately with
 `cargo test --offline --locked -j1 --manifest-path crates/native/Cargo.toml --test rooms -- --ignored --nocapture`.
 Allow at least 25 seconds. The desktop tests use an injected vault. The operator-assisted Windows
@@ -116,8 +116,15 @@ and record the platform, build hash and outcome without credentials or chat text
    swap roles and exchange in both directions. Confirm the pending and
    received counts after each operation. Check that neither an ordinary
    room nor a changed peer can retrieve queued text. Delete the outboxes
-   and verify that independent protected copies remain available. Dispose
-   of the test accounts and profiles together with their credentials.
+   and verify that independent protected copies remain available.
+8. Move a read-only board window, close it with Escape, reopen it and
+   confirm the original client receives another remote edit. Leave, restore
+   the identity on that same client and [save a personal layout](GUIDE.md#save-a-personal-room-layout).
+   Restart offline. Check that restore alone leaves Classic selected and
+   opens no app windows. Apply the layout and verify placement after fresh
+   approvals and manual opening. Clear it, reopen it and confirm the saved
+   device and copies still work. Dispose of the test accounts and profiles
+   together with their credentials.
 
 ### Extension boundaries
 
@@ -196,6 +203,7 @@ cargo about generate --frozen --fail -c about.toml -m sdk/Cargo.toml -o target/S
 cargo about generate --frozen --fail -c about.toml -m sdk/beacon/Cargo.toml -o target/BEACON-NOTICES.txt notices.hbs
 python portable.py
 python -B verify_portable.py iarsee-0.2.0-Independence-Windows-x64.zip
+python -B scripts/check_packaged_sdk.py iarsee-0.2.0-Independence-Windows-x64.zip
 ```
 
 Use `python portable.py --development` for a separate local
@@ -203,6 +211,11 @@ Use `python portable.py --development` for a separate local
 The verifier compares every entry against the build outputs, runs all Wasm
 worker protocols, checks the signed Maple demo and tests a signed install,
 tamper rejection and update in a temporary folder.
+The SDK check runs Rust code from the product. Use trusted builds only.
+It copies the 29 required files to a fresh directory and runs the locked
+tests, shared poll and silent sequencer with Cargo offline. On Linux pass
+the extracted `usr/share/iarsee/sdk` directory. On macOS pass the bundle's
+`Contents/Resources/sdk` directory.
 Inspect the archive and notices before publishing. Compare its SHA-256
 with `Get-FileHash .\iarsee-0.2.0-Independence-Windows-x64.zip`. The checksum verifies
 file integrity; it does not identify the publisher.
@@ -215,8 +228,14 @@ not an AppImage. The macOS universal bundle is ad-hoc signed, not notarized,
 and may be blocked by Gatekeeper. Artifacts are candidates for review, not
 proof of publisher identity or a substitute for interactive platform tests.
 
-For a desktop smoke check on an interactive Windows session with Pillow and
-pywin32 installed, run:
+With Pillow and pywin32 installed, run
+`python -B scripts/windows_preview.py target/iarsee-windows-dev.zip`
+for the caption, scrolling and timing checks. It creates a private Windows
+desktop and a separate evidence directory under `target`. The disposable
+profile and local Lab do not establish internet isolation.
+
+For additional manual checks use a dedicated interactive test session.
+The following commands can change focus even with `--behind`:
 
 ```powershell
 python smoke.py --portable target/iarsee-windows-dev.zip --check-scroll
