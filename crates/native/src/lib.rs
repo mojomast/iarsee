@@ -7,6 +7,7 @@ mod retry;
 #[cfg(test)]
 mod retry_tests;
 pub mod studio;
+pub mod sync;
 mod workspace;
 use apps::{Apps, Command, Gate};
 pub use apps::{Panel, Snapshot};
