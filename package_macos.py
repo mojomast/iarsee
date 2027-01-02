@@ -11,10 +11,10 @@ import sys
 import tempfile
 import tomllib
 
-VERSION = "0.2.0"
-BUILD_VERSION = "0.2.0"
-CODENAME = "Independence"
-CODENAME_SLUG = "Independence"
+VERSION = "0.2.1-alpha.1"
+BUILD_VERSION = "0.2.1"
+CODENAME = "Renaissance"
+CODENAME_SLUG = "Renaissance"
 BUNDLE_ID = "com.mojomast.iarsee"
 BASE_NAME = f"iarsee-{VERSION}-{CODENAME_SLUG}-macos"
 
@@ -302,8 +302,11 @@ def copy_tracked_resources(resources_dir: Path) -> None:
     required = (
         *(f"demos/ready-board/{name}" for name in
           ("README.md", "gravity.json", "ready.json", "switches.json", "pixel.json")),
-        "themes/vermont.json", "themes/ritz.json", "catalog/maple/package.toml",
-        "catalog/maple/plugin.toml", "catalog/maple/maple.wat",
+        *(f"themes/{theme}.json" for theme in
+          ("after-hours", "arcade", "aurora", "candy", "electric-dreams", "ember",
+           "graphite", "green-machine", "mainframe", "millennium", "orbit", "paper",
+           "personal-space", "ritz", "treehouse", "vermont", "workbench")),
+        "catalog/maple/package.toml", "catalog/maple/plugin.toml", "catalog/maple/maple.wat",
         "MACOS.md", "PORTING.md", "UNIX-WORKERS.md", "CHAT-WINDOWS.md",
     )
     for rel in dict.fromkeys([*tracked, *required]):

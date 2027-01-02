@@ -6,7 +6,7 @@ import subprocess
 from zipfile import ZipFile, ZIP_DEFLATED
 
 
-NAME = "iarsee-0.2.0-Independence-Windows-x64"
+NAME = "iarsee-0.2.1-alpha.1-Renaissance-Windows-x64"
 
 
 def files():
@@ -68,7 +68,9 @@ def main():
             "src/shared/sequencer.rs", "examples/shared_poll.rs", "examples/shared_sequencer.rs",
             "examples/shared_dashboard.rs", "tests/shared.rs", "tests/checkpoints.rs")),
         *(f"themes/{theme}.json" for theme in
-          ("aurora", "ember", "graphite", "orbit", "paper", "vermont", "ritz")),
+          ("after-hours", "arcade", "aurora", "candy", "electric-dreams", "ember",
+           "graphite", "green-machine", "mainframe", "millennium", "orbit", "paper",
+           "personal-space", "ritz", "treehouse", "vermont", "workbench")),
         *(f"plugins/{app}/plugin.toml" for app in
           ("message-counter", "pulse", "tally", "quiz", "traffic", "studio", "faq",
            "poll", "spark", "beacon")),
