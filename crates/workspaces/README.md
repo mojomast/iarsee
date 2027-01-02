@@ -102,3 +102,45 @@ import is identified host metadata. Avoid redirecting it into a file or log.
 `bench` reports average load time for each bundled preset over 10,000 loads.
 It measures JSON decoding, validation, and workspace initialization from
 in-memory bytes; disk I/O and interactive review are outside the timed loop.
+
+## Local sprite editor and viewer
+
+From this directory run `cargo run --offline --locked -j 1 --example sprite_studio`.
+Try this small diamond, entering one command per line:
+
+```text
+edit
+row 5 0000000FF0000000
+row 6 000000F99F000000
+row 7 00000F9999F00000
+row 8 000000F99F000000
+row 9 0000000FF0000000
+paint 7 7 15
+offer
+approve export
+approve import
+deliver
+```
+
+`edit` enables the launcher's local Pixel Board. Coordinates and individual
+paint colors are decimal 0–15. A row takes 16 hexadecimal palette digits;
+zero displays as a dot. `show` displays the editor, `clear` resets it and
+`view` displays the last delivered image. `close` disables editing and
+cancels any offer; `quit` discards the whole session.
+
+`offer` freezes the image and shows which apps will send and receive it.
+You play both reviewers in one terminal. Only after both decisions does
+the host copy the 256 pixels into a temporary local `RoomApp` and call
+`SpriteBroker::prepare`. `cancel` discards the offer. To test stale consent,
+make a second offer, approve both sides, then enter `revoke import`,
+`approve import`, `deliver`. The viewer rejects the old snapshot and keeps
+the first image. Revoking export works the same way. Start a new offer to
+try again; each delivery attempt consumes its offer.
+
+This synthetic example runs in memory with a fresh room and viewer per
+session. There is no network, disk access, account data or forwarding
+command. The broker retains up to 1,024 prepared transfer IDs per run.
+The host controls all grants; the demo provides no authentication between
+people or persistent replay protection. `iarsee-room-apps` is a dev
+dependency. Run `cargo test --offline --locked -j 1 --example sprite_studio`
+for the handoff and isolation tests.
