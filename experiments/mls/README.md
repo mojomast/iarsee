@@ -95,10 +95,25 @@ private stdin. Only the encrypted checkpoints go on disk. Each handoff
 consumes the sending handle. Only reply ciphertexts travel back, accepted
 after successful child exit. An ambiguous transfer stops the test.
 
-All three processes trust each other and share an OS profile and filesystem.
-Both launching processes remain alive while their children run. This tests
-clean handoffs without sockets. It does not cover parent loss, independent
-freshness, crash-safe delivery or recovery after Bob's final send.
+**Interrupted reply:** `interrupted_reply_is_withheld_and_surviving_peers_continue`
+uses the same restore and reply path. As a test-only fault, the child writes
+and flushes Bob's real MLS reply early to the private pipe, then exits with
+code 73 before the second suspension. The test requires that exact exit code
+and 1–16,384 bytes of output. The parent discards the bytes before decoding
+and reports only the failure. It has no remaining authority to reopen Bob.
+Alice and Charlie exchange fresh messages in the original group and agree on
+seven lines, including only Bob's initial line. Bob remains on the roster.
+
+Child exit and pipe completion share a deadline (30 seconds for the nested
+handoff, 15 seconds otherwise). Timeout triggers a best-effort stop of a
+running direct child with up to one more second for cleanup. A timeout or
+pipe error fails the regression.
+
+These trusted processes share an OS profile and filesystem and use no
+sockets. Each launching process stays alive while its child runs. The test
+covers publication by the fixture, with no durable outbox or recovery marker.
+Parent loss, independent freshness, crash-safe delivery and recovery of
+Bob's interrupted state remain open.
 
 ### Transcript and application checks
 
