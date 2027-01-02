@@ -244,13 +244,25 @@ impl Inbox {
     }
 
     fn attempt(
-        mut store: Store,
+        store: Store,
         queue: &Mailbox,
         device: &Device,
         write: impl FnOnce(&Self, &mut Store, u64) -> Result<u64, Failure>,
     ) -> Result<PendingAcceptance, Failure> {
         let head = queue.peek(device.caller()).map_err(|_| Failure::Route)?;
-        let (revision, mut inbox) = Self::read(&store, &queue.sender, &device.pin())?;
+        Self::attempt_head(store, &queue.sender, head, device, write)
+    }
+
+    // The authenticated transport supplies the head. The expected sender
+    // comes from the independently registered route, never from the envelope.
+    fn attempt_head(
+        mut store: Store,
+        sender: &Pin,
+        head: Option<&Envelope>,
+        device: &Device,
+        write: impl FnOnce(&Self, &mut Store, u64) -> Result<u64, Failure>,
+    ) -> Result<PendingAcceptance, Failure> {
+        let (revision, mut inbox) = Self::read(&store, sender, &device.pin())?;
         if matches!(inbox.receive, Receive::Opening(_)) {
             return Err(Failure::NeedsNewSession);
         }
@@ -307,11 +319,15 @@ impl Inbox {
 }
 
 fn initialize(path: &Path, key: &[u8; 32], queue: &Mailbox) {
+    initialize_route(path, key, &queue.sender, &queue.recipient);
+}
+
+fn initialize_route(path: &Path, key: &[u8; 32], sender: &Pin, recipient: &Pin) {
     let mut store = Store::open(path, *key).unwrap();
     let inbox = Inbox {
         version: VERSION,
-        sender: queue.sender.clone(),
-        recipient: queue.recipient.clone(),
+        sender: sender.clone(),
+        recipient: recipient.clone(),
         records: Vec::new(),
         receive: Receive::Ready,
     };
