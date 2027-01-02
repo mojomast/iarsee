@@ -460,7 +460,7 @@ impl Iarsee {
                 self.panel_action("Close", Choice::Close, false, cx).into_any_element()
             ),
             Overlay::VoiceLab => (
-                Glyph::LayoutGrid, "Synthetic voice lab", "No microphone, speakers or network".into(),
+                Glyph::LayoutGrid, "Synthetic voice lab", "Synthetic audio · Local loopback only".into(),
                 self.voice_lab.get_or_insert_with(|| cx.new(|_| voice::VoicePanel::synthetic_only()))
                     .clone().into_any_element(),
                 self.panel_action("End simulation", Choice::Close, false, cx).into_any_element()
