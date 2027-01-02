@@ -103,7 +103,7 @@ The legacy trusted-host rooms cannot pass the creator-offline test.
   handoff and SDK poll into reviewed room apps. Add personal notes,
   dashboards and tasks. Separate saved edits from transient presence.
 - **0.6:** integrate the offline Studio editor, event simulator and SDK
-  starter with Script Studio. The offline CLI can compare two validated
+  starter with Script Studio. The source checkout's offline CLI can compare two validated
   projects. Review source and licenses before remixing;
   preserve lineage and issue new identities. Extend signed packages with
   inspect, disable, update, rollback, export, deletion and uninstall.

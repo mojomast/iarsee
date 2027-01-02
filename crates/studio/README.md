@@ -1,5 +1,10 @@
 # iarsee studio
 
+Use `crates/studio` in an Independence source checkout for these commands.
+Desktop packages include this guide only. The standalone CLI requires Rust
+and a populated Cargo cache for offline builds. It runs separately from
+the desktop's Script Studio.
+
 Standalone offline prototype for bounded, version 2 declarative projects. The
 editable starting project is the `bundled_project()` data in `src/lib.rs`, not
 an externally downloaded project. Its synthetic metadata lists the author

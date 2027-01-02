@@ -253,8 +253,9 @@ The [workspace file example](crates/workspaces/README.md),
 [offline app builder](crates/studio/README.md) and
 [sprite transfer example](crates/room-apps/README.md) run separately
 from the desktop and require a source checkout. The [SDK](sdk/README.md)
-in the portable package includes runnable Rust examples for a shared poll
-and a silent step grid. Receiving their data never installs or runs code.
+in the portable package includes Rust examples for a shared poll and a
+silent step grid. To build them offline, use a local Rust toolchain, a
+linker and cached dependencies. Receiving their data never installs or runs code.
 
 ## Ritz and existing IRC workflows
 
