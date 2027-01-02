@@ -4,6 +4,8 @@ use tempfile::TempDir;
 
 struct Fixture {
     dir: TempDir,
+    from: TempDir,
+    package: Vec<u8>,
     service: String,
     sender: Binding,
     recipient: Binding,
@@ -53,6 +55,8 @@ impl Fixture {
         assert!(retry.sealed().unwrap().1 == &wire);
         Self {
             dir,
+            from,
+            package,
             service,
             sender,
             recipient,
@@ -70,6 +74,76 @@ impl Fixture {
             revision,
         )
         .unwrap()
+    }
+
+    fn sender(&self, revision: u64) -> Endpoint {
+        Endpoint::open_existing(
+            self.from.path(),
+            &[1; 32],
+            &[2; 32],
+            Role::Sender,
+            Some(&self.service),
+            revision,
+        )
+        .unwrap()
+    }
+
+    fn next(&self, sender_rev: u64, recipient_rev: u64, action: Action, id: u64) -> Envelope {
+        let delivery = self
+            .sender(sender_rev)
+            .review_transition(Action::Retire)
+            .unwrap()
+            .delivery();
+        let verified = {
+            let mut ep = self.open(recipient_rev);
+            let review = ep.review_transition(action).unwrap();
+            assert_eq!(review.action(), action);
+            assert!(review.bindings() == (&self.recipient, &self.sender, self.service.as_str()));
+            let verified = review.delivery();
+            review
+                .confirm(&self.sender, &self.service, delivery)
+                .unwrap();
+            assert_eq!(ep.replay_floor(), Ok(delivery.0));
+            verified
+        };
+        let package = {
+            let mut ep = self.open(recipient_rev + 1);
+            assert_eq!(ep.state(), Ok(State::Published));
+            if action == Action::Rotate {
+                let previous = ep.snapshot.latest().unwrap().clone();
+                assert_eq!(
+                    ep.accept(previous.clone()),
+                    Ok(Delivery::Recovered(delivery.0))
+                );
+                assert!(ep.confirm_head(&previous).is_ok());
+                assert!(ep.review_prune(ep.receipt_ids().unwrap().len()).is_err());
+            }
+            let mut replay = self.wire.clone();
+            replay.id = id;
+            assert_eq!(ep.accept(replay), Err(Failure::Conflict));
+            assert_eq!(ep.revision(), recipient_rev + 1);
+            ep.publish().unwrap()
+        };
+        assert!(package != self.package);
+        self.sender(sender_rev)
+            .review_transition(Action::Retire)
+            .unwrap()
+            .confirm(&self.recipient, &self.service, verified)
+            .unwrap();
+        {
+            let mut sender = self.sender(sender_rev + 1);
+            assert_eq!(sender.state(), Ok(State::Ready));
+            assert_eq!(
+                sender.seal(&self.package, id, b"spent"),
+                Err(Failure::Conflict)
+            );
+            assert_eq!(
+                sender.seal(&package, verified.0, b"stale"),
+                Err(Failure::Conflict)
+            );
+            sender.seal(&package, id, &[id as u8; 4096]).unwrap();
+        }
+        self.sender(sender_rev + 2).sealed().unwrap().1.clone()
     }
 }
 
@@ -103,6 +177,63 @@ fn nonoverlapping_delivery_and_exact_receipt_recovery() {
 }
 
 #[test]
+fn expiry_alone_neither_retires_nor_rotates() {
+    let f = Fixture::new();
+    let mut queue = Mailbox::new(f.sender.pin.clone(), f.recipient.pin.clone());
+    queue.put(f.sender.pin.bound_caller(), &f.wire).unwrap();
+    queue.advance(crate::queue::TTL_SECONDS).unwrap();
+    assert!(
+        queue
+            .peek(f.recipient.pin.bound_caller())
+            .unwrap()
+            .is_none()
+    );
+    let (used, delivery) = {
+        let mut sender = f.sender(3);
+        assert!(sender.sealed().unwrap().1 == &f.wire);
+        let review = sender.review_transition(Action::Retire).unwrap();
+        (review.publication_used().unwrap(), review.delivery())
+    };
+    {
+        let mut recipient = f.open(3);
+        assert!(recipient.publish().unwrap() == f.package);
+        assert!(recipient.review_withdrawal((used.0, [0; 32])).is_err());
+        let review = recipient.review_withdrawal(used).unwrap();
+        assert_eq!(review.publication_used(), used);
+        assert_eq!(
+            review.confirm(&f.recipient, &f.service),
+            Err(Failure::Route)
+        );
+        assert_eq!(recipient.revision(), 3);
+        recipient
+            .review_withdrawal(used)
+            .unwrap()
+            .confirm(&f.sender, &f.service)
+            .unwrap();
+    }
+    let package = {
+        let mut recipient = f.open(4);
+        assert_eq!(recipient.replay_floor(), Ok(7));
+        assert_eq!(recipient.accept(f.wire.clone()), Err(Failure::Conflict));
+        assert!(recipient.confirm_head(&f.wire).is_err());
+        assert!(recipient.receipt_ids().unwrap().is_empty());
+        assert!(recipient.review_withdrawal((8, used.1)).is_err());
+        recipient.publish().unwrap()
+    };
+    let next = {
+        let mut sender = f.sender(3);
+        sender
+            .review_transition(Action::Retire)
+            .unwrap()
+            .confirm(&f.recipient, &f.service, delivery)
+            .unwrap();
+        sender.seal(&package, 8, b"next").unwrap();
+        sender.sealed().unwrap().1.clone()
+    };
+    assert_eq!(f.open(4).accept(next), Ok(Delivery::Accepted(8)));
+}
+
+#[test]
 fn interruption_after_reservation_never_reinstalls_the_bundle() {
     let f = Fixture::new();
     f.open(3).begin_open(f.wire.clone()).unwrap();
@@ -126,4 +257,94 @@ fn failed_mls_open_locks_publication_across_restart() {
     assert_eq!(ep.accept(f.wire.clone()), Err(Failure::NeedsNewSession));
     assert!(ep.read_accepted(7).is_err());
     assert!(ep.confirm_head(&f.wire).is_err());
+}
+
+#[test]
+fn reviewed_rotation_capacity_and_pruning_keep_latest_ack() {
+    let f = Fixture::new();
+    assert_eq!(f.open(3).accept(f.wire.clone()), Ok(Delivery::Accepted(7)));
+    let mut rev = 5;
+    let mut latest = f.wire.clone();
+    for id in 8..=10 {
+        let next = f.next(3 + 2 * (id - 8), rev, Action::Rotate, id);
+        let mut recipient = f.open(rev + 1);
+        assert_eq!(recipient.accept(next.clone()), Ok(Delivery::Accepted(id)));
+        assert!(recipient.confirm_head(&latest).is_err());
+        assert!(recipient.read_accepted(7).unwrap().as_slice() == b"synthetic body");
+        latest = next;
+        rev += 3;
+    }
+    let mut ep = f.open(rev);
+    assert_eq!(ep.receipt_ids(), Ok(vec![7, 8, 9, 10]));
+    assert!(matches!(
+        ep.review_transition(Action::Rotate),
+        Err(Failure::Full)
+    ));
+    assert!(ep.review_prune(MAX_RECEIPTS).is_err());
+    let mut stale = f.open(rev);
+    let review = stale.review_prune(1).unwrap();
+    {
+        let prune = ep.review_prune(2).unwrap();
+        assert_eq!(
+            prune.selected().map(|(id, _)| id).collect::<Vec<_>>(),
+            vec![7, 8]
+        );
+    }
+    assert_eq!(ep.revision(), rev);
+    assert_eq!(
+        ep.review_prune(2)
+            .unwrap()
+            .confirm(&f.recipient, &f.service),
+        Err(Failure::Route)
+    );
+    ep.review_prune(2)
+        .unwrap()
+        .confirm(&f.sender, &f.service)
+        .unwrap();
+    assert_eq!(
+        review.confirm(&f.sender, &f.service),
+        Err(Failure::Conflict)
+    );
+    drop(stale);
+    drop(ep);
+    let mut ep = f.open(rev + 1);
+    assert_eq!(ep.receipt_ids(), Ok(vec![9, 10]));
+    assert_eq!(ep.replay_floor(), Ok(10));
+    assert!(ep.read_accepted(7).is_err());
+    assert!(ep.read_accepted(9).unwrap().as_slice() == [9; 4096]);
+    assert!(ep.confirm_head(&latest).is_ok());
+    assert_eq!(ep.accept(f.wire.clone()), Err(Failure::Conflict));
+    drop(ep);
+    let next = f.next(9, rev + 1, Action::Rotate, 11);
+    assert_eq!(f.open(rev + 2).accept(next), Ok(Delivery::Accepted(11)));
+}
+
+#[test]
+fn interrupted_opening_requires_verified_replacement_and_newer_id() {
+    let f = Fixture::new();
+    f.open(3).begin_open(f.wire.clone()).unwrap();
+    {
+        let mut ep = f.open(4);
+        assert!(ep.review_transition(Action::Rotate).is_err());
+        let review = ep.review_transition(Action::Replace).unwrap();
+        let (id, mut digest) = review.delivery();
+        digest[0] ^= 1;
+        assert_eq!(
+            review.confirm(&f.sender, &f.service, (id, digest)),
+            Err(Failure::Conflict)
+        );
+        assert_eq!(ep.state(), Ok(State::Opening(7)));
+        assert!(ep.publish().is_err());
+    }
+    let next = f.next(3, 4, Action::Replace, 8);
+    {
+        let mut recipient = f.open(5);
+        assert_eq!(recipient.accept(f.wire.clone()), Err(Failure::Conflict));
+        assert!(recipient.confirm_head(&f.wire).is_err());
+        assert_eq!(recipient.accept(next.clone()), Ok(Delivery::Accepted(8)));
+    }
+    let ep = f.open(7);
+    assert!(ep.confirm_head(&next).is_ok());
+    assert_eq!(ep.receipt_ids(), Ok(vec![8]));
+    assert!(ep.read_accepted(7).is_err());
 }

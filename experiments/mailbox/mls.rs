@@ -26,6 +26,16 @@ pub(crate) struct Identity {
 pub(crate) struct Publication(KeyPackageBundle);
 
 impl Publication {
+    pub(crate) fn reference(&self) -> Result<[u8; 32], Error> {
+        self.0
+            .key_package()
+            .hash_ref(OpenMlsRustCrypto::default().crypto())
+            .map_err(|_| Error::LocalMls)?
+            .as_slice()
+            .try_into()
+            .map_err(|_| Error::InvalidPackage)
+    }
+
     fn install<S: StorageProvider>(
         &self,
         provider: &impl OpenMlsProvider<StorageProvider = S>,
@@ -166,6 +176,26 @@ pub struct Envelope {
 }
 
 impl Envelope {
+    /// The single joiner's MLS reference also identifies packages consumed
+    /// by v1 senders, which persisted only the resulting envelope.
+    pub(crate) fn package_reference(&self) -> Result<[u8; 32], Error> {
+        let MlsMessageBodyIn::Welcome(welcome) =
+            MlsMessageIn::tls_deserialize_exact(&*self.welcome)
+                .map_err(|_| Error::InvalidWelcome)?
+                .extract()
+        else {
+            return Err(Error::InvalidWelcome);
+        };
+        let [secret] = welcome.secrets() else {
+            return Err(Error::InvalidWelcome);
+        };
+        secret
+            .new_member()
+            .as_slice()
+            .try_into()
+            .map_err(|_| Error::InvalidWelcome)
+    }
+
     pub fn size(&self) -> usize {
         self.welcome.len() + self.message.len()
     }
@@ -224,13 +254,20 @@ impl Device {
             .map_err(|_| Error::LocalMls)
     }
 
-    pub fn seal(
+    pub(crate) fn package_reference(
         &self,
         recipient: &Pin,
-        package: &[u8],
-        id: u64,
-        text: &[u8],
-    ) -> Result<Envelope, Error> {
+        bytes: &[u8],
+    ) -> Result<[u8; 32], Error> {
+        self.validated_package(recipient, bytes)?
+            .hash_ref(self.provider.crypto())
+            .map_err(|_| Error::LocalMls)?
+            .as_slice()
+            .try_into()
+            .map_err(|_| Error::InvalidPackage)
+    }
+
+    fn validated_package(&self, recipient: &Pin, package: &[u8]) -> Result<KeyPackage, Error> {
         let MlsMessageBodyIn::KeyPackage(package) = MlsMessageIn::tls_deserialize_exact(package)
             .map_err(|_| Error::InvalidPackage)?
             .extract()
@@ -247,7 +284,17 @@ impl Device {
         if !recipient.matches(leaf.credential(), leaf.signature_key().as_slice()) {
             return Err(Error::WrongRecipient);
         }
+        Ok(package)
+    }
 
+    pub fn seal(
+        &self,
+        recipient: &Pin,
+        package: &[u8],
+        id: u64,
+        text: &[u8],
+    ) -> Result<Envelope, Error> {
+        let package = self.validated_package(recipient, package)?;
         let config = MlsGroupCreateConfig::builder()
             .ciphersuite(SUITE)
             .use_ratchet_tree_extension(true)

@@ -1,4 +1,4 @@
-//! One directed delivery per disposable profile. The host supplies two unique
+//! Sequential deliveries on one directed route. The host supplies two unique
 //! random keys, exclusive directory access and an independently retained revision.
 //! Never restore an old profile or lower the revision to recover an interruption.
 //! Local storage and MLS work are blocking, including inside `receive`.
@@ -14,7 +14,12 @@ use serde::{Deserialize, Serialize};
 use std::{fs, path::Path};
 use zeroize::{Zeroize, Zeroizing};
 
-const LIMIT: usize = 128 * 1024;
+mod lifecycle;
+use lifecycle::History;
+pub use lifecycle::{Action, MAX_RECEIPTS, MAX_RETIRED, PruneReview, Transition, Withdrawal};
+
+// Four full JSON receipts, one locked bundle and the reviewed route.
+const LIMIT: usize = 320 * 1024;
 const VERSION: u8 = 1;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -38,7 +43,7 @@ pub enum State {
     Ready,
     Published,
     Sealed(u64),
-    /// Terminal. Never retry MLS or issue an acknowledgement.
+    /// Terminal for this package. Only a reviewed replacement can proceed.
     Opening(u64),
     Accepted(u64),
 }
@@ -131,6 +136,9 @@ struct Snapshot {
     local: Binding,
     route: Option<Route>,
     phase: Phase,
+    // Omission preserves the exact v1 encoding used by `current`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    history: Option<History>,
 }
 
 fn valid(wire: &Envelope) -> bool {
@@ -139,13 +147,15 @@ fn valid(wire: &Envelope) -> bool {
 
 impl Snapshot {
     fn validate(&self, revision: u64) -> Result<(), Failure> {
-        if self.version != VERSION {
-            return Err(Failure::Invalid);
-        }
         if let Some(route) = &self.route {
             route.validate(&self.local)?;
         } else if !matches!(self.phase, Phase::Unbound) {
             return Err(Failure::Route);
+        }
+        match (self.version, &self.history) {
+            (VERSION, None) => (),
+            (2, Some(history)) => return history.validate(self, revision),
+            _ => return Err(Failure::Invalid),
         }
         match (&self.phase, revision, self.local.role) {
             (Phase::Unbound, 1, _) if self.route.is_none() => Ok(()),
@@ -307,6 +317,7 @@ impl Endpoint {
             local,
             route: None,
             phase: Phase::Unbound,
+            history: None,
         };
         write(
             &mut Store::open(&data, *state).map_err(|_| Failure::Storage)?,
@@ -393,8 +404,15 @@ impl Endpoint {
     }
 
     fn advance(&mut self, phase: Phase) -> Result<(), Failure> {
-        self.uncertain = true;
         self.snapshot.phase = phase;
+        self.commit()
+    }
+
+    fn commit(&mut self) -> Result<(), Failure> {
+        self.uncertain = true;
+        if let Some(history) = &mut self.snapshot.history {
+            history.revision = self.revision + 1;
+        }
         self.snapshot.validate(self.revision + 1)?;
         write(&mut self.store, self.revision, &encode(&self.snapshot)?)?;
         self.revision += 1;
@@ -457,6 +475,24 @@ impl Endpoint {
         {
             return Err(Failure::Invalid);
         }
+        if let Some(history) = &self.snapshot.history {
+            if id <= history.floor {
+                return Err(Failure::Conflict);
+            }
+            if history.retired.len() >= MAX_RETIRED {
+                return Err(Failure::Full);
+            }
+            let reference = self
+                .mls
+                .package_reference(&recipient, package)
+                .map_err(|error| match error {
+                    mls::Error::WrongRecipient => Failure::Route,
+                    _ => Failure::Invalid,
+                })?;
+            if history.retired.contains(&reference) {
+                return Err(Failure::Conflict);
+            }
+        }
         let wire =
             self.mls
                 .seal_once(&recipient, package, id, body)
@@ -498,10 +534,25 @@ impl Endpoint {
         if !valid(&head) {
             return Err(Failure::Invalid);
         }
-        match &self.snapshot.phase {
-            Phase::Published(_) => (),
+        let publication = match &self.snapshot.phase {
+            Phase::Published(bundle) => bundle,
             Phase::Opening(..) => return Err(Failure::NeedsNewSession),
             _ => return Err(Failure::Conflict),
+        };
+        if let Some(history) = &self.snapshot.history {
+            if head.id <= history.floor {
+                return Err(Failure::Conflict);
+            }
+            if history.records.len() >= MAX_RECEIPTS {
+                return Err(Failure::Full);
+            }
+            // Even a relabelled old Welcome must not burn the new package.
+            // This checks routing only; authentication still requires MLS.
+            if head.package_reference().map_err(|_| Failure::Invalid)?
+                != publication.reference().map_err(|_| Failure::Invalid)?
+            {
+                return Err(Failure::Conflict);
+            }
         }
         let Phase::Published(bundle) = std::mem::replace(&mut self.snapshot.phase, Phase::Unbound)
         else {
@@ -513,7 +564,11 @@ impl Endpoint {
     }
 
     fn accept(&mut self, head: Envelope) -> Result<Delivery, Failure> {
-        if matches!(self.snapshot.phase, Phase::Accepted(..)) {
+        if matches!(
+            self.snapshot.phase,
+            Phase::Accepted(..) | Phase::Published(_)
+        ) && self.snapshot.latest().is_some_and(|wire| wire == &head)
+        {
             return Ok(Delivery::Recovered(self.confirm_head(&head)?.1));
         }
         self.begin_open(head)?;
@@ -565,7 +620,13 @@ impl Endpoint {
         self.route(Role::Recipient)?;
         match &self.snapshot.phase {
             Phase::Accepted(w, body) if w.id == id => Ok(Zeroizing::new(body.0.clone())),
-            _ => Err(Failure::Unknown),
+            _ => self
+                .snapshot
+                .older()
+                .iter()
+                .find(|r| r.wire.id == id)
+                .map(|r| Zeroizing::new(r.body.0.clone()))
+                .ok_or(Failure::Unknown),
         }
     }
 
@@ -575,7 +636,7 @@ impl Endpoint {
         &self,
         peek_invite: &str,
     ) -> Result<Option<Acknowledgement<'_>>, Error> {
-        if !matches!(self.state()?, State::Accepted(_)) {
+        if self.snapshot.latest().is_none() || matches!(self.state()?, State::Opening(_)) {
             return Err(Failure::Conflict.into());
         }
         self.peek(peek_invite)
@@ -587,8 +648,10 @@ impl Endpoint {
 
     fn confirm_head(&self, head: &Envelope) -> Result<Acknowledgement<'_>, Failure> {
         self.route(Role::Recipient)?;
-        match &self.snapshot.phase {
-            Phase::Accepted(wire, _) if wire == head => Ok(Acknowledgement(self, wire.id)),
+        match self.snapshot.latest() {
+            Some(wire) if wire == head && !matches!(self.snapshot.phase, Phase::Opening(..)) => {
+                Ok(Acknowledgement(self, wire.id))
+            }
             _ => Err(Failure::Conflict),
         }
     }
