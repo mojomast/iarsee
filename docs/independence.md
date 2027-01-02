@@ -70,6 +70,61 @@ See [roadmap](../PLAN.md) and [existing platform procedure](../PORTING.md).
 
 ## Evidence and handoff · 2027-01-01
 
+### C7–C10 follow-up · `e2ce104` · distribution HOLD
+
+Three independent desktop reviews of `41673b3` led to `801c941` (Studio
+simulation and source lifetime), `748c673` (workspace revocation and
+identical item replacement), `7e75ef1` (protected comparison and completion)
+and `417591b` (selection checks at asynchronous boundaries). The second
+Windows build `dece086` saved the named poll but retained focus on a hidden
+input. The guarded walkthrough stopped before clicking on the unexpected
+screen. `58fb8e5` returns focus to the panel when the input disappears.
+
+| Worker follow-up | Integrated evidence | Remaining boundary |
+| --- | --- | --- |
+| G3 `e36c838` → `e2ce104` | [Returning creator](../experiments/mls/README.md#returning-creator-and-missing-chat): reversed replies, authorized fallback after timeout, revocation, wrong author and position, clean restore. | Supplied pins, authorization and retained history. In-memory scheduler acknowledgement precedes the separate clean checkpoint. |
+| S2 `49a4730` → `c0797e7` | [Poll creator](../crates/studio/tests/creator.rs): source and appearance edits, two independently reviewed packages, reordered votes, revocation and isolated remix. | In-memory synthetic actors and package bytes. |
+| W1 `3e58fa9` → `32f7a5c` | [Creative Studio round trip](../crates/workspaces/tests/creative_flow.rs): private restoration, independent activation, local edits and returned template without contents or grants. | Headless with a synthetic key. The graphical manager saves suggestions separately. |
+| M1 `b91e399` → `b52209c` | [Request and reply](../experiments/mailbox/round_trip.rs) on opposite routes reuse ID 1. Each accepted inbox has one entry after lost ACK recovery and both queues drain. | Parent retains sessions and keys. Idle client MLS providers survive until needed. Independent device restart and hosted transport remain open. |
+| Q2 `0f9aea2` → `21c24e7`, `020a172` | [V3 disposable probe](outbox-verification.md#optional-native-vault-probe) covers both definition stores and the earlier four credentials. | Compiled locally; execution reserved for a disposable hosted runner. |
+
+**Local verification:** 295 desktop tests with the user vault excluded,
+325 standalone tests and two additional native wall-clock cases = **622
+distinct Rust tests**. Strict Clippy, formatting, 26 Python tests and three
+frozen notices passed. The [privacy and delivery guide](privacy-and-delivery.md)
+describes what is retained, sent and exported.
+
+**Windows development ZIP:** `target/iarsee-e2ce104.zip`, 158 files,
+30,438,161 bytes, SHA-256
+`5c59d60b898b921153bcd7a5254d945f71543e3d1db685d48806d0b1f2674d2f`.
+The only changed entry from `dece086` is `iarsee.exe`. Signed package
+checks, eight worker checks, 22 packaged SDK tests, examples and the
+customized starter passed. One private desktop Lab trial on Windows 11,
+Core i7-14650HX (16 cores / 24 threads), reached a responsive window in
+0.790 s. Working set 128,024,576 bytes, private bytes 101,785,600,
+CPU 1.25% of a logical processor sampled over ten seconds. These are
+single-run observations.
+
+**Graphical evidence:** The 36 frames in
+`iarsee-qa-4423bc026d7a4bebbd4e7e779056615a` show
+[a named poll snapshot](screenshots/independence-studio-votes.png) retaining
+the active synthetic tally (Art 0, Science 2) and counter 1. The
+[second Creative Studio copy](screenshots/independence-workspace-copy.png)
+kept the Terminal suggestion and board-first order with a fresh revision
+and pending approval. All three Escape returns matched the initial
+composer pixel for pixel. The sprite canvas and preview were restored after
+undo-clear. The scripted 30.989 s includes deliberate capture delays.
+No clipboard, file picker, live participant or real vault interaction.
+The [calibrated walkthrough](../scripts/creator_journey.py) in `e364685`
+passed again in 29.914 s (36 frames, `iarsee-qa-01d8d273c3f54b458d0b2d63ae4a7875`).
+The preview launched from its own `Independence-5C59D60B` directory as
+PID 115520 without changing the foreground window. Five earlier previews
+remained responsive. Changes after `e2ce104` cover documentation, captures
+and the Windows test harness.
+
+Next: graphical receipt and remix across fresh profiles, physical input
+and monitor tests, independent persistent group and mailbox ownership.
+
 ### C7–C10 desktop integration · `41673b3` · distribution HOLD
 
 The four initiatives share the `integration/independence` branch and
