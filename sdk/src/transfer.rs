@@ -4,16 +4,44 @@
 //! no permission. Neither a review nor a delivery is a plugin wire object.
 
 use crate::shared::{
-    Error, Grant, Id, Permission, Replica, Status,
+    Error, Grant, Id, Participant, Permission, Replica, SharedApp, Status,
+    checklist::{CHECKLIST_SIZE, Checklist},
     pixel_board::{BOARD_SIDE, PixelBoard},
     poll::Poll,
+    sequencer::{ROWS, STEPS, Sequencer},
 };
 
 pub const DASHBOARD: &str = "example.dashboard/1";
 pub const GAME: &str = "example.game/1";
+pub const PATTERN_VIEWER: &str = "example.pattern-viewer/1";
+pub const LEADERBOARD: &str = "example.leaderboard/1";
+pub const TASK_WIDGET: &str = "example.task-widget/1";
+
+/// Single-player fixture. The host validates gameplay before committing each
+/// point. The first scorer owns this run; no operation sets an arbitrary total.
+#[derive(Clone, Default)]
+pub struct GameScore {
+    player: Option<Participant>,
+    points: u32,
+}
+
+impl SharedApp for GameScore {
+    const PACKAGE: &'static str = GAME;
+    type Operation = ();
+
+    fn transition(&self, author: Participant, _: &()) -> Result<Self, Error> {
+        if self.player.is_some_and(|player| player != author) {
+            return Err(Error::Unauthorized);
+        }
+        Ok(Self {
+            player: Some(author),
+            points: self.points.checked_add(1).ok_or(Error::Capacity)?,
+        })
+    }
+}
 
 /// Both grants include room, package, instance, pseudonym and generation.
-/// `resource` names the host's poll or sprite within the producer instance.
+/// `resource` names the host's source resource within the producer instance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Request {
     pub producer: Grant,
@@ -34,20 +62,35 @@ pub enum Direction {
 pub enum Source<'a> {
     Poll(&'a Replica<Poll>),
     Sprite(&'a Replica<PixelBoard>),
+    Pattern(&'a Replica<Sequencer>),
+    Score(&'a Replica<GameScore>),
+    Tasks(&'a Replica<Checklist>),
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Payload {
-    Tally { morning: u8, afternoon: u8 },
+    Tally {
+        morning: u8,
+        afternoon: u8,
+    },
     Sprite(Box<[[u8; BOARD_SIDE]; BOARD_SIDE]>),
+    /// Inert cells only, with no timing or playback instructions.
+    Pattern(Box<[[bool; STEPS]; ROWS]>),
+    Score(u32),
+    TaskCounts {
+        open: u8,
+        done: u8,
+    },
 }
 
 impl Payload {
     /// Logical data bytes, excluding host metadata.
     pub fn bytes(&self) -> usize {
         match self {
-            Self::Tally { .. } => 2,
+            Self::Tally { .. } | Self::TaskCounts { .. } => 2,
             Self::Sprite(_) => BOARD_SIDE * BOARD_SIDE,
+            Self::Pattern(_) => ROWS * STEPS,
+            Self::Score(_) => size_of::<u32>(),
         }
     }
 }
@@ -72,10 +115,7 @@ impl Quota {
     }
 }
 
-fn live<'a, A: crate::shared::SharedApp>(
-    replica: &'a Replica<A>,
-    request: &Request,
-) -> Result<&'a A, Error> {
+fn live<'a, A: SharedApp>(replica: &'a Replica<A>, request: &Request) -> Result<&'a A, Error> {
     if replica.participant() != request.producer.participant {
         return Err(Error::WrongScope);
     }
@@ -115,6 +155,9 @@ impl Review {
         let destination = match source {
             Source::Poll(_) => DASHBOARD,
             Source::Sprite(_) => GAME,
+            Source::Pattern(_) => PATTERN_VIEWER,
+            Source::Score(_) => LEADERBOARD,
+            Source::Tasks(_) => TASK_WIDGET,
         };
         if from.room != to.room || from.instance == to.instance || to.package != destination {
             return Err(Error::WrongScope);
@@ -146,6 +189,37 @@ impl Review {
                     }
                 }
                 Payload::Sprite(Box::new(rows))
+            }
+            Source::Pattern(replica) => {
+                let pattern = live(replica, &request)?;
+                let mut cells = Box::new([[false; STEPS]; ROWS]);
+                for (row, steps) in cells.iter_mut().enumerate() {
+                    for (step, cell) in steps.iter_mut().enumerate() {
+                        *cell = pattern
+                            .cell(row as u8, step as u8)
+                            .ok_or(Error::InvalidOperation)?;
+                    }
+                }
+                Payload::Pattern(cells)
+            }
+            Source::Score(replica) => {
+                let score = live(replica, &request)?;
+                if score.player != Some(request.producer.participant) {
+                    return Err(Error::Unauthorized);
+                }
+                Payload::Score(score.points)
+            }
+            Source::Tasks(replica) => {
+                let tasks = live(replica, &request)?;
+                let (mut open, mut done) = (0, 0);
+                for slot in 0..CHECKLIST_SIZE {
+                    match tasks.item(slot as u8) {
+                        Some((_, true)) => done += 1,
+                        Some((_, false)) => open += 1,
+                        None => {}
+                    }
+                }
+                Payload::TaskCounts { open, done }
             }
         };
         quota.check(payload.bytes())?;
@@ -193,7 +267,9 @@ impl Approved {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shared::{Participant, Scope, SharedApp, VERSION, pixel_board::Pixel, poll::Choice};
+    use crate::shared::{
+        Scope, VERSION, checklist::Item, pixel_board::Pixel, poll::Choice, sequencer::SetCell,
+    };
 
     fn grant(package: &'static str, id: u8) -> Grant {
         Grant {
@@ -290,6 +366,132 @@ mod tests {
             approved.deliver(request, source, &mut quota, allow),
             Ok(Payload::Sprite(Box::new(rows)))
         );
+    }
+
+    #[test]
+    fn pattern_is_an_inert_grid_for_the_viewer_only() {
+        let (request, pattern) = setup::<Sequencer>(
+            PATTERN_VIEWER,
+            SetCell {
+                row: 7,
+                step: 15,
+                active: true,
+            },
+        );
+        let mut cells = Box::new([[false; STEPS]; ROWS]);
+        cells[7][15] = true;
+        check_route(
+            request,
+            Source::Pattern(&pattern),
+            Payload::Pattern(cells),
+            128,
+        );
+    }
+
+    #[test]
+    fn only_the_player_can_export_the_committed_score() {
+        let (request, game) = setup::<GameScore>(LEADERBOARD, ());
+        check_route(request, Source::Score(&game), Payload::Score(1), 4);
+
+        let mut spectator = request.producer;
+        spectator.participant.pseudonym = [99; 32];
+        let mut other = Replica::<GameScore>::open(VERSION, spectator, 0).unwrap();
+        let producer = request.producer;
+        other
+            .receive(
+                1,
+                &game.propose(()).unwrap(),
+                producer.participant,
+                producer,
+            )
+            .unwrap();
+        assert_eq!(other.propose(()), Err(Error::Unauthorized));
+        assert!(matches!(
+            Review::prepare(
+                Request {
+                    producer: spectator,
+                    ..request
+                },
+                Source::Score(&other),
+                &Quota::new(1, 4),
+                allow
+            ),
+            Err(Error::Unauthorized)
+        ));
+    }
+
+    #[test]
+    fn task_review_and_delivery_disclose_only_counts() {
+        for (slot, label) in [(0, "private appointment"), (30, "confidential draft")] {
+            let (mut request, mut tasks) = setup::<Checklist>(
+                TASK_WIDGET,
+                Item {
+                    slot,
+                    label: label.into(),
+                    done: false,
+                },
+            );
+            let effect = tasks
+                .propose(Item {
+                    slot: 31,
+                    label: "another task".into(),
+                    done: true,
+                })
+                .unwrap();
+            let producer = request.producer;
+            tasks
+                .receive(2, &effect, producer.participant, producer)
+                .unwrap();
+            request.revision = 2;
+            check_route(
+                request,
+                Source::Tasks(&tasks),
+                Payload::TaskCounts { open: 1, done: 1 },
+                2,
+            );
+        }
+    }
+
+    fn check_route(request: Request, source: Source<'_>, expected: Payload, bytes: usize) {
+        let mut quota = Quota::new(1, bytes);
+        let wrong = Request {
+            consumer: grant(DASHBOARD, 3),
+            ..request
+        };
+        assert!(matches!(
+            Review::prepare(wrong, source, &quota, allow),
+            Err(Error::WrongScope)
+        ));
+        assert!(matches!(
+            Review::prepare(request, source, &Quota::new(1, bytes - 1), allow),
+            Err(Error::Capacity)
+        ));
+        let mut changed = request;
+        changed.consumer.generation += 1;
+        let pending = Review::prepare(request, source, &quota, allow)
+            .unwrap()
+            .approve();
+        assert_eq!(
+            pending.deliver(changed, source, &mut quota, allow),
+            Err(Error::Unauthorized)
+        );
+
+        let mut decisions = Vec::new();
+        let mut policy = |direction, target: &Request| {
+            decisions.push(direction);
+            target == &request
+        };
+        let review = Review::prepare(request, source, &quota, &mut policy).unwrap();
+        assert_eq!(review.preview(), (&request, &expected));
+        assert_eq!(
+            review
+                .approve()
+                .deliver(request, source, &mut quota, policy),
+            Ok(expected)
+        );
+        use Direction::{Export, Import};
+        assert_eq!(decisions, [Export, Import, Export, Import]);
+        assert_eq!((quota.transfers, quota.bytes), (0, 0));
     }
 
     #[test]
