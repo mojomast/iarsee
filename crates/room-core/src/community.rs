@@ -6,6 +6,9 @@
 use crate::{Error, MemberId, RoomId, group_status::Membership, printable};
 use std::sync::Arc;
 
+mod directory;
+pub use directory::{Directory, MAX_DIRECTORY_BYTES};
+
 pub const MAX_CHANNELS: usize = 128;
 pub const MAX_NAME_BYTES: usize = 80;
 
@@ -96,7 +99,9 @@ impl ChannelList {
             || host.member != access.actor
             || host.state != Membership::Current
             || host.generation == 0
-            || access.grants.len() > MAX_CHANNELS
+            || access.grants.len() > MAX_CHANNELS + 1
+            || (access.grants.len() > MAX_CHANNELS
+                && !access.grants.iter().any(|g| g.channel == self.community))
         {
             return None;
         }
@@ -284,6 +289,135 @@ mod tests {
         let mut list = ChannelList::new(ROOT);
         list.add(&access(&[GRANT]), A, "private").unwrap();
         list
+    }
+
+    const ROOT_GRANT: ChannelGrant = ChannelGrant {
+        channel: ROOT,
+        ..GRANT
+    };
+
+    #[test]
+    fn directory_restart_filters_revoked_names_and_downgraded_roles() {
+        let owner = access(&[ROOT_GRANT, GRANT]);
+        let mut directory = Directory::create(&owner, "Studio").unwrap();
+        directory.rename(&owner, "Workshop").unwrap();
+        directory.edit(&owner, A, Edit::Add("Secret")).unwrap();
+        let snapshot = directory.private_snapshot();
+        let grants = [
+            ChannelGrant {
+                generation: 8,
+                ..ROOT_GRANT
+            },
+            GRANT,
+        ];
+        let mut current = access(&grants);
+        current.host = Some(HostMembership {
+            role: Role::Member,
+            generation: 8,
+            ..HOST
+        });
+        let mut restored = Directory::restore_authenticated(&current, &snapshot).unwrap();
+        assert_eq!(restored.name(&current), Ok("Workshop"));
+        assert!(
+            restored
+                .channels(&current, Some("secret"))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(restored.name(&owner), Err(Error::Unauthorized));
+        assert_eq!(restored.rename(&current, "new"), Err(Error::Unauthorized));
+        assert_eq!(
+            restored.edit(&current, A, Edit::Remove),
+            Err(Error::Unauthorized)
+        );
+        assert!(Directory::restore_authenticated(&owner, &restored.private_snapshot()).is_err());
+        current.host.as_mut().unwrap().state = Membership::Removed;
+        assert!(restored.channels(&current, None).is_err());
+        assert!(Directory::restore_authenticated(&current, &snapshot).is_err());
+        assert!(Directory::restore_authenticated(&access(&[GRANT]), &snapshot).is_err());
+    }
+
+    #[test]
+    fn directory_full_size_round_trip_contains_no_policy() {
+        let mut grants = vec![ROOT_GRANT];
+        for n in 1..=MAX_CHANNELS {
+            grants.push(ChannelGrant {
+                channel: RoomId([n as u8; 16]),
+                ..GRANT
+            });
+        }
+        let owner = access(&grants);
+        let name = "é".repeat(MAX_NAME_BYTES / 2);
+        let mut dir = Directory::create(&owner, &name).unwrap();
+        for g in &grants[1..] {
+            dir.edit(&owner, g.channel, Edit::Add(&name)).unwrap();
+        }
+        let bytes = dir.private_snapshot();
+        assert!(bytes.len() <= MAX_DIRECTORY_BYTES);
+        let mut member = access(&[ROOT_GRANT]);
+        member.host.as_mut().unwrap().role = Role::Member;
+        assert!(Directory::create(&member, "Other").is_err());
+        let hidden = Directory::restore_authenticated(&member, &bytes).unwrap();
+        assert!(hidden.channels(&member, None).unwrap().is_empty());
+        assert_eq!(hidden.private_snapshot(), bytes);
+        let restored = Directory::restore_authenticated(&owner, &bytes).unwrap();
+        assert_eq!(restored.channels(&owner, None).unwrap().len(), MAX_CHANNELS);
+        let mut duplicate = bytes;
+        let last = duplicate.len() - MAX_NAME_BYTES - 17;
+        duplicate[last..last + 16].copy_from_slice(&A.0);
+        assert!(Directory::restore_authenticated(&owner, &duplicate).is_err());
+    }
+
+    #[test]
+    fn directory_removal_survives_restart_and_id_reuse() {
+        let mut who = access(&[ROOT_GRANT, GRANT]);
+        let mut directory = Directory::create(&who, "Studio").unwrap();
+        assert!(directory.can_add(&who, A));
+        directory.edit(&who, A, Edit::Add("Private")).unwrap();
+        who.host.as_mut().unwrap().role = Role::Moderator;
+        let mut restored =
+            Directory::restore_authenticated(&who, &directory.private_snapshot()).unwrap();
+        restored.edit(&who, A, Edit::Rename("Café")).unwrap();
+        assert_eq!(restored.channels(&who, Some("CAFÉ")).unwrap().len(), 1);
+        assert_eq!(
+            restored.edit(&who, A, Edit::Remove),
+            Err(Error::Unauthorized)
+        );
+        who.host = Some(HOST);
+        restored.edit(&who, A, Edit::Remove).unwrap();
+        let mut restarted =
+            Directory::restore_authenticated(&who, &restored.private_snapshot()).unwrap();
+        assert!(restarted.channels(&who, None).unwrap().is_empty());
+        assert!(!restarted.can_add(&who, A));
+        assert_eq!(
+            restarted.edit(&who, A, Edit::Add("Other")),
+            Err(Error::Unauthorized)
+        );
+    }
+
+    #[test]
+    fn directory_rejects_foreign_truncated_oversized_and_ambiguous_records() {
+        let who = access(&[ROOT_GRANT, GRANT]);
+        let mut directory = Directory::create(&who, "Studio").unwrap();
+        directory.edit(&who, A, Edit::Add("Name")).unwrap();
+        let snapshot = directory.private_snapshot();
+        let reject = |bytes: &[u8]| assert!(Directory::restore_authenticated(&who, bytes).is_err());
+        for n in 0..snapshot.len() {
+            reject(&snapshot[..n]);
+        }
+        reject(&vec![0; MAX_DIRECTORY_BYTES + 1]);
+        for index in [4, 5, 21, snapshot.len() - 1] {
+            let mut broken = snapshot.clone();
+            broken[index] = 0xff;
+            reject(&broken);
+        }
+        let mut broken = snapshot;
+        broken.push(0);
+        reject(&broken);
+        broken.pop();
+        let start = broken.len() - 21;
+        broken[start..start + 16].copy_from_slice(&ROOT.0);
+        reject(&broken);
     }
 
     #[test]
