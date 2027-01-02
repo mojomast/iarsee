@@ -251,6 +251,16 @@ for the caption, scrolling and timing checks. It creates a private Windows
 desktop and a separate evidence directory under `target`. The disposable
 profile and local Lab do not establish internet isolation.
 
+Add `--creator` for keyboard-driven creator captures. On the calibrated
+Windows 11 display (125%, 1493 × 934 captured window), use
+`--creator-journey` instead to exercise a bundled Studio draft, voting,
+Save As, Escape, workspace edits and local approval changes before drawing.
+The script posts messages only to the private test window. It checks
+reviewed control pixels before each click. A changed font, theme, scale or
+layout can stop the run. Inspect the last PNG and review the changed
+control before updating a reference in `scripts/creator_journey.py`.
+This path avoids the system clipboard, file pickers and vault.
+
 For additional manual checks use a dedicated interactive test session.
 The following commands can change focus even with `--behind`:
 

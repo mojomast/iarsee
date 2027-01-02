@@ -72,7 +72,7 @@ def exercise_pixels(key, snapshot):
         snapshot("pixels-" + stage)
 
 
-def creator_walkthrough(process, name, evidence, capture):
+def creator_walkthrough(process, name, evidence, capture, journey=False):
     hwnd = creator_window(process)
 
     def safe_window():
@@ -86,9 +86,9 @@ def creator_walkthrough(process, name, evidence, capture):
         if not safe_window():
             raise RuntimeError("Expected our background window on the private desktop")
 
-    def post(message, value):
+    def post(message, value, detail=1):
         check_window()
-        win32gui.PostMessage(hwnd, message, value, 1)
+        win32gui.PostMessage(hwnd, message, value, detail)
 
     def key(vk):
         post(win32con.WM_KEYDOWN, vk)
@@ -103,8 +103,9 @@ def creator_walkthrough(process, name, evidence, capture):
         path = evidence / f"{len(frames):02d}-{stage}.png"
         elapsed = round((time.monotonic() - started) * 1000)
         with redirect_stdout(None):  # Summarize the series instead of printing each full path.
-            capture(hwnd, str(path))
+            image = capture(hwnd, str(path))
         frames.append({"file": path.name, "elapsed_ms": elapsed})
+        return image
 
     check_window()
     style = win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE)
@@ -114,25 +115,36 @@ def creator_walkthrough(process, name, evidence, capture):
     try:
         time.sleep(.8)  # Wait for the welcome screen's first paint.
         key(win32con.VK_ESCAPE)
-        snapshot("composer")
+        composer = snapshot("composer")
         for command in ("/appstudio", "/workspaces", "/pixels"):
             for char in command:
                 post(win32con.WM_CHAR, ord(char))
             stage = command[1:]
             snapshot(stage + "-typed", .32)
             key(win32con.VK_RETURN)
-            snapshot(stage)
+            image = snapshot(stage)
+            if journey and command != "/pixels":
+                from scripts.creator_journey import exercise
+                exercise(hwnd, stage, image, post, snapshot)
             if command == "/pixels":
                 exercise_pixels(key, snapshot)
             key(win32con.VK_ESCAPE)
-            snapshot(stage + "-back")
+            back = snapshot(stage + "-back")
+            if journey:
+                # Ignore the composer caret, window chrome and status clocks.
+                area = (320, 110, 1170, 800)
+                if back.crop(area).tobytes() != composer.crop(area).tobytes():
+                    raise RuntimeError(f"Escape did not restore the Lab after {stage}")
+        if journey:
+            from scripts.creator_journey import verify_history
+            verify_history(evidence, frames)
         return frames
     finally:
         if safe_window():
             win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
 
 
-def run_creator(name, archive, evidence):
+def run_creator(name, archive, evidence, journey=False):
     # Check membership, then release our reference so the parent's job close
     # still kills the entire tree if PrintWindow or the application hangs.
     job = win32job.OpenJobObject(win32job.JOB_OBJECT_QUERY, False, name + "-processes")
@@ -159,7 +171,7 @@ def run_creator(name, archive, evidence):
         startup.wShowWindow = win32con.SW_SHOWNOACTIVATE
         process = subprocess.Popen([exe], cwd=exe.parent, env=env, startupinfo=startup)
         try:
-            frames = creator_walkthrough(process, name, evidence, capture)
+            frames = creator_walkthrough(process, name, evidence, capture, journey)
         finally:
             try:
                 process.wait(timeout=3)
@@ -174,7 +186,7 @@ def run_checks(name, archive, evidence, creator=False):
         raise RuntimeError("Private desktop required")
     # Children inherit the harness desktop. Never switch the input desktop.
     if creator:
-        return run_creator(name, archive, evidence)
+        return run_creator(name, archive, evidence, creator == "journey")
     with (evidence / "smoke.log").open("x", encoding="utf-8") as log:
         subprocess.run(
             [sys.executable, "-B", ROOT / "smoke.py", "--portable", archive,
@@ -192,8 +204,11 @@ def run_checks(name, archive, evidence, creator=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", type=Path)
-    parser.add_argument("--creator", action="store_true",
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--creator", action="store_true",
                         help="capture creator overlays for visual review instead of scroll and metrics checks")
+    mode.add_argument("--creator-journey", dest="creator", action="store_const", const="journey",
+                      help="also verify the 125%% Windows Studio and workspace interaction fixtures")
     parser.add_argument("--child", metavar="DESKTOP")
     args = parser.parse_args()
     archive = args.archive.resolve(strict=True)
@@ -215,7 +230,7 @@ def main():
         startup.lpDesktop = name
         child = [sys.executable, "-B", Path(__file__).resolve(), archive, "--child", name]
         if args.creator:
-            child.append("--creator")
+            child.append("--creator-journey" if args.creator == "journey" else "--creator")
         command = subprocess.list2cmdline(child)
         process, thread, _, _ = win32process.CreateProcess(
             sys.executable, command, None, None, True, win32con.CREATE_SUSPENDED, None, str(ROOT), startup
@@ -241,8 +256,9 @@ def main():
     if args.creator:
         manifest = evidence / "creator.json"
         frames = json.loads(manifest.read_text(encoding="utf-8"))
+        checks = "Studio votes and save, workspace copy, sprite history" if args.creator == "journey" else "overlays and sprite captures"
         print(f"{len(frames)} frames through {frames[-1]['elapsed_ms']} ms "
-              f"(overlays, paint, undo/redo, cancel clear, clear/undo, Esc). Review: {manifest}")
+              f"({checks}, Esc). Review: {manifest}")
     else:
         print((evidence / "metrics.json").read_text(encoding="utf-8"))
 
