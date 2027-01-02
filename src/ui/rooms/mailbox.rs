@@ -23,6 +23,8 @@ pub(in crate::ui) enum Op {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::ui) enum Choice {
+    LoadPreferences,
+    SavePreferences,
     SetMode(Mode),
     PageTo(Page),
     Pause,
@@ -77,6 +79,8 @@ enum Screen {
 
 #[derive(Default)]
 pub(super) struct Panel {
+    preference_job: Option<settings::PreferenceJob>,
+    preference_revision: Option<(Pin, u64)>,
     settings: Settings,
     approval: Option<settings::Preview>,
     contact: Contact,
@@ -109,6 +113,7 @@ impl Panel {
     }
 
     pub(super) fn close(&mut self) {
+        self.preference_job = None;
         // Signal cancellation before releasing the worker and its lease.
         self.screen = Screen::Closed;
         if let Some(host) = self.host.as_mut() {
@@ -357,6 +362,9 @@ impl Panel {
             return;
         };
         match choice {
+            LoadPreferences | SavePreferences => {
+                self.protected_settings(owner, choice == SavePreferences)
+            }
             SetMode(mode) => {
                 if mode != self.settings.prefs.mode {
                     self.configure(owner, mode, false);

@@ -1100,6 +1100,14 @@ impl Iarsee {
             rooms.layout_review = None;
         }
         let mut changed = rooms.poll_layout(visible) || stored;
+        let owner = rooms
+            .identity
+            .saved_owner(&rooms.service)
+            .filter(|_| visible && rooms.identity.busy().is_none());
+        if rooms.mailbox.poll_preferences(owner) {
+            rooms.keyboard = None;
+            changed = true;
+        }
         if rooms.groups.poll() {
             rooms.keyboard = None;
             self.dialog_scroll = ScrollHandle::default();

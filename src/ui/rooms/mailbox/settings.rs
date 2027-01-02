@@ -1,8 +1,10 @@
 //! Owner-scoped policy. Only preferences may cross launches; a snapshot,
 //! invitation, worker result or approval is never part of these settings.
 use super::{Choice, Invitation, Panel, Screen, adapter::*, worker};
+use crate::peers::identity::mailbox_preferences as protected;
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, SocketAddr};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -91,6 +93,12 @@ pub(super) struct Settings {
     pub page: Page,
 }
 
+pub(super) struct PreferenceJob {
+    owner: Pin,
+    saving: bool,
+    result: Receiver<protected::State>,
+}
+
 pub(super) fn location(address: SocketAddr) -> Option<&'static str> {
     match address.ip() {
         _ if address.port() == 0 => None,
@@ -110,6 +118,86 @@ pub(super) struct Preview {
 }
 
 impl Panel {
+    pub(super) fn protected_settings(&mut self, owner: Pin, saving: bool) {
+        let prefs = self.preferences(owner);
+        let expected = self.preference_revision.filter(|(pin, _)| *pin == owner);
+        if saving && expected.is_none() {
+            self.notice = Some("Load the saved settings before replacing them.");
+            return;
+        }
+        self.configure(owner, Mode::Off, false);
+        self.preference_revision = None;
+        let (tx, result) = mpsc::sync_channel(1);
+        let started = std::thread::Builder::new()
+            .name("mailbox preferences".into())
+            .spawn(move || {
+                let state = if let (true, Some((_, revision))) = (saving, expected) {
+                    let mode = match prefs.mode {
+                        Mode::Off => protected::Mode::Off,
+                        Mode::LocalOnly => protected::Mode::LocalOnly,
+                        Mode::ReceiveOnly => protected::Mode::ReceiveOnly,
+                        Mode::Manual => protected::Mode::Manual,
+                    };
+                    protected::write(owner, revision, mode, prefs.paused)
+                } else {
+                    protected::read(owner)
+                };
+                let _ = tx.send(state);
+            });
+        if started.is_ok() {
+            self.preference_job = Some(PreferenceJob {
+                owner,
+                saving,
+                result,
+            });
+            self.notice =
+                Some("Checking protected settings. Closing cannot undo a confirmed save.");
+        } else {
+            self.notice = Some("Mailbox off. Could not start the settings worker.");
+        }
+    }
+
+    pub(in crate::ui::rooms) fn poll_preferences(&mut self, owner: Option<Pin>) -> bool {
+        let Some(job) = &self.preference_job else {
+            return false;
+        };
+        if owner != Some(job.owner) || owner != self.owner {
+            self.close();
+            return true;
+        }
+        let result = job.result.try_recv();
+        if matches!(result, Err(TryRecvError::Empty)) {
+            return false;
+        }
+        let (pin, saving) = (job.owner, job.saving);
+        self.preference_job = None;
+        self.generation += 1;
+        self.notice = Some(match result {
+            Ok(state) if state.error.is_none() && state.revision.is_some() => {
+                self.preference_revision = state.revision.map(|r| (pin, r));
+                self.settings.prefs.mode = match state.mode {
+                    protected::Mode::Off => Mode::Off,
+                    protected::Mode::LocalOnly => Mode::LocalOnly,
+                    protected::Mode::ReceiveOnly => Mode::ReceiveOnly,
+                    protected::Mode::Manual => Mode::Manual,
+                };
+                self.settings.prefs.paused = state.paused && state.mode != protected::Mode::Off;
+                if saving {
+                    "Mode and pause saved. No service request was started."
+                } else if state.revision == Some(0) {
+                    "No settings saved. Choose a mode, then save it in Mailbox settings."
+                } else {
+                    "Loaded mode and pause only. Review the route before any request."
+                }
+            }
+            Ok(state) => state
+                .error
+                .unwrap_or("Mailbox off. Reload protected settings."),
+            Err(_) => "Mailbox off. The operation may have completed. Reload protected settings.",
+        });
+        true
+    }
+
     /// Install independently loaded preferences before opening, or replace
     /// them when the coordinator revokes access. This never starts a worker.
     pub(super) fn restore_preferences(&mut self, owner: Pin, prefs: Preferences) {
@@ -198,11 +286,23 @@ impl Panel {
     pub(super) fn controls(&self) -> Vec<Choice> {
         use Choice::*;
         let prefs = self.settings.prefs;
-        if self.owner.is_none() || !self.visible() {
+        if self.owner.is_none() || !self.visible() || self.preference_job.is_some() {
             return vec![];
         }
+        let storage = || {
+            let mut actions = vec![LoadPreferences];
+            if self
+                .preference_revision
+                .is_some_and(|(pin, _)| Some(pin) == self.owner)
+            {
+                actions.push(SavePreferences);
+            }
+            actions
+        };
         if prefs.paused {
-            return vec![Unpause, SetMode(Mode::Off)];
+            let mut actions = vec![Unpause, SetMode(Mode::Off)];
+            actions.extend(storage());
+            return actions;
         }
         if prefs.mode == Mode::Off || self.settings.page == Page::Settings {
             let mut actions = vec![
@@ -213,6 +313,7 @@ impl Panel {
             if prefs.mode != Mode::Off {
                 actions.extend([SetMode(Mode::Off), PageTo(Page::Main), Pause]);
             }
+            actions.extend(storage());
             return actions;
         }
         if self.settings.page != Page::Main {

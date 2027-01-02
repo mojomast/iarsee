@@ -339,7 +339,7 @@ fn preferences_are_owner_scoped_and_never_start_work() {
     let stored = serde_json::to_string(&prefs).unwrap();
     p.restore_preferences(owner, serde_json::from_str(&stored).unwrap());
     p.act(Op::Open, Some(owner), || panic!());
-    assert!(p.choices() == [Unpause, SetMode(Mode::Off)]);
+    assert!(p.choices() == [Unpause, SetMode(Mode::Off), LoadPreferences]);
     click(&mut p, Unpause);
     assert!(p.host.is_none() && matches!(p.screen, Screen::Start));
     click(&mut p, PageTo(Page::Settings));
