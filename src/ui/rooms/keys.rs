@@ -218,6 +218,18 @@ impl Rooms {
     }
 
     pub(super) fn focus_order(&self) -> FocusOrder {
+        if self.groups.visible() {
+            return FocusOrder {
+                targets: self.groups.order(),
+                opener: Some(Target::Button(Action::Groups(groups::Op::Open))),
+            };
+        }
+        if self.mailbox.visible() {
+            return FocusOrder {
+                targets: self.mailbox.order(),
+                opener: Some(Target::Button(Action::Mailbox(mailbox::Op::Open))),
+            };
+        }
         if let Some(review) = &self.layout_review {
             return FocusOrder {
                 targets: review.actions().into_iter().map(Target::Button).collect(),
@@ -279,6 +291,8 @@ impl Rooms {
                     let mut order = vec![
                         Button(Create),
                         Button(Join),
+                        Button(Groups(groups::Op::Open)),
+                        Button(Mailbox(mailbox::Op::Open)),
                         Button(SaveIdentity),
                         Button(RestoreIdentity),
                     ];

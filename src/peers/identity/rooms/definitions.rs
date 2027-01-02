@@ -5,6 +5,8 @@ use iarsee_studio::Project;
 use iarsee_workspaces::Template;
 
 mod history;
+#[path = "../../../ui/creator_storage/workspace_copy.rs"]
+pub(crate) mod workspace_copy;
 pub(crate) use history::{History, load_history, save_history};
 use history::{Record, Transaction};
 

@@ -119,6 +119,8 @@ impl Rooms {
         }
         if !visible
             || !matches!(self.stage, Stage::Home)
+            || self.groups.visible()
+            || self.mailbox.visible()
             || self.outbox.is_some()
             || self.identity.recovery.is_some()
             || self

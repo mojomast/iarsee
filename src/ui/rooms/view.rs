@@ -75,6 +75,12 @@ impl Iarsee {
             .child(tag("RECONNECT · SAME TWO DEVICES", t.accent))
             .child(note("Compare fingerprints again. A fresh chat starts with no app access. The interrupted chat and draft stay read-only; nothing is resent."))
             .when(rooms.previous.is_some(), |panel| panel.child(note("Reconnecting replaces the chat and draft currently under Previous chat.").text_color(rgb(t.warning)))));
+        if rooms.groups.visible() {
+            return panel.child(self.group_panel(cx));
+        }
+        if rooms.mailbox.visible() {
+            return panel.child(self.mailbox_panel(cx));
+        }
         if let Some(screen) = &rooms.outbox {
             return self.outbox_panel(panel, screen, cx);
         }
@@ -167,6 +173,11 @@ impl Iarsee {
                         .child(button("Create room", Action::Create, true))
                         .child(button("Join room", Action::Join, false)),
                 ))
+                .when(rooms.identity.busy().is_none() && rooms.identity.background_notice().is_none(), |panel| {
+                    panel.child(row().flex_wrap().gap_2()
+                        .child(button("Group rooms", Action::Groups(groups::Op::Open), false))
+                        .child(button("Mailbox", Action::Mailbox(mailbox::Op::Open), false)))
+                })
                 .child(
                     callout()
                         .child(tag("CURRENT DEVICE FINGERPRINT", t.accent))
@@ -531,6 +542,11 @@ impl Iarsee {
     }
 
     pub(in crate::ui) fn room_footer(&self, cx: &Context<Self>) -> AnyElement {
+        if self.rooms.groups.visible() || self.rooms.mailbox.visible() {
+            return self
+                .room_button("Back to LAN rooms", Action::Cancel, false, cx)
+                .into_any_element();
+        }
         if let Some(screen) = &self.rooms.outbox {
             return self
                 .room_button(
