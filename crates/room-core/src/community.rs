@@ -100,6 +100,23 @@ impl ChannelList {
             .collect()
     }
 
+    /// Search visible names in insertion order using Unicode lowercase substrings.
+    /// Queries must be printable and fit the name byte limit before trimming.
+    /// Supply fresh host access on each search; discard results on roster changes.
+    pub fn search<'a>(
+        &'a self,
+        access: &'a Access<'_>,
+        query: &str,
+    ) -> Result<Vec<&'a Channel>, Error> {
+        if !printable(query, MAX_NAME_BYTES) {
+            return Err(Error::Invalid);
+        }
+        let needle = query.trim().to_lowercase();
+        let mut matches = self.visible(access);
+        matches.retain(|channel| channel.name.to_lowercase().contains(needle.as_str()));
+        Ok(matches)
+    }
+
     /// Owners can add or remove channels; moderators and owners can rename.
     /// Each change also needs view and the matching grant for the target ID.
     pub fn apply(&mut self, access: &Access<'_>, id: RoomId, edit: Edit<'_>) -> Result<(), Error> {
@@ -279,6 +296,45 @@ mod tests {
         list.apply(&access(&grants), A, Edit::Remove).unwrap();
         assert!(list.visible(&who)[0].id == B);
         assert!(list.visible(&access(&read_only)).is_empty());
+    }
+
+    #[test]
+    fn search_bounds_raw_query_bytes_before_trimming() {
+        let mut list = populated();
+        let who = access(&[GRANT]);
+        let limit = "é".repeat(MAX_NAME_BYTES / 2);
+        list.apply(&who, A, Edit::Rename(&limit)).unwrap();
+        assert_eq!(list.search(&who, &limit).unwrap().len(), 1);
+        for query in ["", "  ", "a\nb", "\u{202e}x", &format!("{limit} ")] {
+            assert!(matches!(list.search(&who, query), Err(Error::Invalid)));
+        }
+    }
+
+    #[test]
+    fn search_rechecks_visibility_after_generation_change_and_removal() {
+        let mut list = populated();
+        let grants = [
+            GRANT,
+            ChannelGrant {
+                channel: B,
+                ..GRANT
+            },
+        ];
+        list.apply(&access(&grants), B, Edit::Add("Private Café"))
+            .unwrap();
+        let mut who = access(&grants[1..]);
+        who.host.as_mut().unwrap().role = Role::Member;
+        let hits = list.search(&who, "  RiVa  ").unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].id == B);
+        assert_eq!(list.search(&who, "CAFÉ").unwrap().len(), 1);
+        who.host.as_mut().unwrap().generation += 1;
+        assert!(list.search(&who, "CAFÉ").unwrap().is_empty());
+        who.host = Some(HostMembership {
+            state: Membership::Removed,
+            ..HOST
+        });
+        assert!(list.search(&who, "private").unwrap().is_empty());
     }
 
     #[test]
