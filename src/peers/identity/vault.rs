@@ -14,9 +14,11 @@ fn read_entry(bytes: &[u8]) -> Result<Entry, IdentityError> {
 }
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
-fn require_mailbox(profile: &Profile) -> Result<(), IdentityError> {
-    if profile.service != "com.mojomast.iarsee.native-mailbox.v1"
-        || profile.account.is_empty()
+fn require_replaceable(profile: &Profile) -> Result<(), IdentityError> {
+    if !matches!(
+        profile.service,
+        "com.mojomast.iarsee.native-mailbox.v1" | "com.mojomast.iarsee.native-group-custody.v1"
+    ) || profile.account.is_empty()
         || profile.account.contains('\0')
     {
         return Err(IdentityError::Vault);
@@ -206,7 +208,7 @@ mod platform {
             expected: &Entry,
             next: &Entry,
         ) -> Result<(), IdentityError> {
-            require_mailbox(profile)?;
+            require_replaceable(profile)?;
             let credential = Credential::find(&target(profile))?;
             checked_update(
                 credential.entry(),
@@ -332,7 +334,7 @@ mod platform {
             expected: &Entry,
             next: &Entry,
         ) -> Result<(), IdentityError> {
-            require_mailbox(profile)?;
+            require_replaceable(profile)?;
             let service = connect()?;
             let item = find(&service, profile)?;
             checked_update(
@@ -502,7 +504,7 @@ mod platform {
             expected: &Entry,
             next: &Entry,
         ) -> Result<(), IdentityError> {
-            require_mailbox(profile)?;
+            require_replaceable(profile)?;
             let mut item = Item(ptr::null_mut());
             let current = password(profile, Some(&mut item));
             checked_update(
@@ -575,7 +577,7 @@ mod tests {
     use std::cell::Cell;
 
     #[test]
-    fn only_the_mailbox_service_is_eligible() {
+    fn only_mailbox_and_group_custody_are_eligible() {
         let mut profile = Profile {
             directory: Default::default(),
             account: "mock".into(),
@@ -583,15 +585,18 @@ mod tests {
             #[cfg(target_os = "linux")]
             label: "mock",
         };
-        assert_eq!(require_mailbox(&profile), Ok(()));
+        assert_eq!(require_replaceable(&profile), Ok(()));
+        profile.service = "com.mojomast.iarsee.native-group-custody.v1";
+        assert_eq!(require_replaceable(&profile), Ok(()));
         for service in [
             "com.mojomast.iarsee.tailcat.v1",
             "com.mojomast.iarsee.native-rooms.v1",
             "com.mojomast.iarsee.native-mailbox.v1.extra",
             "com.mojomast.iarsee.native-mailbox.v1\0",
+            "com.mojomast.iarsee.native-group-custody.v1.extra",
         ] {
             profile.service = service;
-            assert_eq!(require_mailbox(&profile), Err(IdentityError::Vault));
+            assert_eq!(require_replaceable(&profile), Err(IdentityError::Vault));
         }
     }
 
