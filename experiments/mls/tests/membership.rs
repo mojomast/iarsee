@@ -53,7 +53,7 @@ impl Device {
         package
     }
 
-    fn join(&self, welcome: &mls::MlsMessageOut, expected: &[&Pin]) -> mls::MlsGroup {
+    fn stage_welcome(&self, welcome: &mls::MlsMessageOut) -> mls::StagedWelcome {
         let mls::MlsMessageBodyIn::Welcome(welcome) =
             mls::MlsMessageIn::tls_deserialize_exact(welcome.to_bytes().unwrap())
                 .unwrap()
@@ -64,8 +64,11 @@ impl Device {
         let config = mls::MlsGroupJoinConfig::builder()
             .use_ratchet_tree_extension(true)
             .build();
-        let staged =
-            mls::StagedWelcome::new_from_welcome(&self.provider, &config, welcome, None).unwrap();
+        mls::StagedWelcome::new_from_welcome(&self.provider, &config, welcome, None).unwrap()
+    }
+
+    fn join(&self, welcome: &mls::MlsMessageOut, expected: &[&Pin]) -> mls::MlsGroup {
+        let staged = self.stage_welcome(welcome);
         let pins: Vec<_> = staged
             .members()
             .map(|m| pin(&m.credential, &m.signature_key))
@@ -73,6 +76,42 @@ impl Device {
         assert_eq!(pins.len(), expected.len());
         assert!(expected.iter().all(|p| pins.contains(p)));
         staged.into_group(&self.provider).unwrap()
+    }
+
+    // Review the selected Add and the intended local device before installing
+    // a group. A different approved leaf in the same Welcome cannot stand in.
+    fn review(
+        &self,
+        staged: &mls::StagedWelcome,
+        policy: &Membership,
+        accepted: &mls::MlsGroup,
+        intended: &Pin,
+    ) -> Result<(), Error> {
+        policy.check_roster(&roster(accepted))?;
+        let admission = policy.history().back().ok_or(Error::ApprovalRequired)?;
+        let head = policy.head();
+        if admission.action != Action::Admitted || admission.revision != head.revision() {
+            return Err(Error::StaleHead);
+        }
+        let local = staged
+            .members()
+            .find(|m| m.index == staged.own_leaf_index())
+            .ok_or(Error::WrongDevice)?;
+        if intended != &self.pin
+            || intended != &admission.subject
+            || pin(&local.credential, &local.signature_key) != *intended
+            || leaf_pin(staged.welcome_sender().map_err(|_| Error::WrongDevice)?) != admission.actor
+        {
+            return Err(Error::WrongDevice);
+        }
+        let context = staged.group_context();
+        if context.group_id() != accepted.group_id() || context.epoch() != accepted.epoch() {
+            return Err(Error::WrongEpoch);
+        }
+        if !staged.members().eq(accepted.members()) {
+            return Err(Error::WrongRoster);
+        }
+        Ok(())
     }
 }
 
@@ -137,15 +176,19 @@ fn bootstrap([alice, bob, carol]: [&Device; 3]) -> (Membership, [mls::MlsGroup; 
     (policy, [a, b, c])
 }
 
+fn decode(wire: &mls::MlsMessageOut) -> mls::ProtocolMessage {
+    mls::MlsMessageIn::tls_deserialize_exact(wire.to_bytes().unwrap())
+        .unwrap()
+        .try_into_protocol_message()
+        .unwrap()
+}
+
 fn process(
     reader: &Device,
     group: &mut mls::MlsGroup,
     wire: &mls::MlsMessageOut,
 ) -> mls::ProcessedMessage {
-    let msg = mls::MlsMessageIn::tls_deserialize_exact(wire.to_bytes().unwrap())
-        .unwrap()
-        .try_into_protocol_message()
-        .unwrap();
+    let msg = decode(wire);
     assert_eq!(msg.group_id(), group.group_id());
     assert_eq!(msg.epoch(), group.epoch());
     let processed = group.process_message(&reader.provider, msg).unwrap();
@@ -183,7 +226,9 @@ fn select(
     let mls::ProcessedMessageContent::StagedCommitMessage(staged) = processed.into_content() else {
         panic!("expected Commit")
     };
-    assert_eq!(staged.queued_proposals().count(), 1);
+    if staged.queued_proposals().count() != 1 {
+        return Err(Error::InvalidChange);
+    }
     if let Some(leaf) = staged.update_path_leaf_node() {
         assert!(leaf_pin(leaf) == actor);
     }
@@ -193,7 +238,7 @@ fn select(
         assert_eq!(add.sender(), &origin);
         subject = leaf_pin(add.add_proposal().key_package().leaf_node());
         Change::Admit {
-            invitation: invitation.unwrap(),
+            invitation: invitation.ok_or(Error::ApprovalRequired)?,
             added: &subject,
         }
     } else {
@@ -233,6 +278,141 @@ fn select(
         .merge_staged_commit(&reader.provider, *staged)
         .unwrap();
     policy.accept(pending, roster(group), 10)
+}
+
+// MLS application traffic is group-wide. Check both local views and the
+// authenticated original sender before handing plaintext to the test.
+fn deliver(
+    policy: &Membership,
+    (author, sending): (&Device, &mut mls::MlsGroup),
+    (reader, receiving): (&Device, &mut mls::MlsGroup),
+    body: &[u8],
+) -> Result<mls::MlsMessageOut, Error> {
+    for (device, group) in [(author, &*sending), (reader, &*receiving)] {
+        policy.check_roster(&roster(group))?;
+        if sender(group, &mls::Sender::Member(group.own_leaf_index())) != device.pin {
+            return Err(Error::WrongDevice);
+        }
+    }
+    let wire = sending
+        .create_message(&author.provider, &author.signer, body)
+        .unwrap();
+    let msg = process(reader, receiving, &wire);
+    assert!(sender(receiving, msg.sender()) == author.pin);
+    let mls::ProcessedMessageContent::ApplicationMessage(payload) = msg.into_content() else {
+        panic!("expected application message")
+    };
+    assert_eq!(payload.into_bytes(), body);
+    Ok(wire)
+}
+
+#[test]
+fn members_exchange_across_an_admin_removal_while_the_creator_is_absent() {
+    let [alice, bob, carol, dana] = ["Alice", "Bob", "Carol", "Dana"].map(Device::new);
+    let (mut policy, [a, mut b, mut c]) = bootstrap([&alice, &bob, &carol]);
+    drop((alice, a));
+
+    let offer = policy
+        .invite(&policy.head(), &bob.pin, &dana.pin, 1, 20)
+        .unwrap();
+    policy.approve(&offer, &dana.pin, 2).unwrap();
+    let (add, welcome, _) = b
+        .add_members(&bob.provider, &bob.signer, &[dana.package(&bob)])
+        .unwrap();
+    select(
+        &mut policy,
+        offer.base(),
+        &carol,
+        &mut c,
+        &add,
+        Some(&offer),
+    )
+    .unwrap();
+    b.merge_pending_commit(&bob.provider).unwrap();
+
+    let staged = dana.stage_welcome(&welcome);
+    assert_eq!(
+        dana.review(&staged, &policy, &c, &carol.pin),
+        Err(Error::WrongDevice)
+    );
+    dana.review(&staged, &policy, &c, offer.candidate())
+        .unwrap();
+    let mut d = staged.into_group(&dana.provider).unwrap();
+    // StagedWelcome exposes the context and members; check the actual epoch
+    // authenticator immediately after installation, before exchanging data.
+    policy.check_roster(&roster(&d)).unwrap();
+    deliver(&policy, (&carol, &mut c), (&dana, &mut d), b"ready?").unwrap();
+    deliver(&policy, (&dana, &mut d), (&carol, &mut c), b"ready").unwrap();
+
+    let base = policy.head();
+    let (remove, _, _) = b
+        .remove_members(&bob.provider, &bob.signer, &[d.own_leaf_index()])
+        .unwrap();
+    select(&mut policy, &base, &carol, &mut c, &remove, None).unwrap();
+    b.merge_pending_commit(&bob.provider).unwrap();
+    let decision = policy.history().back().unwrap();
+    assert_eq!(decision.action, Action::Removed);
+    assert!(decision.actor == bob.pin && decision.subject == dana.pin);
+    assert_eq!(policy.role(&dana.pin), None);
+    assert_eq!(policy.head().epoch(), base.epoch() + 1);
+
+    // Even withholding the removal from Dana cannot give her the next
+    // epoch. Feed OpenMLS the exact ciphertext a survivor just opened.
+    let later = deliver(&policy, (&carol, &mut c), (&bob, &mut b), b"still here?").unwrap();
+    assert_eq!(policy.check_roster(&roster(&d)), Err(Error::WrongEpoch));
+    assert!(d.process_message(&dana.provider, decode(&later)).is_err());
+    let mls::ProcessedMessageContent::StagedCommitMessage(removal) =
+        process(&dana, &mut d, &remove).into_content()
+    else {
+        panic!("missing removal")
+    };
+    d.merge_staged_commit(&dana.provider, *removal).unwrap();
+    assert!(!d.is_active());
+    let reply = deliver(&policy, (&bob, &mut b), (&carol, &mut c), b"yes").unwrap();
+    assert!(d.process_message(&dana.provider, decode(&reply)).is_err());
+}
+
+#[test]
+fn one_approved_recipient_cannot_cover_a_bundled_add_or_its_traffic() {
+    let [alice, bob, carol, dana, extra] =
+        ["Alice", "Bob", "Carol", "Dana", "Extra"].map(Device::new);
+    let (mut policy, [_, mut b, mut c]) = bootstrap([&alice, &bob, &carol]);
+    let offer = policy
+        .invite(&policy.head(), &bob.pin, &dana.pin, 1, 20)
+        .unwrap();
+    policy.approve(&offer, &dana.pin, 2).unwrap();
+    let (add, _, _) = b
+        .add_members(
+            &bob.provider,
+            &bob.signer,
+            &[dana.package(&bob), extra.package(&bob)],
+        )
+        .unwrap();
+    assert_eq!(
+        select(
+            &mut policy,
+            offer.base(),
+            &carol,
+            &mut c,
+            &add,
+            Some(&offer)
+        ),
+        Err(Error::InvalidChange)
+    );
+    assert!(policy.head() == *offer.base());
+    policy.check_roster(&roster(&c)).unwrap();
+
+    // Fault injection: the committer installs its rejected branch locally.
+    // Neither sending nor receiving on that branch passes the policy gate.
+    b.merge_pending_commit(&bob.provider).unwrap();
+    assert_eq!(
+        deliver(&policy, (&bob, &mut b), (&carol, &mut c), b"fork").err(),
+        Some(Error::WrongEpoch)
+    );
+    assert_eq!(
+        deliver(&policy, (&carol, &mut c), (&bob, &mut b), b"private").err(),
+        Some(Error::WrongEpoch)
+    );
 }
 
 #[test]
