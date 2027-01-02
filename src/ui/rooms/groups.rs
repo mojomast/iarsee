@@ -1,7 +1,7 @@
 //! Group Rooms are independent of the two-device LAN service.
 //!
 //! In `rooms`, set `self.groups.host = Some(groups::bridge::Host { ... })` while closed.
-//! Call `groups.poll()` on each window tick; notify on true. The independent
+//! Call `groups.poll(device)` on each window tick; notify on true. The independent
 //! host owns the watch sender. Signal on device/roster/session changes; drop
 //! it on shutdown. Close and clear `host` before switching identities.
 //! For an already paired Recovery installation set only `Host::recovery`.
@@ -18,8 +18,16 @@ use model::{
     setup::{self, Field, Step},
 };
 
+/// Returns only independently verified, currently leased assignments.
+/// Both calls must be nonblocking. The worker must recheck before installation.
+pub(super) trait Provisioner {
+    fn current(&self) -> Option<setup::VerifiedAssignments>;
+    fn submit(&mut self, plan: setup::Plan, verified: setup::VerifiedAssignments) -> bool;
+}
+
 #[derive(Default)]
 pub(super) struct Panel {
+    pub(super) provisioner: Option<Box<dyn Provisioner>>,
     state: Model,
     pub(super) host: Option<bridge::Host>,
     worker: Option<bridge::Worker>,
@@ -38,13 +46,17 @@ impl Panel {
         })
     }
 
-    pub(super) fn poll(&mut self) -> bool {
+    pub(super) fn poll(&mut self, device: Option<Fingerprint>) -> bool {
+        let current = self.provisioner.as_ref().and_then(|p| p.current());
+        let changed = self.state.refresh_assignments(device, current.as_ref())
+            || (self.staged(device).is_some()
+                && current.is_some_and(|v| self.state.review_assignments(device, v)));
         let Some(worker) = &mut self.worker else {
-            return false;
+            return changed;
         };
         match worker.poll() {
-            Ok(Some(event)) => self.state.receive(event),
-            Ok(None) => false,
+            Ok(Some(event)) => self.state.receive(event) || changed,
+            Ok(None) => changed,
             Err(reason) => {
                 self.worker = None;
                 self.editor = None;
@@ -59,6 +71,7 @@ impl Panel {
     }
 
     pub(super) fn close(&mut self) {
+        self.provisioner = None;
         self.worker = None;
         self.state.close();
         self.editor = None;
@@ -76,11 +89,33 @@ impl Panel {
 
 impl Rooms {
     pub(super) fn group_action(&mut self, op: Op, window: &mut Window, cx: &mut Context<Iarsee>) {
-        self.groups.poll();
+        self.groups.poll(self.service.device_pin());
         if !matches!(self.stage, Stage::Home) || !self.groups.state.allows(op) {
             return;
         }
         let panel = &mut self.groups;
+        if matches!(
+            op,
+            Op::Act(_, Click::Setup(setup::Action::ConfirmAssignments))
+        ) {
+            let current = panel.provisioner.as_ref().and_then(|p| p.current());
+            if let Some(reviewed) =
+                panel
+                    .state
+                    .take_reviewed(op, self.service.device_pin(), current.as_ref())
+            {
+                let (plan, verified) = reviewed.into_parts();
+                if !panel
+                    .provisioner
+                    .as_mut()
+                    .is_some_and(|p| p.submit(plan, verified))
+                {
+                    panel.state.notice =
+                        Some("The assignment changed or the worker stopped. Review setup again.");
+                }
+            }
+            return;
+        }
         if panel.worker.is_none()
             && let Some(host) = &mut panel.host
             && matches!(op, Op::Open | Op::Act(_, Click::Load))
@@ -182,6 +217,7 @@ impl Iarsee {
             "Local draft only · Closing discards it. No group or invitations have been created.",
         ));
         match &draft.step {
+            Step::Assignments(review) => return review.panel(body, buttons),
             Step::Edit(field) => return body
                 .children(panel.editor.as_ref().map(|input| self.panel_field(field.label(), None, input)))
                 .child(note("Choose Edit field to type, then Tab to the action."))
