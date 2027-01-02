@@ -1,7 +1,8 @@
 //! The parent hosts Bob and the trusted test sequencer. Neither child hosts
 //! another peer. Only public setup data, MLS wire messages and ACKs cross pipes.
+use super::super::is_pinned;
 use super::{
-    ARGS, Bootstrap, CommitLog, CredentialWithKey, Device, LeafNodeParameters, ROLE,
+    ARGS, Bootstrap, CommitLog, CredentialWithKey, Device, LeafNodeParameters, MlsGroup, ROLE,
     check_member_view, read_frame, write_frame,
 };
 use std::{
@@ -16,10 +17,34 @@ const CHARLIE_ARGS: [&str; 2] = [
     "--exact",
     "creator_exit::three_process::independent_peers_after_creator_exit",
 ];
-const ROUNDS: [(&[u8], &[u8]); 2] = [
+const ROUNDS: [(&[u8], &[u8]); 3] = [
     (b"Still connected?", b"Charlie here"),
     (b"Update received?", b"New epoch confirmed"),
+    (b"Who remains?", b"Bob and Charlie"),
 ];
+
+fn check_after_commit(
+    group: &MlsGroup,
+    boot: &Bootstrap,
+    pins: &[&CredentialWithKey; 3],
+    round: usize,
+) {
+    if round == 1 {
+        return check_member_view(group, pins, &boot.id, boot.epoch + 1);
+    }
+    assert_eq!(round, 2);
+    assert_eq!(group.group_id(), &boot.id);
+    assert_eq!(group.epoch().as_u64(), boot.epoch + 2);
+    assert_eq!(group.members().count(), 2);
+    let [alice, bob, charlie] = *pins;
+    for (pin, expected) in [(alice, 0), (bob, 1), (charlie, 1)] {
+        let matches = group
+            .members()
+            .filter(|m| is_pinned(&[pin], &m.credential, &m.signature_key))
+            .count();
+        assert_eq!(matches, expected);
+    }
+}
 
 fn run_charlie() {
     assert!(std::env::args_os().skip(1).eq(CHARLIE_ARGS));
@@ -37,10 +62,13 @@ fn run_charlie() {
     write_frame(&mut output, &boot.epoch);
 
     for (round, (question, answer)) in ROUNDS.into_iter().enumerate() {
-        if round == 1 {
+        if round > 0 {
             let selected: Vec<u8> = read_frame(&mut input);
-            charlie.apply_commit(&mut group, &selected, &pins).unwrap();
-            check_member_view(&group, &pins, &boot.id, boot.epoch + 1);
+            // Only Bob has fixture authority for these two ordered changes.
+            charlie
+                .apply_commit(&mut group, &selected, &[&bob])
+                .unwrap();
+            check_after_commit(&group, &boot, &pins, round);
         }
         let wire: Vec<u8> = read_frame(&mut input);
         let received = charlie.open_application(&mut group, &wire, &bob).unwrap();
@@ -125,16 +153,29 @@ fn independent_peers_after_creator_exit() {
 
         let mut log = CommitLog::new(&group);
         for (round, (question, answer)) in ROUNDS.into_iter().enumerate() {
-            if round == 1 {
-                let update = group
-                    .self_update(&bob.provider, &bob.signer, LeafNodeParameters::default())
-                    .unwrap();
-                let wire = update.commit().to_bytes().unwrap();
+            if round > 0 {
+                let wire = if round == 1 {
+                    let update = group
+                        .self_update(&bob.provider, &bob.signer, LeafNodeParameters::default())
+                        .unwrap();
+                    update.commit().to_bytes().unwrap()
+                } else {
+                    // Resolve the absent creator in the verified, updated roster.
+                    let creator = group
+                        .members()
+                        .find(|m| is_pinned(&[&boot.creator], &m.credential, &m.signature_key))
+                        .unwrap()
+                        .index;
+                    let (remove, _, _) = group
+                        .remove_members(&bob.provider, &bob.signer, &[creator])
+                        .unwrap();
+                    remove.to_bytes().unwrap()
+                };
                 assert!(log.accept(&wire));
                 assert!(!log.accept(&wire));
                 let selected = log.next(&group).unwrap();
                 group.merge_pending_commit(&bob.provider).unwrap();
-                check_member_view(&group, &pins, &boot.id, boot.epoch + 1);
+                check_after_commit(&group, &boot, &pins, round);
                 write_frame(&mut to_charlie, &selected);
             }
             write_frame(&mut to_charlie, &bob.send(&mut group, question));
