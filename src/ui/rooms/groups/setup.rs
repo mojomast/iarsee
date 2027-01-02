@@ -1,9 +1,15 @@
-//! Local planning only. Direct card fingerprints are comparison pins, never
-//! MLS credentials. A provisioner must authenticate the binding to each MLS
+//! Local planning and host-backed assignment review. Direct fingerprints are
+//! comparison pins. A provisioner must authenticate the binding to each MLS
 //! key, check current identity, policy and recovery, then obtain separate
 //! approval for the exact MLS roster before any creation or invitation.
 use super::{Click, Fingerprint, Model, Op, Private, Projection, Refusal, Role};
 use iarsee_workspaces::BundledTemplate;
+
+#[path = "setup/assignments.rs"]
+mod assignments;
+pub use assignments::{Assignment, AssignmentReview, ReviewedPlan, VerifiedAssignments};
+#[path = "setup/view.rs"]
+mod view;
 
 const LIMIT: usize = 8;
 
@@ -22,12 +28,14 @@ impl Privacy {
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
 pub struct Participant {
     pub card: Private,
     pub direct_pin: Fingerprint,
     pub role: Role,
 }
 
+#[derive(Clone, PartialEq, Eq)]
 pub struct Plan {
     pub local_direct: Option<Fingerprint>,
     pub local_mls: Option<Fingerprint>,
@@ -62,6 +70,7 @@ pub enum Step {
     Compare(Participant),
     Review,
     Staged,
+    Assignments(Box<AssignmentReview>),
 }
 
 pub struct Draft {
@@ -79,6 +88,7 @@ pub enum Action {
     NextWorkspace,
     Review,
     Stage,
+    ConfirmAssignments,
     Back,
     Discard,
 }
@@ -149,6 +159,10 @@ impl Draft {
             Step::Staged => {
                 add("Revise draft", Setup(Back));
                 add("Discard plan", Setup(Discard));
+            }
+            Step::Assignments(_) => {
+                add("Reject and revise", Setup(Back));
+                add("I checked every assignment", Setup(ConfirmAssignments));
             }
         }
     }
@@ -258,6 +272,11 @@ impl Model {
             }
             Setup(Review) => draft.step = Step::Review,
             Setup(Stage) => draft.step = Step::Staged,
+            // Only take_reviewed may consume this action with live host facts.
+            Setup(ConfirmAssignments) => {
+                draft.step = Step::Review;
+                self.notice = Some(Refusal::Changed.message());
+            }
             Setup(Back) => draft.step = Step::Details,
             Setup(Discard) => self.setup = None,
             _ => {}
@@ -269,6 +288,10 @@ impl Model {
 mod tests {
     use super::super::Control;
     use super::{Action::*, Click::Setup, *};
+
+    mod assignment_tests {
+        include!("setup/assignment_tests.rs");
+    }
 
     const LOCAL: Option<Fingerprint> = Some([1; 32]);
     const PEER: Fingerprint = [2; 32];
