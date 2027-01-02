@@ -41,6 +41,35 @@ The subsequent ten pings ranged from 0.0116 to 0.0887 ms. Networking
 was neither blocked nor monitored. The development archive name is reused;
 identify this measurement by hash. Single trials cannot establish a speedup.
 
+## Independence preview · 26df915
+
+Five sequential fresh-profile trials on private Windows desktops used
+`python -B scripts/windows_preview.py target/iarsee-26df915.zip` in
+`local-lab` mode. Each run produced a measurement and 13 caption and
+scrolling captures. ZIP SHA-256:
+`958f5542164673a6ab6b43c6e304a5c8210859c9d2f75985587d3c13762382e5`.
+The separate single smoke trial in the [ledger](independence.md) is
+excluded. The network was neither blocked nor monitored.
+
+| Metric | Minimum | Median | Maximum |
+| --- | ---: | ---: | ---: |
+| Visible responsive window (s) | 0.734 | 0.782 | 1.238 |
+| First `WM_NULL` (ms) | 0.040 | 1.631 | 25.051 |
+| Idle CPU (% of one logical core over 10 s) | 0.781 | 0.937 | 1.406 |
+| Working set (bytes) | 126,861,312 | 126,996,480 | 127,152,128 |
+| Private bytes | 100,347,904 | 100,442,112 | 100,532,224 |
+
+Across 50 subsequent `WM_NULL` round trips, median latency was 0.0174 ms,
+inclusive 95th percentile 0.1843 ms and maximum 0.3201 ms. Startup times
+in run order were 1.238, 0.756, 0.798, 0.734 and 0.782 seconds. Local
+evidence directories under `target/` in the same order:
+
+- `iarsee-qa-f8b97843bb9640ebb5ef12e85106f81f`
+- `iarsee-qa-a2085afa6ddd4f69a8f3d6c95203dd56`
+- `iarsee-qa-363842f882a74b69a809ce6222a45283`
+- `iarsee-qa-e16800523ac24f12b5bb76673b17f4ef`
+- `iarsee-qa-632a8182d10e4191b2a57f1b99283aa1`
+
 ## Repeatable procedure
 
 Use Windows with Python 3.11+ and an interactive desktop, preferably a disposable
