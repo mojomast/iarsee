@@ -4,6 +4,11 @@
 //! sides independently of the invitation. Each attempt needs a fresh review
 //! unless explicitly started under a bounded [`Retry`] for the same front.
 //! Cancellation closes the network path; a local commit may still finish.
+//!
+//! For scheduled hosting, keep [`Exchange::observe`] before calling
+//! [`Exchange::host`]. After joining, inspect [`Observation::host_failure`]
+//! for display and use [`Retry::finish_host`] under the reopened lease.
+//! Only a new explicit start with a fresh invitation may use a waiting retry.
 
 use super::{IO_LIMIT, Service, display_invite, display_pin, write};
 use iarsee_delivery::schedule::{Flight, Outcome, Schedule, State};
@@ -53,6 +58,18 @@ pub struct Report {
     pub duplicate: bool,
 }
 
+/// Terminal evidence, never permission to connect or send.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostFailure {
+    /// Connection lost before the next frame after sending the reviewed offer.
+    /// Delivery is uncertain. The schedule must still reconcile the store.
+    TransportInterrupted,
+    /// The exact ACK arrived but local receipt commit was not confirmed.
+    PeerAcknowledged,
+    /// Includes permission, protocol, storage, deadline and ambiguous failures.
+    Stop,
+}
+
 // Keep observed effects outside the timed future. A cancelled blocking write
 // may still finish, so only report a save after the worker confirms it.
 #[derive(Default, Clone, Copy)]
@@ -60,6 +77,8 @@ struct Progress {
     offered: bool,
     incoming: Option<InboundStatus>,
     matching_receipt: bool,
+    transport_lost: bool,
+    host_failure: Option<HostFailure>,
 }
 
 /// Read-only, per-attempt evidence for a caller abandoning the exchange.
@@ -67,6 +86,12 @@ struct Progress {
 pub struct Observation(watch::Receiver<Progress>);
 
 impl Observation {
+    /// Only populated on an error returned by a scheduled host. Missing
+    /// evidence (including an aborted task) must never enable a retry.
+    pub fn host_failure(&self) -> Option<HostFailure> {
+        self.0.borrow().host_failure
+    }
+
     /// An ACK is evidence of peer acceptance, even while the local receipt
     /// commit is pending. Prefer a completed exchange result when available.
     pub fn interrupted(&self) -> Option<String> {
@@ -77,6 +102,16 @@ impl Observation {
 }
 
 impl Progress {
+    fn finish_host_error(&mut self, permitted: bool) {
+        self.host_failure = Some(if self.matching_receipt {
+            HostFailure::PeerAcknowledged
+        } else if permitted && self.offered && self.transport_lost {
+            HostFailure::TransportInterrupted
+        } else {
+            HostFailure::Stop
+        });
+    }
+
     fn failure(&self, mut reason: String) -> String {
         if self.matching_receipt {
             reason = RECEIPT.into();
@@ -242,15 +277,33 @@ impl Retry {
     /// transient interruption or lost ACK. Stop on ambiguous, protocol or
     /// storage failures. An observed ACK always overrides this choice.
     pub fn finish(&mut self, delivery: &Delivery, transient: bool) -> Result<(), String> {
+        self.complete(delivery, |_| transient)
+    }
+
+    /// Like [`Self::finish`], but uses only the active flight's own terminal
+    /// host evidence. Join first, including on cancellation, then reacquire
+    /// the original lease and call off the executor. No string classification.
+    pub fn finish_host(&mut self, delivery: &Delivery) -> Result<(), String> {
+        self.complete(delivery, |p| {
+            p.host_failure == Some(HostFailure::TransportInterrupted)
+        })
+    }
+
+    fn complete(
+        &mut self,
+        delivery: &Delivery,
+        transient: impl FnOnce(Progress) -> bool,
+    ) -> Result<(), String> {
         let origin = self.origin;
         let approval = self.idle()?;
         let (flight, review, observation) = approval.active.take().ok_or(STALE)?;
-        let outcome = if observation.0.borrow().matching_receipt {
+        let progress = *observation.0.borrow();
+        let outcome = if progress.matching_receipt {
             Outcome::PeerAcknowledged {
                 binding: review.binding,
                 sequence: review.front.expect("scheduled front").0,
             }
-        } else if transient {
+        } else if transient(progress) {
             Outcome::Retryable
         } else {
             Outcome::Stop
@@ -441,9 +494,14 @@ impl Exchange {
         card: String,
         invitation: oneshot::Sender<String>,
     ) -> Result<Report, String> {
-        self.review_card(&card)?;
+        let permit = self.store.permit.clone();
+        self.review_card(&card).inspect_err(|_| {
+            if permit.is_some() {
+                self.progress.send_modify(|p| p.finish_host_error(false));
+            }
+        })?;
         let progress = self.progress;
-        run(self.store.permit.clone(), async {
+        let result = run(permit.clone(), async {
             let review = self.review;
             let (store, ()) = self.store.apply(move |db| review.check(db)).await?;
             store.check()?;
@@ -456,8 +514,13 @@ impl Exchange {
             let channel = host.accept().await.map_err(|_| STOPPED)?;
             transfer(channel, true, review, store, &progress).await
         })
-        .await
-        .map_err(|reason| progress.borrow().failure(reason))
+        .await;
+        result.map_err(|reason| {
+            if let Some(permit) = permit {
+                progress.send_modify(|p| p.finish_host_error(permit.check().is_ok()));
+            }
+            progress.borrow().failure(reason)
+        })
     }
 
     pub async fn join(self, invite: String) -> Result<Report, String> {
@@ -522,12 +585,30 @@ async fn confirm(
 // "T" + big-endian sequence + text) and, only for text, one "A" + sequence.
 const HEADER: usize = 1 + size_of::<u64>();
 
-async fn frame(
+async fn read_frame(
     io: &mut (impl AsyncRead + Unpin),
     limit: usize,
+    progress: Option<&watch::Sender<Progress>>,
 ) -> Result<Zeroizing<Vec<u8>>, String> {
     timeout(IO_LIMIT, async {
-        let len = io.read_u32().await.map_err(|_| STOPPED)? as usize;
+        // Only classify a break at a frame boundary. A truncated header or
+        // payload might be malformed; timeouts and TLS errors are ambiguous.
+        use std::io::ErrorKind;
+        let mut header = [0; 4];
+        header[0] = io.read_u8().await.map_err(|error| {
+            if matches!(
+                error.kind(),
+                ErrorKind::UnexpectedEof
+                    | ErrorKind::ConnectionReset
+                    | ErrorKind::ConnectionAborted
+            ) && let Some(progress) = progress
+            {
+                progress.send_modify(|p| p.transport_lost = true);
+            }
+            STOPPED
+        })?;
+        io.read_exact(&mut header[1..]).await.map_err(|_| STOPPED)?;
+        let len = u32::from_be_bytes(header) as usize;
         if !(1..=limit).contains(&len) {
             return Err(INVALID.into());
         }
@@ -572,7 +653,8 @@ async fn transfer(
     progress.send_modify(|p| p.offered = item.is_some());
     offer(&mut io, item).await?;
 
-    let incoming = frame(&mut io, HEADER + MAX_TEXT).await?;
+    let evidence = (host && store.permit.is_some()).then_some(progress);
+    let incoming = read_frame(&mut io, HEADER + MAX_TEXT, evidence).await?;
     if incoming.as_slice() != b"-" {
         if incoming.len() <= HEADER || incoming[0] != b'T' {
             return Err(INVALID.into());
@@ -598,7 +680,7 @@ async fn transfer(
             .map_err(|_| "Could not send a receipt.")?;
     }
     if let Some((sequence, _)) = review.front {
-        if frame(&mut io, HEADER).await?.as_slice() != ack(sequence) {
+        if read_frame(&mut io, HEADER, evidence).await?.as_slice() != ack(sequence) {
             return Err(INVALID.into());
         }
         progress.send_modify(|p| p.matching_receipt = true);
@@ -627,6 +709,13 @@ mod tests {
         peer_pin: [3; 32],
     };
 
+    async fn frame(
+        io: &mut (impl AsyncRead + Unpin),
+        limit: usize,
+    ) -> Result<Zeroizing<Vec<u8>>, String> {
+        read_frame(io, limit, None).await
+    }
+
     fn open(dir: &TempDir) -> Leased {
         let db = Store::open(&dir.path().join("texts.sqlite"), [4; 32]).unwrap();
         let lease = File::create(dir.path().join("lease")).unwrap();
@@ -639,6 +728,89 @@ mod tests {
     }
 
     type Transfer = tokio::task::JoinHandle<Result<Report, String>>;
+
+    #[tokio::test]
+    async fn only_boundary_disconnect_is_transport_evidence() {
+        for (bytes, expected) in [
+            (&[][..], HostFailure::TransportInterrupted),
+            (&[0][..], HostFailure::Stop),
+            (&[0, 0, 0, 0][..], HostFailure::Stop),
+            (&[0, 0, 0, 9, b'A'][..], HostFailure::Stop),
+        ] {
+            let (tx, rx) = watch::channel(Progress {
+                offered: true,
+                ..Progress::default()
+            });
+            let observation = Observation(rx);
+            let mut input = bytes;
+            assert!(read_frame(&mut input, HEADER, Some(&tx)).await.is_err());
+            assert_eq!(observation.host_failure(), None);
+            tx.send_modify(|p| p.finish_host_error(true));
+            assert_eq!(observation.host_failure(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn scheduled_host_completion_uses_its_own_terminal_evidence() {
+        use iarsee_delivery::schedule::Reason;
+        for (lost, permitted, ack, terminal, expected) in [
+            (
+                true,
+                true,
+                false,
+                true,
+                Some(HostFailure::TransportInterrupted),
+            ),
+            (true, false, false, true, Some(HostFailure::Stop)),
+            (false, true, false, true, Some(HostFailure::Stop)),
+            (true, true, false, false, None),
+            (true, true, true, true, Some(HostFailure::PeerAcknowledged)),
+        ] {
+            let dir = tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+            let mut store = open(&dir);
+            let db = &mut store.delivery;
+            db.enqueue(1, [5; 16], b"original", false).unwrap();
+            let state = db.checkpoint().unwrap();
+            let review = Review::new(&state, true).unwrap();
+            let mut retry = Retry::opt_in(BINDING, state, TOTAL).unwrap();
+            let origin = retry.origin;
+            let approval = retry.idle().unwrap();
+            let now = origin.elapsed();
+            let flight = approval.schedule.begin(now, BINDING, db).unwrap().unwrap();
+            approval
+                .schedule
+                .offer(&flight, now, BINDING, db)
+                .unwrap()
+                .unwrap();
+            let (tx, rx) = watch::channel(Progress {
+                offered: true,
+                matching_receipt: ack,
+                transport_lost: lost,
+                ..Progress::default()
+            });
+            approval.active = Some((flight, review, Observation(rx)));
+            if terminal {
+                tx.send_modify(|p| p.finish_host_error(permitted));
+            }
+            assert_eq!(tx.borrow().host_failure, expected);
+            retry.finish_host(db).unwrap();
+            let schedule = retry.schedule().unwrap();
+            match expected {
+                Some(HostFailure::TransportInterrupted) => {
+                    assert!(matches!(schedule.state(), State::Waiting { .. }))
+                }
+                Some(HostFailure::PeerAcknowledged) => {
+                    assert_eq!(
+                        schedule.state(),
+                        State::Attention(Reason::ReceiptUnconfirmed)
+                    );
+                    assert!(schedule.evidence().peer_acknowledged);
+                }
+                _ => assert_eq!(schedule.state(), State::Attention(Reason::Stopped)),
+            }
+            assert!(retry.finish_host(db).is_err());
+        }
+    }
 
     fn start(store: Leased, send: bool) -> (Transfer, DuplexStream) {
         let (task, peer, _) = start_observed(store, send);
