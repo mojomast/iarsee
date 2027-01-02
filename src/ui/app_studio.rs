@@ -9,6 +9,7 @@ use std::rc::Rc;
 
 const MAX_SNAPSHOTS: usize = 16;
 const MAX_FIELD_BYTES: usize = 160;
+const MAX_CONTROLS: usize = 12;
 
 enum Document {
     Draft(Editor),
@@ -96,11 +97,72 @@ enum Field {
 
 enum Pane {
     Canvas,
+    Controls,
+    Remove(usize),
     Review(Review),
     Form(Field),
     License,
     Inspect,
     Library,
+}
+
+#[derive(Clone, Copy)]
+enum LayoutEdit {
+    AddText,
+    AddCounter,
+    AddPoll,
+    Up(usize),
+    Down(usize),
+    Remove(usize),
+}
+
+impl LayoutEdit {
+    fn apply(self, editor: &mut Editor, pane: &Pane) -> Result<(), String> {
+        let controls = &editor.project().controls;
+        let next_id = |prefix: &str| {
+            if controls.len() >= MAX_CONTROLS {
+                return Err("A project can have at most 12 controls.");
+            }
+            (1..=MAX_CONTROLS)
+                .map(|n| format!("{prefix}{n}"))
+                .find(|id| controls.iter().all(|c| c.id() != id.as_str()))
+                .ok_or("No available control ID.")
+        };
+        match (pane, self) {
+            (Pane::Controls, Self::AddText) => editor.add_control(Control::Text {
+                id: next_id("text")?,
+                label: "Welcome!".into(),
+            }),
+            (Pane::Controls, Self::AddCounter) => editor.add_control(Control::Counter {
+                id: next_id("counter")?,
+                label: "Likes".into(),
+                step: 1,
+            }),
+            (Pane::Controls, Self::AddPoll) => editor.add_control(Control::Poll {
+                id: next_id("poll")?,
+                label: "Will you join?".into(),
+                options: vec!["Yes".into(), "No".into()],
+            }),
+            (Pane::Controls, Self::Up(i) | Self::Down(i)) => {
+                let id = controls.get(i).ok_or("Control missing.")?.id().to_owned();
+                // The editor takes a one-based destination.
+                let position = match self {
+                    Self::Up(_) if i > 0 => i,
+                    Self::Down(_) if i + 1 < controls.len() => i + 2,
+                    _ => return Err("Cannot move past the end of the layout.".into()),
+                };
+                editor.move_control(&id, position)
+            }
+            (Pane::Remove(pending), Self::Remove(i)) if *pending == i => {
+                if controls.len() <= 1 {
+                    return Err("Keep at least one control.".into());
+                }
+                let id = controls.get(i).ok_or("Control missing.")?.id().to_owned();
+                editor.remove_control(&id)
+            }
+            _ => Err("Review the current layout first.".into()),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -113,6 +175,9 @@ enum Op {
     Acknowledge(usize),
     Finish,
     Back,
+    Controls,
+    ReviewRemoval(usize),
+    Layout(LayoutEdit),
     Edit(Field),
     Apply,
     License,
@@ -127,10 +192,10 @@ enum Op {
 }
 
 impl Op {
-    fn resets_lab(&self, pane: &Pane) -> bool {
+    fn edits_draft(&self, pane: &Pane) -> bool {
         match self {
             Self::Apply => !matches!(pane, Pane::Form(Field::Name)),
-            Self::Finish | Self::ConfirmCc0 | Self::Undo | Self::Redo => true,
+            Self::Layout(_) | Self::ConfirmCc0 | Self::Undo | Self::Redo => true,
             _ => false,
         }
     }
@@ -331,7 +396,6 @@ impl Studio {
             }
             Field::Name => unreachable!(),
         }
-        self.session = None;
         Ok(())
     }
 
@@ -377,6 +441,31 @@ impl Studio {
                 return Ok("Ready. Run starts a fresh synthetic session.");
             }
             Op::Back => self.pane = Pane::Canvas,
+            Op::Controls => {
+                if !matches!(self.pane, Pane::Canvas | Pane::Remove(_)) {
+                    return Err("Return to the draft first.".into());
+                }
+                self.editor()?;
+                self.pane = Pane::Controls;
+            }
+            Op::ReviewRemoval(i) => {
+                if !matches!(self.pane, Pane::Controls) {
+                    return Err("Open Controls first.".into());
+                }
+                let controls = &self.editor()?.project().controls;
+                if controls.len() <= 1 || i >= controls.len() {
+                    return Err("Select a removable control.".into());
+                }
+                self.pane = Pane::Remove(i);
+            }
+            Op::Layout(edit) => {
+                let Some(Document::Draft(editor)) = &mut self.document else {
+                    return Err("Remix this read-only project to edit it.".into());
+                };
+                edit.apply(editor, &self.pane)?;
+                self.pane = Pane::Controls;
+                return Ok("Layout updated. Undo restores the previous draft.");
+            }
             Op::Inspect => self.pane = Pane::Inspect,
             Op::Export => {
                 let text = String::from_utf8(export(self.project()?)?)
@@ -409,8 +498,9 @@ impl Studio {
                     _ if matches!(self.pane, Pane::License) => self.editor()?.offer_cc0(),
                     _ => return Err("Review the license first.".into()),
                 }
-                self.session = None;
-                self.pane = Pane::Canvas;
+                if !matches!(self.pane, Pane::Controls) {
+                    self.pane = Pane::Canvas;
+                }
                 return Ok("Draft updated. Run starts from zero.");
             }
             Op::Run => {
@@ -481,18 +571,31 @@ impl Iarsee {
                     return;
                 }
                 let studio = &mut this.app_studio;
-                let resets_lab = op.resets_lab(&studio.pane);
+                let before = if op.edits_draft(&studio.pane) {
+                    studio.project().ok().cloned()
+                } else {
+                    None
+                };
                 studio.status = studio.act(op.clone(), window, cx);
                 // A focused input leaving the tree can otherwise strand Escape
                 // and the next command on a widget that is no longer visible.
                 if !matches!(studio.pane, Pane::Form(_)) {
                     window.focus(&this.panel_focus, cx);
                 }
-                if studio.status.is_ok() && resets_lab {
+                // Reopening even an identical snapshot starts new runs. Edits
+                // within a draft only retire the runs when its definition changes.
+                let replaced = matches!(op, Op::Finish);
+                let changed = before
+                    .as_ref()
+                    .is_some_and(|p| studio.project().ok() != Some(p));
+                if studio.status.is_ok() && (replaced || changed) {
+                    studio.session = None;
                     this.simulation_lab = Default::default();
-                    if matches!(op, Op::Finish) {
+                    if replaced {
                         this.project_source = project_source::Source::new(window, cx);
                     }
+                } else if studio.status.is_ok() && before.is_some() {
+                    studio.status = Ok("Draft unchanged.");
                 }
                 if studio.status.is_err() || !matches!(op, Op::Simulate(_)) {
                     this.dialog_scroll.set_offset(point(px(0.), px(0.)));
@@ -548,6 +651,8 @@ impl Panel<'_> {
         let back = || self.button("Back", 0, Op::Back);
         let body = match &studio.pane {
             Pane::Canvas => self.canvas(cx),
+            Pane::Controls => self.controls(None),
+            Pane::Remove(i) => self.controls(Some(*i)),
             Pane::Review(review) => self.review(review),
             Pane::Form(field) => self.form(*field),
             Pane::License => col().gap_2()
@@ -753,6 +858,82 @@ impl Panel<'_> {
         )
     }
 
+    fn controls(&self, removing: Option<usize>) -> Div {
+        let t = &self.ui.ws.theme;
+        let Some(Document::Draft(editor)) = &self.ui.app_studio.document else {
+            return col().child(self.button("Back", 0, Op::Back));
+        };
+        let controls = &editor.project().controls;
+        let count = controls.len();
+        if let Some(i) = removing {
+            let cancel = self.button("Cancel", 0, Op::Controls);
+            let Some(control) = controls.get(i) else {
+                return col().child(cancel);
+            };
+            return col()
+                .gap_2()
+                .child(tag("REMOVE CONTROL?", t.warning))
+                .child(format!(
+                    "{}. {} · {:?}",
+                    i + 1,
+                    control.id(),
+                    control.label()
+                ))
+                .child(self.ui.panel_note(
+                    "This removes the control and its settings from the draft. Undo restores them.",
+                ))
+                .child(tools().child(cancel).child(self.button(
+                    "Confirm removal",
+                    i,
+                    Op::Layout(LayoutEdit::Remove(i)),
+                )));
+        }
+        let mut header = tools()
+            .child(self.button("Back", 0, Op::Back))
+            .child(tag(
+                format!("CONTROLS · {count} / {MAX_CONTROLS}"),
+                t.accent,
+            ))
+            .child(self.button("Undo", 0, Op::Undo))
+            .child(self.button("Redo", 0, Op::Redo));
+        if count < MAX_CONTROLS {
+            header = header
+                .child(self.button("Add text", 0, Op::Layout(LayoutEdit::AddText)))
+                .child(self.button("Add counter", 0, Op::Layout(LayoutEdit::AddCounter)))
+                .child(self.button("Add poll", 0, Op::Layout(LayoutEdit::AddPoll)));
+        } else {
+            header = header.child(tag("Remove a control to add another.", t.warning));
+        }
+        let hint = "Changes apply immediately and clear both simulations. Undo and Redo use the full draft history. Back returns to labels, steps and choices.";
+        col()
+            .gap_2()
+            .child(header)
+            .child(self.ui.panel_note(hint))
+            .children(controls.iter().enumerate().map(|(i, control)| {
+                let kind = match control {
+                    Control::Text { .. } => "Text",
+                    Control::Counter { .. } => "Counter",
+                    Control::Poll { .. } => "Poll",
+                };
+                let label = format!("{} · {}", control.id(), control.label());
+                let mut item = row()
+                    .flex_none()
+                    .gap_1()
+                    .child(tag(format!("{}. {kind}", i + 1), t.secondary))
+                    .child(div().flex_1().min_w_0().truncate().child(label));
+                if i > 0 {
+                    item = item.child(self.button("Up", i, Op::Layout(LayoutEdit::Up(i))));
+                }
+                if i + 1 < count {
+                    item = item.child(self.button("Down", i, Op::Layout(LayoutEdit::Down(i))));
+                }
+                if count > 1 {
+                    item = item.child(self.button("Remove…", i, Op::ReviewRemoval(i)));
+                }
+                item
+            }))
+    }
+
     fn canvas(&self, cx: &Context<Iarsee>) -> Div {
         let t = &self.ui.ws.theme;
         let studio = &self.ui.app_studio;
@@ -785,6 +966,9 @@ impl Panel<'_> {
             .child(self.button("Save As", 0, Op::Edit(Field::Name)))
             .child(self.button("Inspect / Export", 0, Op::Inspect))
             .child(self.button("Duplicate / Remix", 0, Op::Remix));
+        if editing {
+            actions = actions.child(self.button("Controls", 0, Op::Controls));
+        }
         pane = pane.child(actions);
         if let Some(i) = studio.slot {
             let saved = &studio.snapshots[i];
@@ -921,15 +1105,127 @@ impl Panel<'_> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Document, Field, Intent, Op, Pane, Review, apply_source_changed, bundled_project, decode,
-        export,
+        Control, Document, Editor, Field, Intent, LayoutEdit, MAX_CONTROLS, Op, Pane, Review,
+        apply_source_changed, bundled_project, decode, export,
     };
 
+    fn draft() -> Editor {
+        Editor::reviewed_remix(&bundled_project(), "Local creator", |_| Ok(true)).unwrap()
+    }
+
     #[test]
-    fn saving_a_snapshot_preserves_the_lab() {
-        assert!(!Op::Save.resets_lab(&Pane::Canvas));
-        assert!(!Op::Apply.resets_lab(&Pane::Form(Field::Name)));
-        assert!(Op::Apply.resets_lab(&Pane::Form(Field::Step(1))));
+    fn navigation_and_snapshot_saves_preserve_the_lab() {
+        assert!(!Op::Save.edits_draft(&Pane::Canvas));
+        assert!(!Op::Apply.edits_draft(&Pane::Form(Field::Name)));
+        assert!(!Op::Controls.edits_draft(&Pane::Canvas));
+        assert!(!Op::ReviewRemoval(0).edits_draft(&Pane::Controls));
+        assert!(!Op::Controls.edits_draft(&Pane::Remove(0)));
+        assert!(Op::Layout(LayoutEdit::AddPoll).edits_draft(&Pane::Controls));
+        assert!(Op::Apply.edits_draft(&Pane::Form(Field::Step(1))));
+    }
+
+    #[test]
+    fn layout_appends_valid_defaults_and_skips_ids_of_other_kinds() {
+        let mut editor = draft();
+        editor
+            .add_control(Control::Text {
+                id: "poll1".into(),
+                label: "Taken".into(),
+            })
+            .unwrap();
+        let before = editor.project().clone();
+        for edit in [
+            LayoutEdit::AddText,
+            LayoutEdit::AddCounter,
+            LayoutEdit::AddPoll,
+        ] {
+            edit.apply(&mut editor, &Pane::Controls).unwrap();
+        }
+        let p = editor.project();
+        assert_eq!(decode(&export(p).unwrap()).unwrap(), *p);
+        assert_eq!(&p.controls[..4], &before.controls);
+        assert!(matches!(&p.controls[4], Control::Text { .. }));
+        assert!(matches!(&p.controls[5], Control::Counter { step: 1, .. }));
+        assert!(matches!(&p.controls[6], Control::Poll { id, options, .. }
+            if id == "poll2" && options.len() == 2));
+        for _ in 0..3 {
+            editor.undo().unwrap();
+        }
+        assert_eq!(editor.project(), &before);
+    }
+
+    #[test]
+    fn layout_moves_and_confirmed_removal_are_single_undo_steps() {
+        let mut editor = draft();
+        let original = editor.project().clone();
+        let base = iarsee_studio::source_edit::source_json(&original).unwrap();
+        LayoutEdit::Up(2)
+            .apply(&mut editor, &Pane::Controls)
+            .unwrap();
+        let moved = editor.project().clone();
+        assert_eq!(moved.controls[1], original.controls[2]);
+        assert!(apply_source_changed(&mut editor, &base, &base).is_err());
+        let remove = LayoutEdit::Remove(1);
+        assert!(remove.apply(&mut editor, &Pane::Controls).is_err());
+        assert!(remove.apply(&mut editor, &Pane::Remove(0)).is_err());
+        remove.apply(&mut editor, &Pane::Remove(1)).unwrap();
+        assert_eq!(editor.project().controls, original.controls[..2]);
+        editor.undo().unwrap();
+        assert_eq!(editor.project(), &moved);
+        editor.undo().unwrap();
+        assert_eq!(editor.project(), &original);
+        editor.redo().unwrap();
+        LayoutEdit::Down(1)
+            .apply(&mut editor, &Pane::Controls)
+            .unwrap();
+        assert_eq!(editor.project(), &original);
+        assert!(editor.redo().is_err());
+    }
+
+    #[test]
+    fn invalid_layout_actions_preserve_bounds_and_history() {
+        let mut editor = draft();
+        for i in [2, 1] {
+            LayoutEdit::Remove(i)
+                .apply(&mut editor, &Pane::Remove(i))
+                .unwrap();
+        }
+        let one = editor.project().clone();
+        assert!(
+            LayoutEdit::Remove(0)
+                .apply(&mut editor, &Pane::Remove(0))
+                .is_err()
+        );
+        assert!(
+            LayoutEdit::AddPoll
+                .apply(&mut editor, &Pane::Canvas)
+                .is_err()
+        );
+        for edit in [
+            LayoutEdit::Up(0),
+            LayoutEdit::Down(0),
+            LayoutEdit::Down(usize::MAX),
+        ] {
+            assert!(edit.apply(&mut editor, &Pane::Controls).is_err());
+        }
+        assert_eq!(editor.project(), &one);
+        for _ in 1..MAX_CONTROLS {
+            LayoutEdit::AddText
+                .apply(&mut editor, &Pane::Controls)
+                .unwrap();
+        }
+        let full = editor.project().clone();
+        assert_eq!(full.controls.len(), 12);
+        assert!(
+            LayoutEdit::AddCounter
+                .apply(&mut editor, &Pane::Controls)
+                .is_err()
+        );
+        assert_eq!(editor.project(), &full);
+        editor.undo().unwrap();
+        assert_eq!(editor.project().controls.len(), 11);
+        editor.redo().unwrap();
+        assert_eq!(editor.project(), &full);
     }
 
     #[test]

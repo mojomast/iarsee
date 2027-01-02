@@ -21,6 +21,26 @@ Projects allow 1–12 controls. Titles, labels and individual choices allow
 160 UTF-8 bytes each. Use 2–8 distinct choices (blank rows are skipped) and
 steps of 1–100. **Undo** and **Redo** cover up to 32 draft changes.
 
+## Arrange controls
+
+On an editable draft, choose **Controls** beside **Duplicate / Remix**. If you
+opened a read-only project, complete the remix review first.
+
+1. Choose **Add text**, **Add counter** or **Add poll** to append a control.
+   Each gets an unused ID. Counters start with a step of 1, and polls start
+   with **Yes** and **No**. At 12 controls, remove one before adding another.
+2. Use **Up** or **Down** to move a control one position. To delete one,
+   choose **Remove…**, check its ID and label, then **Confirm removal** or
+   **Cancel**. The last control must stay.
+3. Changes take effect immediately. Use **Undo** or **Redo** here to step
+   through the draft’s full edit history. Choose **Back** to edit labels,
+   steps and choices on the canvas.
+
+Changing the layout clears both simulations, including queued actions. Undo
+restores the layout only. Opening Controls or canceling a removal keeps the
+runs intact. Apply any pending JSON edits before changing the layout; an
+older source buffer cannot overwrite a changed draft.
+
 ## Edit source JSON
 
 On an editable draft, choose **Edit source JSON**. Change content or reorder
