@@ -1,3 +1,4 @@
+use super::studio::{Phase, Request};
 use super::{EndReason, Event, Panel, Service};
 use std::time::Duration;
 use tokio::{runtime::Handle, time::sleep};
@@ -86,4 +87,45 @@ async fn swap_roles() {
         Event::Ended(EndReason::PeerLeft)
     ));
     assert!(a.interrupted_binding().is_none());
+}
+
+#[tokio::test]
+async fn interrupted_stop_prevents_one_sided_recovery() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let rt = Handle::current();
+        let (mut a, mut b) = (Service::new(&rt), Service::new(&rt));
+        a.host("a", "127.0.0.1", &b.card().unwrap()).unwrap();
+        let Event::Invitation(invite) = next(&mut a).await else { panic!() };
+        b.join("b", &invite).unwrap();
+        for peer in [&mut a, &mut b] {
+            assert!(matches!(next(peer).await, Event::Connected(_)));
+        }
+        let share = || Request::Share(iarsee_studio::bundled_project());
+        a.studio(None, share()).unwrap();
+        assert!(a.studio(None, share()).is_err());
+        let Event::Studio(Some(offer)) = next(&mut a).await else { panic!() };
+        let id = Some(offer.instance);
+        assert!(matches!(next(&mut b).await, Event::Studio(Some(s)) if s.phase == Phase::Review));
+        b.studio(id, Request::Approve).unwrap();
+        assert!(b.studio(id, Request::Approve).is_err());
+        for peer in [&mut a, &mut b] {
+            assert!(matches!(next(peer).await, Event::Studio(Some(s)) if s.phase == Phase::Active));
+        }
+        // Abort before the queued Stop reaches the peer.
+        a.studio(id, Request::Stop).unwrap();
+        a.session.as_ref().unwrap().task.abort();
+        for peer in [&mut a, &mut b] {
+            assert!(matches!(next(peer).await, Event::Ended(EndReason::Interrupted)));
+        }
+        b.retry_host("b", "127.0.0.1", &a.card().unwrap()).unwrap();
+        let Event::Invitation(invite) = next(&mut b).await else { panic!() };
+        a.retry_join("a", &invite).unwrap();
+        for peer in [&mut a, &mut b] {
+            assert!(matches!(next(peer).await, Event::Connected(_)));
+            assert!(matches!(next(peer).await, Event::StudioError(e) if e.contains("did not match")));
+            assert!(peer.studio(id, Request::Approve).is_err());
+        }
+        a.studio(None, share()).unwrap();
+        assert!(matches!(next(&mut b).await, Event::Studio(Some(s)) if s.phase == Phase::Review && Some(s.instance) != id));
+    }).await.expect("interrupted Stop deadline");
 }

@@ -27,6 +27,42 @@ impl Live {
         })
     }
 
+    /// Replay this instance's private histories for local review after interruption.
+    /// The host supplies the same participant's old and new authenticated slots
+    /// and must obtain both participants' explicit reapproval before resuming.
+    /// Neither a project match nor the rebuilt state proves identity or consent.
+    pub fn rebuild(
+        &self,
+        project: &Project,
+        local_actor: usize,
+        next_local_actor: usize,
+    ) -> Result<Self, String> {
+        if local_actor > 1 || next_local_actor > 1 {
+            return Err("invalid live actor".into());
+        }
+        if project != &self.session.project {
+            return Err("live project changed".into());
+        }
+        if self.progress().into_iter().any(|n| n > EDITS_PER_ACTOR) {
+            return Err("live history exceeds edit limit".into());
+        }
+
+        // Increments commute and votes replace only that actor's own choice.
+        // Preserve each history's sequence order, including superseded votes.
+        let slots = if local_actor == next_local_actor {
+            [0, 1]
+        } else {
+            [1, 0]
+        };
+        let mut rebuilt = Self::new(project)?;
+        for (actor, history) in slots.into_iter().zip(&self.accepted) {
+            for (index, edit) in history.iter().enumerate() {
+                rebuilt.apply(actor, index as u64 + 1, edit.clone())?;
+            }
+        }
+        Ok(rebuilt)
+    }
+
     /// Each actor starts at sequence 1. Only an exact replay returns `Ok(false)`.
     pub fn apply(&mut self, actor: usize, sequence: u64, edit: Edit) -> Result<bool, String> {
         let history = self.accepted.get_mut(actor).ok_or("invalid live actor")?;
@@ -72,6 +108,11 @@ impl Live {
         self.session.view()
     }
 
+    /// Private, ordered actor history. Hosts must authorize retransmission separately.
+    pub fn history(&self, actor: usize) -> Option<&[Edit]> {
+        self.accepted.get(actor).map(Vec::as_slice)
+    }
+
     /// Last accepted sequence for each actor, or zero before their first edit.
     pub fn progress(&self) -> [u64; 2] {
         self.accepted.each_ref().map(|history| history.len() as u64)
@@ -88,6 +129,80 @@ mod tests {
 
     fn vote(option: usize) -> Edit {
         Vote { control: 2, option }
+    }
+
+    #[test]
+    fn rebuild_preserves_sequences_and_vote_ownership_across_role_changes() {
+        let project = bundled_project();
+        let mut live = Live::new(&project).unwrap();
+        assert_eq!(live.apply(0, 1, vote(0)), Ok(true));
+        assert_eq!(live.apply(1, 1, vote(0)), Ok(true));
+        assert_eq!(live.apply(0, 2, INC), Ok(true));
+        assert_eq!(live.apply(0, 3, vote(1)), Ok(true));
+        let before = live.view();
+
+        let mut swapped = live.rebuild(&project, 0, 1).unwrap();
+        assert_eq!(swapped.progress(), [1, 3]);
+        assert_eq!(swapped.view(), before);
+        assert_eq!(swapped.apply(1, 1, vote(0)), Ok(false));
+        assert!(swapped.apply(1, 2, vote(1)).is_err());
+        assert_eq!(swapped.apply(1, 2, INC), Ok(false));
+        assert_eq!(swapped.apply(1, 4, vote(0)), Ok(true));
+        assert_eq!(swapped.view().controls[2].value, "Art: 2, Science: 0");
+
+        let same = swapped.rebuild(&project, 1, 1).unwrap();
+        assert_eq!(same.accepted, swapped.accepted);
+        let mut restored = same.rebuild(&project, 1, 0).unwrap();
+        assert_eq!(restored.progress(), [4, 1]);
+        assert_eq!(restored.view(), swapped.view());
+        assert_eq!(restored.apply(1, 2, vote(1)), Ok(true));
+        assert_eq!(restored.view(), before);
+        assert_eq!(live.progress(), [3, 1]);
+        assert_eq!(live.view(), before);
+    }
+
+    #[test]
+    fn rebuild_requires_valid_slots_and_the_exact_project() {
+        let project = bundled_project();
+        let live = Live::new(&project).unwrap();
+        for (old, new) in [(2, 0), (1, usize::MAX), (2, 2)] {
+            assert!(live.rebuild(&project, old, new).is_err());
+        }
+        let mut changed = project.clone();
+        changed.lineage[0].author.push('!');
+        changed.validate().unwrap();
+        assert!(live.rebuild(&changed, 0, 0).is_err());
+        let mut reordered = project.clone();
+        reordered.controls.swap(1, 2);
+        reordered.validate().unwrap();
+        assert!(live.rebuild(&reordered, 0, 1).is_err());
+        let empty = live.rebuild(&project, 0, 0).unwrap();
+        assert_eq!(empty.progress(), [0, 0]);
+        assert_eq!(empty.view(), live.view());
+    }
+
+    #[test]
+    fn rebuild_rechecks_private_histories_without_partial_replay() {
+        let project = bundled_project();
+        let mut live = Live::new(&project).unwrap();
+        assert_eq!(live.apply(0, 1, INC), Ok(true));
+        assert_eq!(live.apply(1, 1, vote(1)), Ok(true));
+        let before = live.view();
+        for invalid in [
+            Increment {
+                control: usize::MAX,
+            },
+            Increment { control: 2 },
+            vote(usize::MAX),
+        ] {
+            live.accepted[1][0] = invalid;
+            assert!(live.rebuild(&project, 0, 1).is_err());
+            assert_eq!(live.view(), before);
+        }
+        live.accepted[1] = vec![INC; EDITS_PER_ACTOR as usize + 1];
+        assert!(live.rebuild(&project, 1, 1).is_err());
+        live.accepted[1] = vec![vote(1)];
+        assert_eq!(live.rebuild(&project, 0, 1).unwrap().view(), before);
     }
 
     #[test]
@@ -183,7 +298,14 @@ mod tests {
                 assert!(live.apply(actor, 50, vote(1)).is_err());
             }
             assert_eq!(live.progress(), [50, 50]);
-            live.view()
+            let mut rebuilt = live.rebuild(&project, 0, 1).unwrap();
+            assert_eq!(rebuilt.progress(), [50, 50]);
+            assert_eq!(rebuilt.view(), live.view());
+            for actor in order {
+                assert_eq!(rebuilt.apply(actor, 50, INC), Ok(false));
+                assert!(rebuilt.apply(actor, 51, INC).is_err());
+            }
+            rebuilt.view()
         };
         let view = run([0, 1]);
         assert_eq!(view, run([1, 0]));

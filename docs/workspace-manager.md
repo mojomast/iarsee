@@ -123,7 +123,7 @@ carries the sprite pixels. The workspace Pixel Board stays separate.
 
 During a fresh **Create room** or **Join room** setup, select a preset and
 choose **Copy selected template**. To review that JSON in another setup,
-choose **Review template from clipboard**, then **Keep current view** or
+choose **Review preset from clipboard**, then **Keep current view** or
 **Use for this setup**.
 
 This setup clipboard shortcut accepts only a complete, unchanged bundled
@@ -146,7 +146,9 @@ Each room app still needs approval from both participants.
    room layout. Only the first incoming offer waits for review.
 4. On the other device choose **Workspace · Review**. Decline or choose
    **Review in Workspace Manager** and **Apply as local copy**. Customize
-   the independent copy, return to `/rooms` and apply or share it separately.
+   the independent copy, choose **Return to room · Review layout…** and
+   apply or share it separately. Reapplying an identical selection leaves
+   the previous layout available for restoration.
 
 Sharing cannot grant access or start apps. Changing the tab order leaves
 current room approvals intact. A new pairing starts without grants. A

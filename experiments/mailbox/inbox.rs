@@ -20,6 +20,8 @@ const VERSION: u8 = 3;
 
 #[path = "interruption.rs"]
 mod interruption;
+#[path = "lifetimes.rs"]
+mod lifetimes;
 #[path = "round_trip.rs"]
 mod round_trip;
 

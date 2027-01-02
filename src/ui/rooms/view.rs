@@ -11,6 +11,7 @@ enum ChatCopy {
 impl Iarsee {
     pub(in crate::ui) fn room_panel(&self, cx: &Context<Self>) -> Div {
         let rooms = &self.rooms;
+        rooms.inline_controls.clear();
         let t = &self.ws.theme;
         let button = |label, action, primary| self.room_button(label, action, primary, cx);
         let callout = || col().gap_1().p_3().bg(rgb(t.bg));
@@ -32,7 +33,7 @@ impl Iarsee {
                             false,
                         ))
                         .child(button(
-                            "Review template from clipboard",
+                            "Review preset from clipboard",
                             Action::ReviewTemplate,
                             false,
                         )),
@@ -89,7 +90,7 @@ impl Iarsee {
             return panel
                 .child(tag("CURRENT CHAT · READ ONLY", t.accent))
                 .when(
-                    matches!(rooms.apps.sharing(), Sharing::Active | Sharing::Pending),
+                    matches!(rooms.sharing(), Sharing::Active | Sharing::Pending),
                     |panel| {
                         panel.child(
                             note("App sharing is still active or awaiting approval.")
@@ -108,7 +109,7 @@ impl Iarsee {
         if let Some((previous, page)) = rooms.previous_view() {
             return panel
                 .child(tag("PREVIOUS CHAT · READ ONLY", t.accent))
-                .when(matches!(rooms.apps.sharing(), Sharing::Active | Sharing::Pending), |panel| {
+                .when(matches!(rooms.sharing(), Sharing::Active | Sharing::Pending), |panel| {
                     panel.child(note("App sharing in the current chat is still active or awaiting approval.").text_color(rgb(t.warning)))
                 })
                 .child(note(if matches!(rooms.stage, Stage::Chat(_)) {
@@ -281,6 +282,7 @@ impl Iarsee {
                         Some(iarsee_native::studio::Phase::Review) => "Studio · Review offer",
                         Some(iarsee_native::studio::Phase::Active) => "Studio · Live",
                         Some(iarsee_native::studio::Phase::Offered) => "Studio · Waiting",
+                        Some(_) => "Studio · Recovery",
                         None => "Live Studio",
                     }, Action::LiveStudio, rooms.studio_open))
                     .child(button(if rooms.suggestion.is_some() { "Workspace · Review" } else { "Workspace" }, Action::WorkspaceOptions, rooms.workspace_open)))

@@ -2,10 +2,14 @@
 
 use iarsee_direct::{fingerprint, inspect};
 use iarsee_native::{
-    EndReason, Event, Service,
+    EndReason, Event, Panel as RoomPanel, Service,
     studio::{Phase, Request, Snapshot},
 };
 use iarsee_studio::{Editor, Project, Session, bundled_project, export, live::Edit, review};
+use iarsee_workspaces::{
+    AppReview, Application, BundledTemplate, Checklist, LaunchError, Launcher, Panel, PixelBoard,
+    RecipePosition, Surface, Template, Theme, WorkspaceRecipe,
+};
 use sha2::{Digest, Sha256};
 use std::{
     env, fs,
@@ -18,8 +22,12 @@ use tokio::{runtime::Handle, time::sleep};
 
 const CHILD_DIR: &str = "IARSEE_LIVE_STUDIO_CHILD_DIR";
 
-async fn wait_for<T>(what: &str, mut poll: impl FnMut() -> Option<T>) -> T {
-    let deadline = Instant::now() + Duration::from_secs(15);
+async fn wait_for<T>(what: &str, poll: impl FnMut() -> Option<T>) -> T {
+    wait_within(Duration::from_secs(15), what, poll).await
+}
+
+async fn wait_within<T>(limit: Duration, what: &str, mut poll: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + limit;
     loop {
         if let Some(value) = poll() {
             return value;
@@ -52,7 +60,11 @@ async fn next(service: &mut Service) -> Event {
 }
 
 async fn snapshot(service: &mut Service) -> Box<Snapshot> {
-    match next(service).await {
+    studio_snapshot(next(service).await)
+}
+
+fn studio_snapshot(event: Event) -> Box<Snapshot> {
+    match event {
         Event::Studio(Some(state)) => state,
         Event::StudioError(error) => panic!("Studio error: {error}"),
         Event::Ended(reason) => panic!("unexpected room end: {reason}"),
@@ -150,6 +162,10 @@ async fn active(
     votes: &str,
 ) {
     let state = snapshot(service).await;
+    check_active(&state, offer, progress, count, votes);
+}
+
+fn check_active(state: &Snapshot, offer: &Snapshot, progress: [u64; 2], count: &str, votes: &str) {
     assert!(matches!(state.phase, Phase::Active));
     assert_eq!(state.instance, offer.instance);
     assert_eq!(state.digest, offer.digest);
@@ -200,10 +216,74 @@ fn remix(received: &Project) -> Project {
     editor.project().clone()
 }
 
-async fn workspace_roundtrip(service: &mut Service, host: bool) {
-    use iarsee_workspaces::{
-        Application, BundledTemplate, Panel, RecipePosition, Theme, WorkspaceRecipe,
+fn reviewed_copy(template: &Template) -> Launcher {
+    let mut copy = Launcher::new(template).unwrap();
+    for app in [Application::PixelBoard, Application::Checklist] {
+        let panel = Panel::Application(app);
+        assert!(matches!(
+            copy.launch(panel),
+            Err(LaunchError::ReviewRequired)
+        ));
+        copy.review(app, AppReview::Enabled).unwrap();
+        match copy.launch(panel).unwrap() {
+            Surface::PixelBoard(board) => {
+                assert_eq!(app, Application::PixelBoard);
+                for y in 0..PixelBoard::SIDE {
+                    assert!((0..PixelBoard::SIDE).all(|x| board.pixel(x, y) == Some(0)));
+                }
+            }
+            Surface::Checklist(list) => {
+                assert_eq!(app, Application::Checklist);
+                assert!((0..Checklist::SLOTS).all(|i| list.item(i).is_none()));
+            }
+            _ => panic!("expected a local app"),
+        }
+    }
+    copy
+}
+
+async fn apps(service: &mut Service) -> Box<iarsee_native::Snapshot> {
+    let Event::Apps(state) = next(service).await else {
+        panic!("expected a room app snapshot");
     };
+    assert!(!state.list_allowed);
+    assert!(state.list.is_none());
+    assert!(state.instance_id(RoomPanel::List).is_none());
+    assert!(service.add_item("local only").is_err());
+    state
+}
+
+async fn approve_board(service: &mut Service, host: bool) -> [u8; 16] {
+    // Guest goes first, after receiving the template in the original room.
+    if !host {
+        service.allow(RoomPanel::Board, true).unwrap();
+    }
+    let one = apps(service).await;
+    assert_eq!(one.board_allowed, !host);
+    assert!(one.board.is_none());
+    assert!(one.instance_id(RoomPanel::Board).is_none());
+    assert!(service.paint(7, 3, 5).is_err());
+    if host {
+        service.allow(RoomPanel::Board, true).unwrap();
+    }
+    let both = apps(service).await;
+    assert!(both.board_allowed);
+    assert_eq!(both.board, Some([0; 256]));
+    both.instance_id(RoomPanel::Board).unwrap()
+}
+
+async fn revoke_board(service: &mut Service, host: bool) {
+    if !host {
+        service.allow(RoomPanel::Board, false).unwrap();
+    }
+    let revoked = apps(service).await;
+    assert!(!revoked.board_allowed);
+    assert!(revoked.board.is_none());
+    assert!(revoked.instance_id(RoomPanel::Board).is_none());
+    assert!(service.paint(0, 0, 1).is_err());
+}
+
+async fn workspace_roundtrip(service: &mut Service, host: bool) -> [u8; 16] {
     let binding = service.session_binding().unwrap();
     let mut recipe = WorkspaceRecipe::from_preset(BundledTemplate::CreativeStudio);
     recipe.set_theme(Theme::Terminal).unwrap();
@@ -222,17 +302,66 @@ async fn workspace_roundtrip(service: &mut Service, host: bool) {
         assert_eq!(&received, recipe.template());
         recipe = WorkspaceRecipe::from_template(received);
     }
+    let mut local = reviewed_copy(recipe.template());
+    assert!(service.paint(0, 0, 1).is_err());
+    assert!(service.add_item("still disabled").is_err());
+
+    let instance = approve_board(service, host).await;
+    if !host {
+        service.paint(7, 3, 5).unwrap();
+    }
+    let mut expected = [0; 256];
+    expected[3 * 16 + 7] = 5;
+    let first = apps(service).await;
+    assert!(first.board_allowed);
+    assert_eq!(first.instance_id(RoomPanel::Board), Some(instance));
+    assert_eq!(first.board, Some(expected));
+
+    // Put the same pixel and a private note in each local copy before remixing.
+    let Surface::PixelBoard(board) = local
+        .launch(Panel::Application(Application::PixelBoard))
+        .unwrap()
+    else {
+        panic!("missing local board");
+    };
+    assert_eq!(board.pixel(7, 3), Some(0));
+    board.paint(7, 3, first.board.unwrap()[3 * 16 + 7]).unwrap();
+    assert_eq!(board.pixel(7, 3), Some(5));
+    let Surface::Checklist(list) = local
+        .launch(Panel::Application(Application::Checklist))
+        .unwrap()
+    else {
+        panic!("missing local checklist");
+    };
+    list.set_item(0, "private sketch", false).unwrap();
+    assert_eq!(local.export_json().unwrap(), recipe.export_json().unwrap());
+    let mut recipe = WorkspaceRecipe::from_template(local.manifest().template());
     recipe.set_theme(Theme::Classic).unwrap();
     if host {
         let Event::Workspace(returned) = next(service).await else {
             panic!("missing variation")
         };
         assert_eq!(&returned, recipe.template());
+        recipe = WorkspaceRecipe::from_template(returned);
     } else {
         service.share_workspace(binding, recipe.template()).unwrap();
     }
-    assert!(service.paint(0, 0, 1).is_err());
-    assert!(service.add_item("still disabled").is_err());
+    let variation = reviewed_copy(recipe.template());
+    assert_ne!(variation.manifest().id(), local.manifest().id());
+    assert_eq!(variation.effective_theme(), Theme::Classic);
+    assert_eq!(local.effective_theme(), Theme::Terminal);
+
+    // The host answers only after opening the returned layout. No new grants.
+    if host {
+        service.paint(2, 4, 9).unwrap();
+    }
+    expected[4 * 16 + 2] = 9;
+    let reply = apps(service).await;
+    assert!(reply.board_allowed);
+    assert_eq!(reply.instance_id(RoomPanel::Board), Some(instance));
+    assert_eq!(reply.board, Some(expected));
+    revoke_board(service, host).await;
+    instance
 }
 
 async fn exercise(dir: &Path, host: bool) {
@@ -244,7 +373,7 @@ async fn exercise(dir: &Path, host: bool) {
     );
     let room = pair(&mut service, dir, host, "invite").await;
     let original_binding = service.session_binding().unwrap();
-    workspace_roundtrip(&mut service, host).await;
+    let board_instance = workspace_roundtrip(&mut service, host).await;
     let source = host.then(original);
     let first = offer(&mut service, dir, "original", source.as_ref()).await;
     assert_eq!(first.project.title, "Club picnic");
@@ -317,6 +446,8 @@ async fn exercise(dir: &Path, host: bool) {
             )
             .is_err()
     );
+    assert_ne!(approve_board(&mut service, host).await, board_instance);
+    revoke_board(&mut service, host).await;
     denied(&mut service, reverse.instance, increment()).await;
     if host {
         publish(dir, "repaired", "ready");
@@ -342,6 +473,176 @@ async fn exercise(dir: &Path, host: bool) {
     service.leave();
 }
 
+async fn interrupt_and_reverse(service: &mut Service, dir: &Path, was_host: bool) {
+    let prior = service.session_binding().unwrap();
+    // Suspend only the original host's current-thread executor. The guest's
+    // 25-second read deadline drops the TLS stream without sending Leave.
+    // Shutting down either runtime would also disable retry on that Service.
+    const LOSS_LIMIT: Duration = Duration::from_secs(40);
+    if was_host {
+        let deadline = Instant::now() + LOSS_LIMIT;
+        let ended = dir.join("guest-interrupted");
+        while !ended.try_exists().unwrap() {
+            assert!(
+                Instant::now() < deadline,
+                "guest did not detect worker loss"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    let event = wait_within(LOSS_LIMIT, "transport interruption", || service.poll()).await;
+    assert!(matches!(event, Event::Ended(EndReason::Interrupted)));
+    assert!(service.session_binding().is_none());
+    assert!(service.interrupted_binding() == Some(prior));
+
+    let invite = if was_host {
+        publish(dir, "host-interrupted", "ready");
+        read_marker(dir, "retry-invite").await
+    } else {
+        publish(dir, "guest-interrupted", "ready");
+        read_marker(dir, "host-interrupted").await;
+        let card = read_marker(dir, "host").await;
+        service.review_retry_card(&card).unwrap();
+        service.retry_host("guest", "127.0.0.1", &card).unwrap();
+        let Event::Invitation(invite) = next(service).await else {
+            panic!("missing retry invitation");
+        };
+        publish(dir, "retry-invite", &invite);
+        invite
+    };
+    let (addr, creator, recipient) = inspect(&invite).unwrap();
+    assert!(addr.ip().is_loopback());
+    let pins = (prior.local_pin, prior.peer_pin);
+    if was_host {
+        assert_eq!((recipient, creator), pins);
+        service.review_retry_invite(&invite).unwrap();
+        service.retry_join("host", &invite).unwrap();
+    } else {
+        assert_eq!((creator, recipient), pins);
+    }
+    let peer = if was_host { "guest" } else { "host" };
+    assert!(matches!(next(service).await, Event::Connected(who) if who == peer));
+    let current = service.session_binding().unwrap();
+    assert!(service.interrupted_binding().is_none());
+    assert_eq!((current.local_pin, current.peer_pin), pins);
+    assert_ne!(current.room, prior.room);
+    assert_eq!(
+        current.room,
+        <[u8; 32]>::from(Sha256::digest(invite.as_bytes()))
+    );
+}
+
+async fn recovery_phase(
+    service: &mut Service,
+    recovery: &Snapshot,
+    target: Phase,
+) -> Box<Snapshot> {
+    wait_for(&format!("Studio {target:?}"), || {
+        let state = studio_snapshot(service.poll()?);
+        assert_eq!(state.instance, recovery.instance);
+        assert_eq!(state.digest, recovery.digest);
+        assert_eq!(state.project, recovery.project);
+        if state.phase != Phase::Active {
+            assert!(state.view.is_none());
+        }
+        if state.phase == target {
+            return Some(state);
+        }
+        // A peer decision can publish another snapshot before our own is applied.
+        assert!(
+            matches!(
+                (target, state.phase),
+                (Phase::Waiting | Phase::Sync, Phase::Recovery)
+                    | (Phase::Sync, Phase::Waiting)
+                    | (Phase::Receiving | Phase::Active, Phase::Sync)
+                    | (Phase::Active, Phase::Receiving)
+            ),
+            "unexpected {:?} while waiting for {target:?}",
+            state.phase
+        );
+        None
+    })
+    .await
+}
+
+async fn recover(dir: &Path, was_host: bool) {
+    let mut service = Service::new(&Handle::current());
+    publish(
+        dir,
+        if was_host { "host" } else { "guest" },
+        &service.card().unwrap(),
+    );
+    pair(&mut service, dir, was_host, "invite").await;
+    let source = was_host.then(original);
+    let prior = offer(&mut service, dir, "original", source.as_ref()).await;
+    approve(&mut service, &prior).await;
+    let vote = |option| Request::Edit(Edit::Vote { control: 2, option });
+    for (by_host, request, progress, count, votes) in [
+        (true, vote(0), [1, 0], "0", "Park: 1, Lake: 0"),
+        (false, vote(1), [1, 1], "0", "Park: 1, Lake: 1"),
+        (true, increment(), [2, 1], "3", "Park: 1, Lake: 1"),
+    ] {
+        if was_host == by_host {
+            service.studio(Some(prior.instance), request).unwrap();
+        }
+        active(&mut service, &prior, progress, count, votes).await;
+    }
+
+    interrupt_and_reverse(&mut service, dir, was_host).await;
+    let recovery = snapshot(&mut service).await;
+    assert_eq!(recovery.phase, Phase::Recovery);
+    assert_ne!(recovery.instance, prior.instance);
+    assert_eq!(recovery.project, prior.project);
+    assert_eq!(recovery.digest, prior.digest);
+    assert!(recovery.view.is_none());
+    let id = Some(recovery.instance);
+
+    // Hold back the second decision at each step until the first device has
+    // observed the intermediate phase. Only the room carries the decisions.
+    let identity = format!("{:?}", recovery.instance);
+    if was_host {
+        assert_eq!(read_marker(dir, "waiting").await, identity);
+    } else {
+        denied(&mut service, prior.instance, Request::Approve).await;
+        denied(&mut service, recovery.instance, increment()).await;
+    }
+    service.studio(id, Request::Approve).unwrap();
+    if !was_host {
+        recovery_phase(&mut service, &recovery, Phase::Waiting).await;
+        denied(&mut service, recovery.instance, Request::Sync).await;
+        publish(dir, "waiting", &identity);
+    }
+    recovery_phase(&mut service, &recovery, Phase::Sync).await;
+    if was_host {
+        read_marker(dir, "receiving").await;
+    } else {
+        denied(&mut service, prior.instance, Request::Sync).await;
+    }
+    service.studio(id, Request::Sync).unwrap();
+    if !was_host {
+        recovery_phase(&mut service, &recovery, Phase::Receiving).await;
+        denied(&mut service, recovery.instance, increment()).await;
+        publish(dir, "receiving", "ready");
+    }
+    let restored = recovery_phase(&mut service, &recovery, Phase::Active).await;
+    check_active(&restored, &recovery, [1, 2], "3", "Park: 1, Lake: 1");
+
+    // The former guest now owns slot zero and replaces its own Lake vote.
+    if !was_host {
+        service.studio(id, vote(0)).unwrap();
+    }
+    active(&mut service, &recovery, [2, 2], "3", "Park: 2, Lake: 0").await;
+    if was_host {
+        service.studio(id, increment()).unwrap();
+    }
+    active(&mut service, &recovery, [2, 3], "6", "Park: 2, Lake: 0").await;
+    if !was_host {
+        service.studio(id, Request::Stop).unwrap();
+    }
+    assert!(matches!(next(&mut service).await, Event::Studio(None)));
+    service.leave();
+}
+
 struct Guest(Child);
 
 impl Drop for Guest {
@@ -362,22 +663,31 @@ impl Drop for Guest {
     }
 }
 
-#[tokio::test]
-async fn two_process_live_studio() {
+async fn two_process(test: &str, journey: impl AsyncFn(&Path, bool)) {
     if let Some(dir) = env::var_os(CHILD_DIR) {
-        exercise(Path::new(&dir), false).await;
+        journey(Path::new(&dir), false).await;
         return;
     }
     let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
     let mut guest = Guest(
         Command::new(env::current_exe().unwrap())
-            .args(["--exact", "two_process_live_studio"])
+            .args(["--exact", test])
             .env(CHILD_DIR, dir.path())
             .stdin(Stdio::null())
             .spawn()
             .unwrap(),
     );
-    exercise(dir.path(), true).await;
+    journey(dir.path(), true).await;
     let status = wait_for("guest exit", || guest.0.try_wait().unwrap()).await;
     assert!(status.success(), "guest failed: {status}");
+}
+
+#[tokio::test]
+async fn two_process_live_studio() {
+    two_process("two_process_live_studio", exercise).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn two_process_live_studio_recovery() {
+    two_process("two_process_live_studio_recovery", recover).await;
 }

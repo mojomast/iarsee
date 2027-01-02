@@ -1,19 +1,34 @@
 # Independence · integration dashboard
 
 **Distribution HOLD.** Draft [#5](https://github.com/mojomast/iarsee/pull/5)
-targets `feature/ritz`. Code checkpoint `473f7685132a40fbb98beb882766867a5e1058dc`
-follows `a28df84`. See [evidence](independence.md) and
+targets `feature/ritz`. The Windows development archive at `776a863` predates
+the changes below. See [evidence](independence.md) and
 [versioned boundaries](independence-contracts.md). A verified test applies
 only to its scenario. No initiative is release ready.
 
 | Initiative and owners | Integrated and verified | Remaining acceptance and next assignment |
 | --- | --- | --- |
-| C11 · A1 reducer, A2 room, A3 reviews, A4 SDK | `8e15d03`, `5e857cf`, `f46c093`, `af57893`, `473f768`. Two executable processes used a shared poll and counter, stopped, remixed and re-paired. SDK dashboard simulates notes and counters. | Graphical two-person journey, explicit recovery of values after renewed consent, full keyboard operation. |
-| C12 · W1 activation, W2 inspection, W3 transfer, W4 naming | `89d8b1f`, `0675b90`, `aacd478`, `7b379ab`, `473f768`. Customized templates made a TLS round trip. Tab order, reset, local names and permission isolation have model tests. | Check joint use after import, graphical fresh-profile return, saved placement across displays. Theme and widgets are still suggestions. Arcade remains queued. |
-| C13 · G1 policy, G2 persistence, G3 recovery, G4 status | EXPERIMENTAL `fab95f6`, `20cf7bb`, `1bc6a2c`. OpenMLS catch-up, removal, policy codec and revoked relay tests. | Protect the policy checkpoint and map actual recovery to status. Desktop groups BLOCKED on independent authority, ordering, freshness and crash-safe ratchet state. |
-| C14 · M1 listener, M2 queue, M3 client, M4 operations | EXPERIMENTAL `88c6dd7`, `203d38e`, `765f253`, `6a9e3f1`. One-shot pinned loopback service with protected identity, restart and [operator instructions](../experiments/mailbox/service.md). Client is test-only. | Test failed provisioning and key loss. Desktop configuration and independent client lifetimes BLOCKED on provisioning, private KeyPackage persistence and the early Opening interruption. |
-| C15 · R1 restart, R2 retry, R3 lifecycle, R4 app recovery | `6eb995c`, `64d0099`, `2164a47`, `a5b1053`. Eight sequential protected-delivery launches, explicit one-item TLS schedule, receipt labels and fresh app decisions. | Retry timing is caller-managed. No unattended connection. Rebuild reviewed app history locally before considering any transfer. |
+| C11 · A1 reducer, A2 room, A3 reviews, A4 SDK | `473f768`, `4977f1a`, `dff3c9e`. Two loopback processes used a poll and counter, stopped, remixed and re-paired. A separate timeout run recovered values with reversed roles and explicit consent. | Graphical two-person journey, keyboard walkthrough and independent restart. |
+| C12 · W1 activation, W2 inspection, W3 transfer, W4 naming | `594eeb4`. Two processes exchanged layouts, made independent app decisions and edited a shared board. Synthetic file selection covered fresh-profile re-export separately. | Native picker journey, graphical joint use and saved placement across displays. Theme and widgets are still suggestions. |
+| C13 · G1 policy, G2 persistence, G3 recovery, G4 status | EXPERIMENTAL `c74625a`, `59bb51a`. Encrypted policy reopen against supplied authority and bounded catch-up status. | Desktop groups BLOCKED on independent authority, ordering, freshness and crash-safe ratchet state. |
+| C14 · M1 listener, M2 queue, M3 client, M4 operations | EXPERIMENTAL `1c48d42`, `6a3d61e`. One-shot pinned loopback service with restart and [operator instructions](../experiments/mailbox/service.md). Separate one-way delivery fixture with sequential clients. | Combine independent clients with the service, test both directions and lost ACKs. Production provisioning, durable private KeyPackages and interrupted Opening remain blocked. |
+| C15 · R1 restart, R2 retry, R3 lifecycle, R4 app recovery | `1547d67`, `dff3c9e`, `69abbdf`. Eight sequential protected-delivery launches, explicit one-item TLS schedule, receipt labels, Studio history replay and explicit outbox unlock. | Retry timing is caller-managed. No unattended connection. Recheck macOS lock contention on hosted runners. |
 | C16 · Q1 Windows, Q2 Linux, Q3 macOS, Q4 physical | `6211e37`, `689ad64`, `b2b93d9`, `a19b592`. Package validators and [operator matrix](platform-qualification.md). Windows tests use synthetic profiles. | Run exact-head candidates, verify disposable credentials, native pickers, mixed DPI, X11/Wayland, Keychain and physical offline LAN. |
+
+## Process evidence
+
+- `56c93eb` · `peers_continue_after_creator_exit`: the creator's process
+  exits before the other two members exchange messages, advance the epoch
+  and exchange messages again. Both survivors share a process. Ordering is
+  supplied by the fixture. The absent creator remains a member.
+- `6a3d61e` · `nonoverlapping_clients_deliver_one_prekey_message`: three
+  sequential children publish, deposit and receive. The parent holds storage
+  wrapping keys and orchestrates exits. A disposable one-use prepublication
+  checkpoint, supplied pins and direct access to protected stores isolate
+  this test from the service transport. No production rollback guarantee.
+- `interrupted_stop_prevents_one_sided_recovery`: an accepted Stop followed
+  by worker cancellation before transmission prevents recovery on both
+  devices. The chat can still accept a new offer.
 
 ## Flagship journey
 

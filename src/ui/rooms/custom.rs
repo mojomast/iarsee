@@ -1,7 +1,7 @@
 //! A reviewed layout changes only the local order and starting tab of a LAN room.
 use super::{Iarsee, Overlay, Stage, col, row, tag};
 use gpui_kit::{
-    Context, Div, InteractiveElement, ParentElement, StatefulInteractiveElement, Styled,
+    Context, Div, InteractiveElement, ParentElement, Stateful, StatefulInteractiveElement, Styled,
     prelude::FluentBuilder, px, rgb,
 };
 use iarsee_native::Panel;
@@ -21,6 +21,9 @@ pub(in crate::ui) struct Custom {
 
 impl Custom {
     pub(in crate::ui) fn apply(&mut self, template: Template) -> Result<(), String> {
+        if self.template() == Some(&template) {
+            return Ok(());
+        }
         // Use the workspace import path for a fresh local identity. Retain no
         // launcher, app state, approvals or window placement in either slot.
         let local = Launcher::new(&template).map_err(|_| "Could not create a local workspace.")?;
@@ -85,6 +88,31 @@ enum Choice {
 }
 
 impl Iarsee {
+    pub(in crate::ui) fn workspace_room_link(&self, cx: &Context<Self>) -> Option<Stateful<Div>> {
+        let binding = self.rooms.service.session_binding()?;
+        let generation = self.workspace_manager.generation();
+        Some(
+            row()
+                .id("workspace-room")
+                .cursor_pointer()
+                .px_2()
+                .py_1()
+                .bg(rgb(self.ws.theme.raised))
+                .child("Return to room · Review layout…")
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if this.rooms.service.session_binding() == Some(binding)
+                        && this.workspace_action_current(&generation)
+                        && !this.workspace_manager.reviewing()
+                    {
+                        this.open(Overlay::Rooms, window, cx);
+                        this.rooms.workspace_open = true;
+                        this.rooms.studio_open = false;
+                        cx.notify();
+                    }
+                })),
+        )
+    }
+
     pub(super) fn custom_workspace_panel(&self, cx: &Context<Self>) -> Div {
         let t = &self.ws.theme;
         let rooms = &self.rooms;
@@ -97,9 +125,16 @@ impl Iarsee {
             let template = current.clone();
             let stage = std::mem::discriminant(&rooms.stage);
             let generation = self.workspace_manager.generation();
-            row().id(label).px_2().py_1().rounded_sm().cursor_pointer()
-                .text_size(px(12.)).bg(rgb(t.raised)).child(label)
-                .on_click(cx.listener(move |this, _, window, cx| {
+            let button = row()
+                .id(label)
+                .px_2()
+                .py_1()
+                .rounded_sm()
+                .cursor_pointer()
+                .text_size(px(12.))
+                .bg(rgb(t.raised))
+                .child(label);
+            self.inline_button(button, (label, 0), None, cx, move |this, window, cx| {
                     let rooms = &this.rooms;
                     if !this.room_visible() || !rooms.room_controls_visible()
                         || !rooms.workspace_open || rooms.retry_peer.is_some()
@@ -139,11 +174,12 @@ impl Iarsee {
                             rooms.workspace_open = false;
                         }
                         rooms.status = Some(result.map(str::to_owned).unwrap_or_else(|e| e));
-                        rooms.keyboard = None;
+                        rooms.keyboard = Some(super::keys::Target::Button(super::Action::WorkspaceOptions));
+                        this.dialog_scroll.set_offset(gpui_kit::point(px(0.), px(0.)));
                         window.focus(&this.panel_focus, cx);
                     }
                     cx.notify();
-                }))
+                })
         };
         let preview = |template: &Template| {
             col().gap_1().children(
@@ -174,7 +210,8 @@ impl Iarsee {
             .child(preview(&current))
             .child(self.panel_note("Apply changes your starting tab and tab order only. Sharing sends the suggestions above, without names, messages, app contents or grants."))
             .child(row().flex_wrap().gap_2()
-                .child(button("Apply tab layout", Choice::Apply))
+                .when(selected != Some(&current), |r| r.child(button("Apply tab layout", Choice::Apply)))
+                .when(selected == Some(&current), |r| r.child(self.panel_note("Already applied.")))
                 .when(rooms.custom.previous.is_some(), |r| r.child(button("Restore previous layout", Choice::Restore)))
                 .when(binding.is_some(), |r| r.child(button("Share these suggestions", Choice::Send))))
     }
@@ -259,6 +296,9 @@ mod tests {
         let id = custom.selected.as_ref().unwrap().id;
         custom.apply(layout(vec![BOARD], vec![])).unwrap();
         assert_ne!(custom.selected.as_ref().unwrap().id, id);
+        let active = custom.selected.as_ref().unwrap().id;
+        custom.apply(layout(vec![BOARD], vec![])).unwrap();
+        assert_eq!(custom.selected.as_ref().unwrap().id, active);
         assert!(custom.restore());
         assert_eq!(custom.template(), Some(&original));
         assert_eq!(custom.selected.as_ref().unwrap().id, id);

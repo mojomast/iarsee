@@ -1,4 +1,5 @@
 use super::*;
+use std::{cell::RefCell, rc::Rc};
 
 gpui_kit::actions!(iarsee, [RoomNext, RoomPrevious]);
 
@@ -23,6 +24,35 @@ pub(super) enum Field {
 pub(super) enum Target {
     Input(Field),
     Button(Action),
+    Inline(&'static str, usize, Option<[u8; 16]>),
+}
+
+// Share the rendered, generation-checked callbacks with keyboard activation.
+// Rebuild on every room render; never retain a project after hiding the room.
+type Activate = Rc<dyn Fn(&mut Iarsee, &mut Window, &mut Context<Iarsee>)>;
+
+#[derive(Default)]
+pub(super) struct InlineControls {
+    actions: RefCell<Vec<(Target, Activate)>>,
+    reveal: std::cell::Cell<Option<Target>>,
+}
+
+impl InlineControls {
+    pub(super) fn clear(&self) {
+        self.actions.borrow_mut().clear();
+    }
+
+    fn append(&self, order: &mut Vec<Target>) {
+        order.extend(self.actions.borrow().iter().map(|(target, _)| *target));
+    }
+
+    fn get(&self, target: Target) -> Option<Activate> {
+        self.actions
+            .borrow()
+            .iter()
+            .find(|(key, _)| *key == target)
+            .map(|(_, action)| action.clone())
+    }
 }
 
 // Different transcripts can have identical buttons. Capture the opener before
@@ -275,6 +305,9 @@ impl Rooms {
                 let mut order = vec![Button(CopyTemplate), Button(ReviewTemplate)];
                 order.extend(PRESETS.map(|preset| Button(Preset(preset))));
                 order.push(Button(WorkspaceOptions));
+                if self.workspace_open {
+                    self.inline_controls.append(&mut order);
+                }
                 order.extend(if matches!(self.stage, Stage::Create) {
                     [
                         Input(Field::Name),
@@ -299,6 +332,9 @@ impl Rooms {
             Stage::Chat(_) => {
                 let mut order = self.custom.tabs().map(|tab| Button(Tab(tab))).to_vec();
                 order.extend([Button(LiveStudio), Button(WorkspaceOptions)]);
+                if self.workspace_open || self.studio_open {
+                    self.inline_controls.append(&mut order);
+                }
                 if let Some(panel) = self.apps.tab {
                     self.apps.append_focus_order(panel, &mut order);
                 } else {
@@ -375,7 +411,7 @@ impl Iarsee {
                 .read(cx)
                 .focus_handle(cx)
                 .is_focused(window),
-            Target::Button(_) => Some(*target) == self.rooms.keyboard,
+            Target::Button(_) | Target::Inline(..) => Some(*target) == self.rooms.keyboard,
         });
         let index = match (previous, reverse) {
             (Some(i), false) => (i + 1) % order.len(),
@@ -405,7 +441,8 @@ impl Iarsee {
                 ConfirmGuest | ConfirmHost | Edit | CopyInvite => {
                     Some(-self.dialog_scroll.max_offset().y)
                 }
-                CopyCard | CopyTemplate | ReviewTemplate | Preset(_) => Some(px(0.)),
+                CopyCard | CopyTemplate | ReviewTemplate | Preset(_) | LiveStudio
+                | WorkspaceOptions => Some(px(0.)),
                 UseTemplate(_) => Some(-self.dialog_scroll.max_offset().y),
                 Companion(..) | SaveDraft | SaveChat | SaveIdentity | RestoreIdentity
                 | Recover(_) | RevealCopy | DeleteCopy | ConfirmDeleteCopy => {
@@ -429,6 +466,7 @@ impl Iarsee {
         cx: &mut Context<Self>,
     ) {
         self.rooms.keyboard = target;
+        self.rooms.inline_controls.reveal.set(target);
         if let Some(Target::Input(field)) = target {
             let input = self.rooms.input(field);
             input.update(cx, |state, cx| state.focus(window, cx));
@@ -513,6 +551,15 @@ impl Iarsee {
                     self.room_action(action, window, cx);
                     return true;
                 }
+                if matches!(name, "enter" | "space")
+                    && self.menu.is_none()
+                    && let Some(target @ Target::Inline(..)) = self.rooms.keyboard
+                    && self.rooms.focus_order().contains(&target)
+                    && let Some(activate) = self.rooms.inline_controls.get(target)
+                {
+                    activate(self, window, cx);
+                    return true;
+                }
                 if let Some(target @ Target::Button(action)) = self.rooms.keyboard
                     && self.rooms.focus_order().contains(&target)
                 {
@@ -529,6 +576,46 @@ impl Iarsee {
             }
             _ => false,
         }
+    }
+
+    pub(super) fn inline_button(
+        &self,
+        button: Stateful<Div>,
+        id: (&'static str, usize),
+        instance: Option<[u8; 16]>,
+        cx: &Context<Self>,
+        activate: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> Stateful<Div> {
+        let target = Target::Inline(id.0, id.1, instance);
+        let activate: Activate = Rc::new(activate);
+        self.rooms
+            .inline_controls
+            .actions
+            .borrow_mut()
+            .push((target, activate.clone()));
+        button
+            .on_click(cx.listener(move |this, _, window, cx| {
+                activate(this, window, cx);
+            }))
+            .when(self.rooms.keyboard == Some(target), |button| {
+                button
+                    .relative()
+                    .border_1()
+                    .border_color(rgb(self.ws.theme.text))
+                    .when(
+                        self.rooms.inline_controls.reveal.take() == Some(target),
+                        |button| {
+                            button.child(
+                                canvas(
+                                    |bounds, window, _| window.request_autoscroll(bounds),
+                                    |_, _, _, _| {},
+                                )
+                                .absolute()
+                                .inset_0(),
+                            )
+                        },
+                    )
+            })
     }
 
     pub(super) fn room_button(

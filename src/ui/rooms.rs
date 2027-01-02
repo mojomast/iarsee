@@ -134,6 +134,16 @@ enum Sharing {
 }
 
 impl Sharing {
+    fn with_studio(self, phase: Option<iarsee_native::studio::Phase>, pending: bool) -> Self {
+        match (self, phase, pending) {
+            (Self::Active, _, _) | (_, Some(iarsee_native::studio::Phase::Active), _) => {
+                Self::Active
+            }
+            (_, Some(_), _) | (_, _, true) => Self::Pending,
+            _ => self,
+        }
+    }
+
     fn from_snapshot(snapshot: &Snapshot, changing: bool) -> Self {
         if snapshot.board.is_some() || snapshot.list.is_some() {
             Self::Active
@@ -370,6 +380,7 @@ pub(super) struct Rooms {
     lines: VecDeque<RoomLine>,
     status: Option<String>,
     keyboard: Option<keys::Target>,
+    inline_controls: keys::InlineControls,
     preset: BundledTemplate,
 }
 
@@ -389,6 +400,12 @@ fn check_definition_access(
 }
 
 impl Rooms {
+    fn sharing(&self) -> Sharing {
+        self.apps
+            .sharing()
+            .with_studio(self.studio.as_ref().map(|s| s.phase), self.studio_pending)
+    }
+
     // The coordinator rechecks this on completion, including while its own
     // worker still holds the storage slot.
     pub(super) fn definition_owner(&self) -> Option<[u8; 32]> {
@@ -505,6 +522,7 @@ impl Rooms {
             lines: VecDeque::new(),
             status: None,
             keyboard: None,
+            inline_controls: Default::default(),
             preset: BundledTemplate::Classic,
         };
         rooms.subscribe_room_fields(window, cx);
@@ -541,6 +559,7 @@ impl Rooms {
     }
 
     pub(super) fn hide(&mut self, window: &mut Window, cx: &mut Context<Iarsee>) {
+        self.inline_controls.clear();
         self.studio_open = false;
         self.workspace_open = false;
         self.apps.close_companions();
@@ -594,6 +613,7 @@ impl Rooms {
     }
 
     fn reset_extensions(&mut self) {
+        self.inline_controls.clear();
         self.custom.reset();
         self.suggestion = None;
         self.studio = None;
@@ -980,9 +1000,7 @@ impl Iarsee {
         }
         let unread =
             self.rooms.unread || self.rooms.previous.as_ref().is_some_and(|chat| chat.unread);
-        self.rooms
-            .stage
-            .shell_status(self.rooms.apps.sharing(), unread)
+        self.rooms.stage.shell_status(self.rooms.sharing(), unread)
     }
 
     pub(super) fn room_action(
@@ -1147,10 +1165,20 @@ impl Iarsee {
                     }
                 }
                 (Event::Studio(snapshot), Stage::Chat(_)) => {
+                    let key = |s: &iarsee_native::studio::Snapshot| (s.instance, s.phase);
+                    if rooms.studio_open
+                        && matches!(rooms.keyboard, Some(keys::Target::Inline(..)))
+                        && rooms.studio.as_ref().map(key) != snapshot.as_deref().map(key)
+                    {
+                        rooms.keyboard = Some(keys::Target::Button(Action::LiveStudio));
+                    }
                     rooms.studio_pending = false;
                     rooms.studio = snapshot.map(|state| *state);
                 }
                 (Event::StudioError(error), Stage::Chat(_)) => {
+                    if visible && rooms.studio_open {
+                        self.dialog_scroll.set_offset(point(px(0.), px(0.)));
+                    }
                     rooms.studio_pending = false;
                     rooms.status = Some(error);
                 }
@@ -1480,6 +1508,22 @@ mod tests {
                 Some("Unread · Disconnected")
             );
         }
+    }
+
+    #[test]
+    fn studio_activity_is_visible_even_when_other_apps_are_off() {
+        use Sharing::*;
+        use iarsee_native::studio::Phase::{Offered, Review};
+        for phase in [Review, Offered] {
+            assert!(matches!(Off.with_studio(Some(phase), false), Pending));
+            assert!(matches!(Active.with_studio(Some(phase), true), Active));
+        }
+        assert!(matches!(Off.with_studio(None, true), Pending));
+        assert!(matches!(Off.with_studio(None, false), Off));
+        assert!(matches!(
+            Pending.with_studio(Some(iarsee_native::studio::Phase::Active), false),
+            Sharing::Active
+        ));
     }
 
     #[test]

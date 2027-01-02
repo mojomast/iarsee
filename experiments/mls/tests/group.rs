@@ -7,6 +7,8 @@
 
 #![cfg(not(target_family = "wasm"))]
 
+#[path = "group/creator_exit.rs"]
+mod creator_exit;
 #[path = "group/journey.rs"]
 mod journey;
 #[path = "group/restart.rs"]
@@ -43,28 +45,29 @@ impl Device {
     }
 
     fn key_package_for(&self, inviter: &Self) -> KeyPackage {
+        inviter.validate_package(&self.public_package(), &self.credential)
+    }
+
+    fn public_package(&self) -> Vec<u8> {
         let package = KeyPackage::builder()
             .build(SUITE, &self.provider, &self.signer, self.credential.clone())
             .unwrap();
-        let wire = MlsMessageOut::from(package.key_package().clone())
+        MlsMessageOut::from(package.key_package().clone())
             .to_bytes()
-            .unwrap();
+            .unwrap()
+    }
+
+    fn validate_package(&self, wire: &[u8], pin: &CredentialWithKey) -> KeyPackage {
         let MlsMessageBodyIn::KeyPackage(package) =
             MlsMessageIn::tls_deserialize_exact(wire).unwrap().extract()
         else {
             panic!("expected KeyPackage");
         };
         let package = package
-            .validate(inviter.provider.crypto(), ProtocolVersion::Mls10)
+            .validate(self.provider.crypto(), ProtocolVersion::Mls10)
             .unwrap();
-        assert_eq!(
-            package.leaf_node().credential(),
-            &self.credential.credential
-        );
-        assert_eq!(
-            package.leaf_node().signature_key(),
-            &self.credential.signature_key
-        );
+        assert_eq!(package.leaf_node().credential(), &pin.credential);
+        assert_eq!(package.leaf_node().signature_key(), &pin.signature_key);
         package
     }
 
@@ -256,12 +259,7 @@ fn decode(wire: &[u8]) -> Result<ProtocolMessage, Rejection> {
         .map_err(|_| Rejection::InvalidMessage)
 }
 
-fn three_member_group(
-    alice: &Device,
-    bob: &Device,
-    carol: &Device,
-) -> (MlsGroup, MlsGroup, MlsGroup) {
-    let pins = [&alice.credential, &bob.credential, &carol.credential];
+fn invite_pair(alice: &Device, packages: [KeyPackage; 2]) -> (MlsGroup, Vec<u8>) {
     let config = MlsGroupCreateConfig::builder()
         .ciphersuite(SUITE)
         .use_ratchet_tree_extension(true)
@@ -275,14 +273,22 @@ fn three_member_group(
     .unwrap();
 
     let (_, welcome, _) = alice_group
-        .add_members(
-            &alice.provider,
-            &alice.signer,
-            &[bob.key_package_for(alice), carol.key_package_for(alice)],
-        )
+        .add_members(&alice.provider, &alice.signer, &packages)
         .unwrap();
     alice_group.merge_pending_commit(&alice.provider).unwrap();
-    let welcome = welcome.to_bytes().unwrap();
+    (alice_group, welcome.to_bytes().unwrap())
+}
+
+fn three_member_group(
+    alice: &Device,
+    bob: &Device,
+    carol: &Device,
+) -> (MlsGroup, MlsGroup, MlsGroup) {
+    let pins = [&alice.credential, &bob.credential, &carol.credential];
+    let (alice_group, welcome) = invite_pair(
+        alice,
+        [bob.key_package_for(alice), carol.key_package_for(alice)],
+    );
     let bob_group = bob.join(&welcome, &pins);
     let carol_group = carol.join(&welcome, &pins);
     assert_eq!(bob_group.epoch(), alice_group.epoch());

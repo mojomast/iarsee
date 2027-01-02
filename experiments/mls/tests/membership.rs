@@ -1,10 +1,13 @@
 //! Independent OpenMLS providers, synthetic pins and one in-process policy.
 #![cfg(not(target_family = "wasm"))]
 
+use iarsee_private_store::Store;
 use irc_mls_feasibility::membership::*;
 use openmls::prelude::{self as mls, OpenMlsProvider, tls_codec::Deserialize as _};
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_rust_crypto::OpenMlsRustCrypto;
+use ring::rand::{SecureRandom, SystemRandom};
+use zeroize::Zeroizing;
 
 const SUITE: mls::Ciphersuite = mls::Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
 
@@ -306,6 +309,35 @@ fn deliver(
     Ok(wire)
 }
 
+// Only the local policy restarts. MLS providers and the host's trusted
+// inputs stay live; the encrypted store cannot establish freshness.
+fn reopen_checkpoint(policy: Membership, current: &Roster) -> Zeroizing<Vec<u8>> {
+    let scratch = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+    std::fs::create_dir_all(&scratch).unwrap();
+    let directory = tempfile::tempdir_in(scratch).unwrap();
+    let path = directory.path().join("membership.db");
+    let mut key = Zeroizing::new([0; 32]);
+    SystemRandom::new().fill(key.as_mut()).unwrap();
+    {
+        let bytes = Zeroizing::new(policy.encode_checkpoint(current).unwrap());
+        let mut store = Store::open(&path, *key).unwrap();
+        assert_eq!(store.commit(0, &bytes).unwrap(), 1);
+    }
+    drop(policy);
+
+    let mut wrong = Zeroizing::new(*key);
+    wrong[0] ^= 1;
+    assert!(matches!(
+        Store::open_existing(&path, *wrong),
+        Err(iarsee_private_store::Error::AuthenticationFailed)
+    ));
+    let store = Store::open_existing(&path, *key).unwrap();
+    let (revision, bytes) = store.read().unwrap().unwrap();
+    let bytes = Zeroizing::new(bytes);
+    assert_eq!(revision, 1);
+    bytes
+}
+
 #[test]
 fn returning_creator_must_catch_up_to_send_and_keeps_the_current_role() {
     let [alice, bob, carol, dana] = ["Alice", "Bob", "Carol", "Dana"].map(Device::new);
@@ -357,10 +389,6 @@ fn returning_creator_must_catch_up_to_send_and_keeps_the_current_role() {
         .unwrap();
     select(&mut policy, &base, &carol, &mut c, &remove, None).unwrap();
     b.merge_pending_commit(&bob.provider).unwrap();
-    let decision = policy.history().back().unwrap();
-    assert_eq!(decision.action, Action::Removed);
-    assert!(decision.actor == bob.pin && decision.subject == dana.pin);
-    assert_eq!(policy.role(&dana.pin), None);
     assert_eq!(policy.head().epoch(), base.epoch() + 1);
 
     // Even withholding the removal from Dana cannot give her the next
@@ -394,7 +422,58 @@ fn returning_creator_must_catch_up_to_send_and_keeps_the_current_role() {
     }
     for group in [&a, &b, &c] {
         policy.check_roster(&roster(group)).unwrap();
+        assert!(group.pending_commit().is_none() && group.pending_proposals().next().is_none());
     }
+
+    // The host reviewed three decisions: admission, demotion and removal.
+    // Bob supplies the epoch; the approved roles are independent of the file.
+    let expected = Head::from_roster(&roster(&b), 3);
+    let approved = [
+        (alice.pin.clone(), Role::Member),
+        (bob.pin.clone(), Role::Admin),
+        (carol.pin.clone(), Role::Member),
+    ];
+    let [erin, frank] = ["Erin", "Frank"].map(Device::new);
+    let open = policy
+        .invite(&expected, &bob.pin, &erin.pin, 11, 20)
+        .unwrap();
+    let accepted = policy
+        .invite(&expected, &bob.pin, &frank.pin, 11, 20)
+        .unwrap();
+    policy.approve(&accepted, &frank.pin, 12).unwrap();
+    let mut policy = {
+        let bytes = reopen_checkpoint(policy, &roster(&c));
+        let restore =
+            |head: &Head| Membership::restore_checkpoint(&bytes, roster(&a), &approved, head);
+        // Vary the MLS epoch and policy revision independently.
+        for stale in [
+            Head::from_roster(&roster(&d), expected.revision()),
+            Head::from_roster(&roster(&b), base.revision()),
+        ] {
+            assert_eq!(restore(&stale).err(), Some(Error::StaleHead));
+        }
+        restore(&expected).unwrap()
+    };
+    assert!(policy.head() == expected);
+    // Both offers are unexpired and still match the head. Reissuing the
+    // same terms must neither revive the handles nor carry over consent.
+    for old in [&open, &accepted] {
+        let fresh = policy
+            .invite(&expected, &bob.pin, old.candidate(), 13, 20)
+            .unwrap();
+        assert_eq!(
+            policy.approve(old, old.candidate(), 13),
+            Err(Error::InactiveInvitation)
+        );
+        policy.approve(&fresh, old.candidate(), 13).unwrap();
+    }
+    let demotion = &policy.history()[1];
+    assert_eq!(demotion.action, Action::RoleChanged(Role::Member));
+    assert!(demotion.actor == bob.pin && demotion.subject == alice.pin);
+    let decision = policy.history().back().unwrap();
+    assert_eq!(decision.action, Action::Removed);
+    assert!(decision.actor == bob.pin && decision.subject == dana.pin);
+    assert_eq!(policy.role(&dana.pin), None);
     assert_eq!(policy.role(&alice.pin), Some(Role::Member));
     assert_eq!(
         policy.set_role(&policy.head(), &alice.pin, &alice.pin, Role::Admin),

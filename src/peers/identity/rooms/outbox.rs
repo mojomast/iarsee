@@ -1,6 +1,7 @@
 //! One mutable delivery checkpoint per profile, independent of saved copies.
 use super::*;
 use iarsee_delivery::{Binding, Delivery};
+use iarsee_native::exchange::Lease;
 
 const FILE: &str = "native-outbox.sqlite3";
 const TEMP: &str = "native-outbox.pending.sqlite3";
@@ -58,7 +59,7 @@ pub(crate) fn open(
     local: [u8; 32],
     expected: Binding,
     create: bool,
-) -> Result<(Delivery, File), String> {
+) -> Result<(Delivery, Lease), String> {
     with_slot(local, |slot| slot.open(expected, create))
 }
 
@@ -75,7 +76,7 @@ pub(crate) fn delete(
 
 // Never unlink the empty marker: all instances must lock the same file,
 // including across publication, deletion and subsequent creation.
-fn lease(directory: &Path, setup: bool) -> Result<File, String> {
+fn lease(directory: &Path, setup: bool) -> Result<Lease, String> {
     let path = directory.join(MARKER);
     let mut options = File::options();
     options.read(true).write(true);
@@ -94,7 +95,7 @@ fn lease(directory: &Path, setup: bool) -> Result<File, String> {
     }
     let file = options.open(path).map_err(|_| PROFILE_ERROR)?;
     file.try_lock().map_err(|_| BUSY)?;
-    Ok(file)
+    Ok(file.into())
 }
 
 enum Access {
@@ -119,7 +120,7 @@ impl Slot<'_> {
         Ok(binding)
     }
 
-    fn open(&self, expected: Binding, create: bool) -> Result<(Delivery, File), String> {
+    fn open(&self, expected: Binding, create: bool) -> Result<(Delivery, Lease), String> {
         self.validate(expected)?;
         let (store, lease) = self.store(if create {
             Access::Create(expected)
@@ -154,7 +155,7 @@ impl Slot<'_> {
 
     // The profile lock serializes setup and vault operations. The separate
     // file lease also excludes writers that have left that critical section.
-    fn store(&self, access: Access) -> Result<(Store, File), String> {
+    fn store(&self, access: Access) -> Result<(Store, Lease), String> {
         let directory = &self.profile.directory;
         let path = directory.join(FILE);
         let temp = directory.join(TEMP);

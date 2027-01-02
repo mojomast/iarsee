@@ -750,7 +750,9 @@ impl Iarsee {
                     .child(self.workspace_button(cx, "workspace-apply", "Apply as local copy", true, |m, _| m.apply_import())));
         }
 
-        panel = panel.child(self.workspace_picker(cx));
+        panel = panel
+            .children(self.workspace_room_link(cx))
+            .child(self.workspace_picker(cx));
         let template = manager.selected_template();
         let mut actions = row().gap_2().flex_wrap();
         match manager.selected {

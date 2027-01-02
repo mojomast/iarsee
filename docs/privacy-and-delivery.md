@@ -76,8 +76,11 @@ does not execute received code or give it access to conversations.
 
 Live Studio sends the definition and attribution when you send the offer.
 Approval enables a new shared set of polls and counters, scoped to the
-authenticated room, package digest and instance. Disconnection clears
-live state. A workspace offer sends selected suggestions only. The peer
+authenticated room, package digest and instance. An interrupted connection
+leaves an inactive copy in memory. Authenticated retry compares the previous
+instance IDs. Renewing permission and explicitly syncing sends your earlier
+edits, including changed votes, to the same peer. Leaving or exiting clears
+the local recovery copy. A workspace offer sends selected suggestions only. The peer
 can retain either definition. Use matching builds: an older client may
 close the connection on receiving an unfamiliar operation.
 

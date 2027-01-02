@@ -265,6 +265,17 @@ impl Editor {
         author: &str,
         mut accept: impl FnMut(&Attribution) -> Result<bool, String>,
     ) -> Result<Self, String> {
+        Self::check_remix(source)?;
+        for claim in &source.lineage {
+            if !accept(claim)? {
+                return Err("source review declined; no remix created".into());
+            }
+        }
+        Self::fork(source, author)
+    }
+
+    /// Explain whether attribution review can begin. This grants no permission.
+    pub fn check_remix(source: &Project) -> Result<(), String> {
         source.validate()?;
         let starter = bundled_project();
         let original = &starter.lineage[0];
@@ -278,12 +289,10 @@ impl Editor {
         if source.lineage.iter().any(|a| a.license != "CC0-1.0") {
             return Err("remix requires CC0-1.0 on every contribution".into());
         }
-        for claim in &source.lineage {
-            if !accept(claim)? {
-                return Err("source review declined; no remix created".into());
-            }
+        if source.lineage.len() >= MAX_LINEAGE {
+            return Err("the project has reached its attribution limit".into());
         }
-        Self::fork(source, author)
+        Ok(())
     }
 
     fn fork(source: &Project, author: &str) -> Result<Self, String> {

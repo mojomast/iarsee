@@ -18,7 +18,8 @@ can exchange unencrypted JSON files. A saved device can keep one encrypted
 project and one template through an explicit save and review. Two matching
 clients can offer a compact Studio poll or counter in a verified room and
 exchange custom tab layouts. Each new session requires fresh approval.
-Shared values end with the connection.
+Interrupted Studio sessions can recover in memory while both clients remain
+open. Both people must renew sharing and explicitly sync their earlier edits.
 
 The Tailcat preview includes resumable transfers and paired definitions.
 The three-person MLS and asynchronous mailbox experiments remain isolated

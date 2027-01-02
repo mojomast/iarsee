@@ -4,6 +4,7 @@ use iarsee_room_core::{AppId, InstanceId, Operation, RoomId};
 pub use iarsee_studio::live::Edit;
 use iarsee_studio::{Project, View, live::Live};
 use sha2::{Digest, Sha256};
+use std::sync::{Arc, OnceLock};
 
 const MAX_DATA: usize = 2048;
 const OFFER_HEADER: usize = 17;
@@ -22,6 +23,10 @@ const INACTIVE: &str = "Both devices must approve this Studio project first.";
 pub enum Phase {
     Offered,
     Review,
+    Recovery,
+    Waiting,
+    Sync,
+    Receiving,
     Active,
 }
 
@@ -39,6 +44,7 @@ pub struct Snapshot {
 pub enum Request {
     Share(Project),
     Approve,
+    Sync,
     Stop,
     Edit(Edit),
 }
@@ -54,7 +60,95 @@ pub(crate) fn handles(op: &Operation) -> bool {
 enum State {
     Offered,
     Review,
-    Active(Box<Live>),
+    Live(Box<Live>, Step),
+}
+
+#[derive(Clone, Copy)]
+enum Step {
+    Recovery,
+    PeerApproved,
+    Waiting,
+    Sync,
+    PeerSynced,
+    Receiving,
+    Active,
+}
+
+pub(super) struct Recovery {
+    pub(super) instance: [u8; 16],
+    room: RoomId,
+    actor: usize,
+    project: Project,
+    digest: [u8; 32],
+    live: Box<Live>,
+}
+
+// H | count | count tagged edits. Position implies sequence; the ordered
+// authenticated channel supplies the actor. Never relay the other slot.
+const HISTORY_LIMIT: usize = 50;
+
+fn history_data(live: &Live, actor: usize) -> Result<Vec<u8>, String> {
+    let edits = live.history(actor).ok_or(INVALID)?;
+    if edits.len() > HISTORY_LIMIT {
+        return Err(INVALID.into());
+    }
+    let mut data = vec![b'H', edits.len() as u8];
+    for edit in edits {
+        append_edit(&mut data, edit)?;
+    }
+    Ok(data)
+}
+
+fn append_edit(data: &mut Vec<u8>, edit: &Edit) -> Result<(), String> {
+    let index = |n| u8::try_from(n).map_err(|_| INVALID);
+    match edit {
+        Edit::Increment { control } => data.extend([b'I', index(*control)?]),
+        Edit::Vote { control, option } => data.extend([b'V', index(*control)?, index(*option)?]),
+    }
+    Ok(())
+}
+
+fn merge_history(
+    project: &Project,
+    live: &Live,
+    actor: usize,
+    count: u8,
+    mut bytes: &[u8],
+) -> Result<Live, String> {
+    let n = usize::from(count);
+    if n > HISTORY_LIMIT
+        || !(2 * n..=3 * n).contains(&bytes.len())
+        || n < live.history(actor).ok_or(INVALID)?.len()
+    {
+        return Err(INVALID.into());
+    }
+    // Live::apply checks every known sequence for an exact replay. Stage
+    // the entire suffix too, so even a malformed last vote has no effect.
+    let mut next = live.rebuild(project, actor, actor)?;
+    for sequence in 1..=count {
+        let (edit, rest) = match bytes {
+            [b'I', control, rest @ ..] => (
+                Edit::Increment {
+                    control: (*control).into(),
+                },
+                rest,
+            ),
+            [b'V', control, option, rest @ ..] => (
+                Edit::Vote {
+                    control: (*control).into(),
+                    option: (*option).into(),
+                },
+                rest,
+            ),
+            _ => return Err(INVALID.into()),
+        };
+        next.apply(actor, sequence.into(), edit)?;
+        bytes = rest;
+    }
+    if !bytes.is_empty() {
+        return Err(INVALID.into());
+    }
+    Ok(next)
 }
 
 struct Session {
@@ -67,7 +161,7 @@ struct Session {
 impl Session {
     fn active(&mut self) -> Result<&mut Live, String> {
         match &mut self.state {
-            State::Active(live) => Ok(live),
+            State::Live(live, Step::Active) => Ok(live),
             _ => Err(INACTIVE.into()),
         }
     }
@@ -88,6 +182,32 @@ pub(crate) struct Studio {
     sent: u64,
     received: u64,
     current: Option<Session>,
+    checkpoint: Option<Arc<OnceLock<Recovery>>>,
+    restored: bool,
+}
+
+impl Drop for Studio {
+    fn drop(&mut self) {
+        let Some(slot) = self.checkpoint.take() else {
+            return;
+        };
+        if let Some(Session {
+            project,
+            digest,
+            instance,
+            state: State::Live(live, _),
+        }) = self.current.take()
+        {
+            let _ = slot.set(Recovery {
+                instance,
+                room: self.room,
+                actor: usize::from(!self.creator),
+                project,
+                digest,
+                live,
+            });
+        }
+    }
 }
 
 impl Studio {
@@ -98,7 +218,42 @@ impl Studio {
             sent: 0,
             received: 0,
             current: None,
+            checkpoint: None,
+            restored: false,
         }
+    }
+
+    pub(super) fn checkpoint_on_drop(&mut self, slot: Arc<OnceLock<Recovery>>) {
+        self.checkpoint = Some(slot);
+    }
+
+    // Caller authenticates the previous room and pins before handing us its checkpoint.
+    pub(super) fn restore(&mut self, prior: &Recovery) -> Result<(), String> {
+        if self.restored
+            || self.current.is_some()
+            || self.sent != 0
+            || self.received != 0
+            || self.room == prior.room
+        {
+            return Err(STALE.into());
+        }
+        let live = prior
+            .live
+            .rebuild(&prior.project, prior.actor, usize::from(!self.creator))?;
+        let hash = Sha256::new()
+            .chain_update(b"iarsee.studio.recovery.v1")
+            .chain_update(self.room.0)
+            .chain_update(prior.instance)
+            .chain_update(prior.digest)
+            .finalize();
+        self.current = Some(Session {
+            project: prior.project.clone(),
+            digest: prior.digest,
+            instance: hash[..16].try_into().unwrap(),
+            state: State::Live(Box::new(live), Step::Recovery),
+        });
+        self.restored = true;
+        Ok(())
     }
 
     pub(crate) fn snapshot(&self) -> Option<Snapshot> {
@@ -106,7 +261,11 @@ impl Studio {
         let (phase, view, progress) = match &session.state {
             State::Offered => (Phase::Offered, None, [0; 2]),
             State::Review => (Phase::Review, None, [0; 2]),
-            State::Active(live) => (Phase::Active, Some(live.view()), live.progress()),
+            State::Live(live, Step::Active) => (Phase::Active, Some(live.view()), live.progress()),
+            State::Live(_, Step::Recovery | Step::PeerApproved) => (Phase::Recovery, None, [0; 2]),
+            State::Live(_, Step::Waiting) => (Phase::Waiting, None, [0; 2]),
+            State::Live(_, Step::Sync | Step::PeerSynced) => (Phase::Sync, None, [0; 2]),
+            State::Live(_, Step::Receiving) => (Phase::Receiving, None, [0; 2]),
         };
         Some(Snapshot {
             project: session.project.clone(),
@@ -179,12 +338,34 @@ impl Studio {
             }
             Request::Approve => {
                 let session = current.ok_or(STALE)?;
+                if let State::Live(_, step) = &mut session.state {
+                    *step = match *step {
+                        Step::Recovery => Step::Waiting,
+                        Step::PeerApproved => Step::Sync,
+                        _ => return Err(INVALID.into()),
+                    };
+                    return Ok(session.operation(vec![b'R']));
+                }
                 if !matches!(session.state, State::Review) {
                     return Err("Only a received Studio offer can be approved.".into());
                 }
-                session.state = State::Active(Box::new(Live::new(&session.project)?));
+                session.state = State::Live(Box::new(Live::new(&session.project)?), Step::Active);
                 let mut data = vec![b'A'];
                 data.extend(session.digest);
+                Ok(session.operation(data))
+            }
+            Request::Sync => {
+                let session = current.ok_or(STALE)?;
+                let State::Live(live, step) = &mut session.state else {
+                    return Err(INVALID.into());
+                };
+                let next = match *step {
+                    Step::Sync => Step::Receiving,
+                    Step::PeerSynced => Step::Active,
+                    _ => return Err(INVALID.into()),
+                };
+                let data = history_data(live, actor)?;
+                *step = next;
                 Ok(session.operation(data))
             }
             Request::Stop => {
@@ -196,13 +377,9 @@ impl Studio {
                 let session = current.ok_or(STALE)?;
                 let live = session.active()?;
                 let sequence = u8::try_from(live.progress()[actor] + 1).map_err(|_| INVALID)?;
-                let index = |n| u8::try_from(n).map_err(|_| INVALID);
-                let data = match &edit {
-                    Edit::Increment { control } => vec![b'I', sequence, index(*control)?],
-                    Edit::Vote { control, option } => {
-                        vec![b'V', sequence, index(*control)?, index(*option)?]
-                    }
-                };
+                let mut data = Vec::with_capacity(4);
+                append_edit(&mut data, &edit)?;
+                data.insert(1, sequence);
                 live.apply(actor, sequence.into(), edit)?;
                 Ok(session.operation(data))
             }
@@ -224,12 +401,35 @@ impl Studio {
         let actor = usize::from(self.creator);
         match op.data.as_slice() {
             [b'S'] => self.current = None,
+            [b'R'] => {
+                let State::Live(_, step) = &mut session.state else {
+                    return Err(INVALID.into());
+                };
+                *step = match *step {
+                    Step::Recovery => Step::PeerApproved,
+                    Step::Waiting => Step::Sync,
+                    _ => return Err(INVALID.into()),
+                };
+            }
+            [b'H', count, bytes @ ..] => {
+                let State::Live(live, step) = &mut session.state else {
+                    return Err(INVALID.into());
+                };
+                let next = match *step {
+                    Step::Sync => Step::PeerSynced,
+                    Step::Receiving => Step::Active,
+                    _ => return Err(INVALID.into()),
+                };
+                **live = merge_history(&session.project, live, actor, *count, bytes)?;
+                *step = next;
+            }
             [b'A', digest @ ..] if digest == session.digest => match session.state {
                 State::Offered => {
-                    session.state = State::Active(Box::new(Live::new(&session.project)?));
+                    session.state =
+                        State::Live(Box::new(Live::new(&session.project)?), Step::Active);
                 }
-                State::Review => return Err(INVALID.into()),
-                State::Active(_) => {} // A repeated approval must never reset progress.
+                State::Live(_, Step::Active) => {} // A repeated approval must never reset progress.
+                _ => return Err(INVALID.into()),
             },
             [b'I', sequence, control] => {
                 let edit = Edit::Increment {
@@ -300,6 +500,153 @@ mod tests {
 
     fn increment() -> Request {
         Request::Edit(Edit::Increment { control: 1 })
+    }
+
+    fn checkpoint(mut studio: Studio) -> Option<Recovery> {
+        let slot = Arc::new(OnceLock::new());
+        studio.checkpoint_on_drop(slot.clone());
+        drop(studio);
+        Arc::into_inner(slot).unwrap().into_inner()
+    }
+
+    fn interrupted() -> (Recovery, Recovery) {
+        let (mut a, mut b) = pair();
+        let offer = share(&mut a);
+        let id = Some(offer.instance.0);
+        b.remote(offer).unwrap();
+        a.remote(b.local(Request::Approve, id).unwrap()).unwrap();
+        b.remote(a.local(increment(), id).unwrap()).unwrap();
+        // Disconnect with an undelivered suffix in each direction.
+        a.local(
+            Request::Edit(Edit::Vote {
+                control: 2,
+                option: 1,
+            }),
+            id,
+        )
+        .unwrap();
+        b.local(increment(), id).unwrap();
+        (checkpoint(a).unwrap(), checkpoint(b).unwrap())
+    }
+
+    #[test]
+    fn retry_swaps_roles_and_requires_both_local_actions_even_when_peer_goes_first() {
+        for crossed in [false, true] {
+            let (left, right) = interrupted();
+            let mut a = Studio::new(RoomId([8; 16]), false);
+            let mut b = Studio::new(RoomId([8; 16]), true);
+            a.restore(&left).unwrap();
+            b.restore(&right).unwrap();
+            let pending = a.snapshot().unwrap();
+            let id = Some(pending.instance);
+            assert_eq!(b.snapshot(), Some(pending.clone()));
+            assert_ne!(pending.instance, left.instance);
+            assert_eq!(pending.phase, Phase::Recovery);
+            assert!(pending.view.is_none());
+            assert_eq!(pending.progress, [0; 2]);
+            assert!(a.local(Request::Approve, Some(left.instance)).is_err());
+            let r = a.local(Request::Approve, id).unwrap();
+            assert_eq!(r.data, [b'R']);
+            assert_eq!(a.snapshot().unwrap().phase, Phase::Waiting);
+            assert!(a.local(Request::Sync, id).is_err());
+            if !crossed {
+                b.remote(r.clone()).unwrap();
+                assert_eq!(b.snapshot(), Some(pending));
+            }
+            a.remote(b.local(Request::Approve, id).unwrap()).unwrap();
+            if crossed {
+                b.remote(r).unwrap();
+            }
+            assert_eq!(a.snapshot().unwrap().phase, Phase::Sync);
+            let h = a.local(Request::Sync, id).unwrap();
+            assert_eq!(h.data, [b'H', 2, b'I', 1, b'V', 2, 1]);
+            assert_eq!(a.snapshot().unwrap().phase, Phase::Receiving);
+            if !crossed {
+                b.remote(h.clone()).unwrap();
+                assert_eq!(b.snapshot().unwrap().phase, Phase::Sync);
+            }
+            for side in [&mut a, &mut b] {
+                assert!(side.snapshot().unwrap().view.is_none());
+                assert!(side.local(increment(), id).is_err());
+            }
+            let reply = b.local(Request::Sync, id).unwrap();
+            assert_eq!(reply.data, [b'H', 1, b'I', 1]);
+            a.remote(reply).unwrap();
+            if crossed {
+                b.remote(h).unwrap();
+            }
+            assert_eq!(a.snapshot(), b.snapshot());
+            assert_eq!(a.snapshot().unwrap().progress, [1, 2]);
+            b.remote(a.local(increment(), id).unwrap()).unwrap();
+            assert_eq!(b.snapshot().unwrap().progress, [1, 3]);
+        }
+    }
+
+    #[test]
+    fn history_requires_consent_exact_prefix_and_atomic_bounded_replay() {
+        let (_, right) = interrupted();
+        let mut b = Studio::new(RoomId([9; 16]), false);
+        b.restore(&right).unwrap();
+        let id = Some(b.snapshot().unwrap().instance);
+        let mut op = b.local(Request::Approve, id).unwrap();
+        let mut approval = vec![b'A'];
+        approval.extend(right.digest);
+        for data in [
+            approval,
+            vec![b'H', 1, b'I', 1],
+            vec![b'I', 2, 1],
+            vec![b'R', 0],
+        ] {
+            assert!(b.remote(Operation { data, ..op.clone() }).is_err());
+        }
+        b.remote(op.clone()).unwrap();
+        b.local(Request::Sync, id).unwrap();
+        let mut excessive = vec![b'H', 51];
+        excessive.extend([b'I', 1].repeat(51));
+        for data in [
+            excessive,
+            vec![b'H', 0],
+            vec![b'H', 1, b'V', 2, 1],
+            vec![b'H', 1, b'I', 1, 0],
+            vec![b'H', 2, b'I', 1, b'V', 2],
+            vec![b'H', 3, b'I', 1, b'I', 1, b'V', 2, 99],
+        ] {
+            assert!(b.remote(Operation { data, ..op.clone() }).is_err());
+            assert_eq!(b.snapshot().unwrap().phase, Phase::Receiving);
+        }
+        op.data = vec![b'H', 50, b'I', 1];
+        op.data.extend([b'V', 2, 0].repeat(49));
+        b.remote(op.clone()).unwrap();
+        assert_eq!(b.snapshot().unwrap().progress, [50, 1]);
+        assert!(b.remote(op).is_err());
+    }
+
+    #[test]
+    fn interrupted_recovery_retains_history_but_never_consent_or_stopped_instances() {
+        let (mut a, mut b) = pair();
+        b.remote(share(&mut a)).unwrap();
+        assert!(checkpoint(a).is_none());
+        assert!(checkpoint(b).is_none());
+        let (left, right) = interrupted();
+        let mut fresh = Studio::new(RoomId([8; 16]), true);
+        let mut peer = Studio::new(RoomId([8; 16]), false);
+        assert!(pair().0.restore(&left).is_err());
+        fresh.restore(&left).unwrap();
+        peer.restore(&right).unwrap();
+        let id = Some(fresh.snapshot().unwrap().instance);
+        let consent = peer.local(Request::Approve, id).unwrap();
+        let again = checkpoint(peer).unwrap();
+        let mut next = Studio::new(RoomId([9; 16]), true);
+        next.restore(&again).unwrap();
+        let review = next.snapshot().unwrap();
+        assert_ne!(Some(review.instance), id);
+        assert_eq!(review.phase, Phase::Recovery);
+        assert!(next.local(Request::Sync, Some(review.instance)).is_err());
+        fresh.local(Request::Stop, id).unwrap();
+        fresh.remote(consent).unwrap();
+        assert!(fresh.restore(&left).is_err());
+        assert!(fresh.snapshot().is_none());
+        assert!(checkpoint(fresh).is_none());
     }
 
     #[test]

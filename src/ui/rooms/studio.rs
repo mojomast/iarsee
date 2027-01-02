@@ -6,6 +6,7 @@ use iarsee_studio::{Control, Project, View, live::Edit};
 pub(in crate::ui) enum StudioAction {
     Share(Project),
     Approve,
+    Sync,
     Stop,
     Edit(Edit),
     Inspect,
@@ -81,15 +82,24 @@ impl Iarsee {
             }
             StudioAction::Share(project) => Request::Share(project),
             StudioAction::Approve => Request::Approve,
+            StudioAction::Sync => Request::Sync,
             StudioAction::Edit(edit) => Request::Edit(edit),
             StudioAction::Stop => Request::Stop,
         };
         let stop = matches!(request, Request::Stop);
-        let decision = matches!(request, Request::Share(_) | Request::Approve);
+        let decision = matches!(
+            request,
+            Request::Share(_) | Request::Approve | Request::Sync
+        );
         if self.rooms.studio_pending && !stop {
             return;
         }
         self.rooms.status = self.rooms.service.studio(expected, request).err();
+        if decision || stop || self.rooms.status.is_some() {
+            self.rooms.keyboard = Some(keys::Target::Button(Action::LiveStudio));
+            window.focus(&self.panel_focus, cx);
+            self.dialog_scroll.set_offset(point(px(0.), px(0.)));
+        }
         if self.rooms.status.is_none() && (decision || stop) {
             self.rooms.studio_pending = true;
         }
@@ -144,6 +154,26 @@ impl Iarsee {
         };
 
         let (title, stop, access) = match snapshot.phase {
+            Phase::Recovery => (
+                "STUDIO · REVIEW RECOVERY",
+                "Discard recovery",
+                "Review this interrupted project. Renewing allows both devices to view and edit this new instance. Each device must then explicitly sync its earlier edits.",
+            ),
+            Phase::Waiting => (
+                "STUDIO · WAITING FOR APPROVAL",
+                "Cancel recovery",
+                "No edits sent yet. If your peer has no recovery copy, cancel and share a fresh project.",
+            ),
+            Phase::Sync => (
+                "STUDIO · READY TO SYNC",
+                "Cancel recovery",
+                "Both approved. Sync sends your full earlier edit history, including changed votes and unconfirmed edits, to this peer. Both devices must sync to continue.",
+            ),
+            Phase::Receiving => (
+                "STUDIO · WAITING FOR SYNC",
+                "Cancel recovery",
+                "Your history was sent. Waiting for the other device to sync.",
+            ),
             Phase::Offered => (
                 "LIVE STUDIO · OFFER SENT",
                 "Withdraw offer",
@@ -171,7 +201,7 @@ impl Iarsee {
                     .child(self.studio_button((stop, 0), false, || StudioAction::Stop, cx)),
             )
             .child(self.panel_note(access))
-            .child(self.panel_note("Stopping discards live values. Copies already sent and edits in transit cannot be recalled."))
+            .child(self.panel_note("Review a local copy before stopping if you want to keep this project. Stopping clears the room copy and live values. Sent copies and edits in transit cannot be recalled."))
             .child(self.panel_note(format!(
                 "Definition SHA-256 · {}",
                 iarsee_native::display_pin(snapshot.digest)
@@ -188,13 +218,32 @@ impl Iarsee {
                     })
             })
             .child(self.studio_definition(&snapshot.project, view, cx));
-        if matches!(snapshot.phase, Phase::Offered) {
+        if matches!(
+            snapshot.phase,
+            Phase::Offered | Phase::Waiting | Phase::Receiving
+        ) {
             return panel;
         }
         panel.child(
             row()
                 .flex_wrap()
                 .gap_1()
+                .when(snapshot.phase == Phase::Recovery, |r| {
+                    r.child(self.studio_button(
+                        ("Renew sharing", 0),
+                        true,
+                        || StudioAction::Approve,
+                        cx,
+                    ))
+                })
+                .when(snapshot.phase == Phase::Sync, |r| {
+                    r.child(self.studio_button(
+                        ("Sync my earlier edits", 0),
+                        true,
+                        || StudioAction::Sync,
+                        cx,
+                    ))
+                })
                 .when(matches!(snapshot.phase, Phase::Review), |actions| {
                     actions.child(self.studio_button(
                         ("Approve sharing", 0),
@@ -209,7 +258,17 @@ impl Iarsee {
                     || StudioAction::Inspect,
                     cx,
                 ))
-                .child(self.studio_button(("Review remix", 0), false, || StudioAction::Remix, cx)),
+                .when(
+                    iarsee_studio::Editor::check_remix(&snapshot.project).is_ok(),
+                    |actions| {
+                        actions.child(self.studio_button(
+                            ("Review remix", 0),
+                            false,
+                            || StudioAction::Remix,
+                            cx,
+                        ))
+                    },
+                ),
         )
     }
 
@@ -227,6 +286,7 @@ impl Iarsee {
             Some(Phase::Offered) => "room-studio-offer",
             Some(Phase::Review) => "room-studio-review",
             Some(Phase::Active) => "room-studio-live",
+            Some(_) => "room-studio-recovery",
         };
         let definition = col()
             .id(scroll)
@@ -259,6 +319,10 @@ impl Iarsee {
                     }),
             );
         definition
+            .when_some(
+                iarsee_studio::Editor::check_remix(project).err(),
+                |card, reason| card.child(self.panel_note(format!("Remix unavailable: {reason}."))),
+            )
             .children(project.controls.iter().enumerate().map(|(control, item)| {
                 let value = view.map(|v| v.controls[control].value.as_str());
                 let kind = match item {
@@ -284,7 +348,7 @@ impl Iarsee {
                                 .gap_2()
                                 .child(tag(format!("{count} · step +{step}"), t.text))
                                 .child(self.studio_button(
-                                    ("Increment", 0),
+                                    ("Increment", control),
                                     false,
                                     move || StudioAction::Edit(Edit::Increment { control }),
                                     cx,
@@ -299,7 +363,7 @@ impl Iarsee {
                                 .child(div().flex_1().min_w_0().child(format!("{name:?}")))
                                 .when(value.is_some(), |line| {
                                     line.child(self.studio_button(
-                                        ("Vote", option),
+                                        ("Vote", control * 8 + option),
                                         false,
                                         move || StudioAction::Edit(Edit::Vote { control, option }),
                                         cx,
@@ -342,7 +406,7 @@ impl Iarsee {
         // An approval must not survive a phase change, even on the same instance.
         let key = |s: &StudioSnapshot| (s.instance, s.digest, std::mem::discriminant(&s.phase));
         let rendered = self.rooms.studio.as_ref().map(key);
-        row()
+        let button = row()
             .id(id)
             .flex_none()
             .cursor_pointer()
@@ -354,8 +418,13 @@ impl Iarsee {
             .text_size(px(12.))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(rgb(if primary { t.bg } else { t.text }))
-            .child(id.0)
-            .on_click(cx.listener(move |this, _, window, cx| {
+            .child(id.0);
+        self.inline_button(
+            button,
+            id,
+            rendered.map(|key| key.0),
+            cx,
+            move |this, window, cx| {
                 if !this.room_visible()
                     || !matches!(this.rooms.stage, Stage::Chat(_))
                     || binding.is_none()
@@ -377,6 +446,7 @@ impl Iarsee {
                     _ => {}
                 }
                 this.room_studio_action(rendered.map(|key| key.0), action, window, cx);
-            }))
+            },
+        )
     }
 }

@@ -1,4 +1,4 @@
-# Independence integration contracts · revision 1
+# Independence integration contracts · revision 2
 
 The integration coordinator owns public identifiers, formats, dependencies,
 entry points, migrations, release workflows and module registration. Propose
@@ -20,6 +20,15 @@ changes against these contracts before expanding shared interfaces.
   gets one scoped actor, 50 effects per actor, sequential delivery, no
   implicit reload. Recheck at dispatch, application and display. Stop
   retires the instance. Declined or unreviewed input is inert.
+- **Studio retry:** on authenticated retry only, the previous-room prefix
+  may be followed by NUL and the prior 16-byte instance before the display
+  name. A mismatched or one-sided copy leaves chat available without app
+  recovery. Use matching builds. Bind a new instance to the new room,
+  prior instance and project digest. Both peers must renew (`R`) before
+  sending their own ordered edits (`H` plus count and tagged edits) by
+  explicit request. Validate the known prefix and entire suffix before
+  exposing either view. A second interruption retains history in memory
+  but cancels approvals. Leaving, stopping and restarting discard recovery.
 - **Workspace:** keep `Template` v1 suggestions separate from the local
   `WorkspaceManifest`, launcher, approvals, private positions and app
   contents. Construct a new local ID on import. Resolve only bounded,
