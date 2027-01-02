@@ -111,6 +111,7 @@ jobs:
           (cd dist/linux && sha256sum -c SHA256SUMS.txt)
           mkdir -p target/ci-deb
           dpkg-deb -x dist/linux/*.deb target/ci-deb
+          python3 -I -S -B scripts/check_linux_package.py target/ci-deb
           python3 check_desktop.py linux target/ci-deb/usr
       - name: Test the standalone SDK from the extracted Debian package offline
         env:
@@ -168,6 +169,7 @@ jobs:
             cargo fetch --locked --target "$target" --manifest-path sdk/beacon/Cargo.toml
           done
           python3 package_macos.py --arch universal
+          python3 -I -S -B scripts/check_macos_bundle.py dist/macos/iarsee.app --arch universal
           (cd dist/macos && shasum -a 256 -c iarsee-0.2.0-Independence-macos-universal-SHA256SUMS.txt)
           codesign --verify --deep --strict --verbose=2 dist/macos/iarsee.app
           lipo dist/macos/iarsee.app/Contents/MacOS/iarsee -verify_arch arm64 x86_64

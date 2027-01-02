@@ -28,6 +28,8 @@ jobs:
           python3 -I -S -B scripts/test_lan_evidence.py
           python3 -I -S -B scripts/test_packaged_sdk.py
           python3 -I -S -B scripts/test_portable_core.py
+          python3 -I -S -B scripts/test_linux_package.py
+          python3 -I -S -B scripts/test_macos_bundle.py
           python3 -B scripts/check_independence.py
           cargo fetch --locked --manifest-path crates/room-apps/Cargo.toml
           python3 -I -S -B scripts/check_portable_core.py --target x86_64-unknown-linux-gnu
