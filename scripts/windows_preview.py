@@ -1,14 +1,19 @@
 """Run visual checks for a trusted development ZIP on a private Windows desktop."""
 import argparse
+import ctypes
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
+import time
 import uuid
 
 import win32api
 import win32con
 import win32event
+import win32gui
 import win32job
 import win32process
 import win32service
@@ -17,12 +22,134 @@ import win32service
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def run_checks(name, archive, evidence):
-    desktop = win32service.GetThreadDesktop(win32api.GetCurrentThreadId())
-    current = win32service.GetUserObjectInformation(desktop, win32service.UOI_NAME)
-    if not name.startswith("iarsee-qa-") or current != name:
+def desktop_name(thread):
+    desktop = win32service.GetThreadDesktop(thread)
+    return win32service.GetUserObjectInformation(desktop, win32service.UOI_NAME)
+
+
+def creator_window(process):
+    windows = []
+
+    def collect(hwnd, _):
+        if (win32process.GetWindowThreadProcessId(hwnd)[1] == process.pid
+                and win32gui.IsWindowVisible(hwnd)
+                and win32gui.GetWindowText(hwnd).startswith("iarsee ")):
+            windows.append(hwnd)
+
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            raise RuntimeError(f"iarsee exited during launch: {process.returncode}")
+        ctypes.windll.kernel32.SetLastError(0)
+        win32gui.EnumWindows(collect, None)
+        if windows:
+            if len(windows) != 1:
+                raise RuntimeError("Expected one visible iarsee window")
+            return windows[0]
+        time.sleep(.1)
+    raise TimeoutError("No creator window on the private desktop")
+
+
+def creator_walkthrough(process, name, evidence, capture):
+    hwnd = creator_window(process)
+
+    def safe_window():
+        if process.poll() is not None or not win32gui.IsWindow(hwnd):
+            return False
+        thread, pid = win32process.GetWindowThreadProcessId(hwnd)
+        return (pid == process.pid and desktop_name(thread) == name
+                and win32gui.GetForegroundWindow() != hwnd)
+
+    def check_window():
+        if not safe_window():
+            raise RuntimeError("Expected our background window on the private desktop")
+
+    def post(message, value):
+        check_window()
+        win32gui.PostMessage(hwnd, message, value, 1)
+
+    def key(vk):
+        post(win32con.WM_KEYDOWN, vk)
+        post(win32con.WM_KEYUP, vk)
+
+    frames = []
+    started = time.monotonic()
+
+    def snapshot(stage, delay=.75):
+        time.sleep(delay)
+        check_window()
+        path = evidence / f"{len(frames):02d}-{stage}.png"
+        elapsed = round((time.monotonic() - started) * 1000)
+        capture(hwnd, str(path))
+        frames.append({"file": path.name, "elapsed_ms": elapsed})
+
+    check_window()
+    style = win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE)
+    win32gui.SetWindowLong(hwnd, win32con.GWL_EXSTYLE, style | win32con.WS_EX_NOACTIVATE)
+    win32gui.SetWindowPos(hwnd, win32con.HWND_BOTTOM, 0, 0, 0, 0,
+                          win32con.SWP_NOMOVE | win32con.SWP_NOSIZE | win32con.SWP_NOACTIVATE)
+    try:
+        time.sleep(.8)  # Wait for the welcome screen's first paint.
+        key(win32con.VK_ESCAPE)
+        snapshot("composer")
+        for command in ("/appstudio", "/workspaces", "/pixels"):
+            for char in command:
+                post(win32con.WM_CHAR, ord(char))
+            stage = command[1:]
+            snapshot(stage + "-typed", .32)
+            key(win32con.VK_RETURN)
+            snapshot(stage)
+            key(win32con.VK_ESCAPE)
+            snapshot(stage + "-back")
+        return frames
+    finally:
+        if safe_window():
+            win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
+
+
+def run_creator(name, archive, evidence):
+    # Check membership, then release our reference so the parent's job close
+    # still kills the entire tree if PrintWindow or the application hangs.
+    job = win32job.OpenJobObject(win32job.JOB_OBJECT_QUERY, False, name + "-processes")
+    try:
+        if not win32job.IsProcessInJob(win32api.GetCurrentProcess(), job):
+            raise RuntimeError("Private desktop job required")
+    finally:
+        job.Close()
+
+    sys.path.insert(0, str(ROOT))
+    from scripts.measure_desktop import extract
+    from smoke import capture
+
+    ctypes.windll.user32.SetProcessDPIAware()
+    with tempfile.TemporaryDirectory(dir=evidence) as folder:
+        exe, _ = extract(archive, Path(folder) / "package")
+        profile = Path(folder) / "profile"
+        profile.mkdir()
+        env = {k: v for k, v in os.environ.items() if not k.startswith("IARSEE_")}
+        for key in ("IARSEE_DATA_DIR", "APPDATA", "LOCALAPPDATA", "USERPROFILE", "HOME", "TEMP", "TMP"):
+            env[key] = str(profile)
+        startup = subprocess.STARTUPINFO()
+        startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        startup.wShowWindow = win32con.SW_SHOWNOACTIVATE
+        process = subprocess.Popen([exe], cwd=exe.parent, env=env, startupinfo=startup)
+        try:
+            frames = creator_walkthrough(process, name, evidence, capture)
+        finally:
+            try:
+                process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                process.terminate()
+                process.wait(timeout=4)
+    (evidence / "creator.json").write_text(json.dumps(frames, indent=2), encoding="utf-8")
+
+
+def run_checks(name, archive, evidence, creator=False):
+    if not name.startswith("iarsee-qa-") or desktop_name(win32api.GetCurrentThreadId()) != name:
         raise RuntimeError("Private desktop required")
     # Children inherit the harness desktop. Never switch the input desktop.
+    if creator:
+        return run_creator(name, archive, evidence)
     with (evidence / "smoke.log").open("x", encoding="utf-8") as log:
         subprocess.run(
             [sys.executable, "-B", ROOT / "smoke.py", "--portable", archive,
@@ -40,16 +167,18 @@ def run_checks(name, archive, evidence):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", type=Path)
+    parser.add_argument("--creator", action="store_true",
+                        help="capture creator overlays for visual review instead of scroll and metrics checks")
     parser.add_argument("--child", metavar="DESKTOP")
     args = parser.parse_args()
     archive = args.archive.resolve(strict=True)
     name = args.child or "iarsee-qa-" + uuid.uuid4().hex
     evidence = ROOT / "target" / name
     if args.child:
-        run_checks(name, archive, evidence)
+        run_checks(name, archive, evidence, args.creator)
         return
 
-    evidence.mkdir()
+    evidence.mkdir(parents=True)
     print(f"Private desktop evidence: {evidence}", flush=True)
     desktop = win32service.CreateDesktop(name, 0, win32con.GENERIC_ALL, None)
     job = win32job.CreateJobObject(None, name + "-processes")
@@ -59,9 +188,10 @@ def main():
         win32job.SetInformationJobObject(job, win32job.JobObjectExtendedLimitInformation, info)
         startup = win32process.STARTUPINFO()
         startup.lpDesktop = name
-        command = subprocess.list2cmdline(
-            [sys.executable, "-B", Path(__file__).resolve(), archive, "--child", name]
-        )
+        child = [sys.executable, "-B", Path(__file__).resolve(), archive, "--child", name]
+        if args.creator:
+            child.append("--creator")
+        command = subprocess.list2cmdline(child)
         process, thread, _, _ = win32process.CreateProcess(
             sys.executable, command, None, None, True, win32con.CREATE_SUSPENDED, None, str(ROOT), startup
         )
@@ -83,7 +213,10 @@ def main():
     finally:
         job.Close()
         desktop.CloseDesktop()
-    print((evidence / "metrics.json").read_text(encoding="utf-8"))
+    if args.creator:
+        print(f"Review the overlay and composer screenshots listed in {evidence / 'creator.json'}")
+    else:
+        print((evidence / "metrics.json").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":
