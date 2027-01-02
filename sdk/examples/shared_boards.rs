@@ -207,7 +207,7 @@ fn main() -> Result<(), Error> {
         reader.recover_checked(queued, a, alice, bob),
         Err(Error::StaleGrant)
     );
-    reader.recover_checked(host.defer_snapshot(bob)?, a, alice, bob)?;
+    reader = iarsee_sdk::host::restore(&host, alice, bob, fourth)?;
     assert_eq!(reader.propose(pending.operation), Err(Error::Unauthorized));
     assert_eq!(reader.state()?, host.state()?);
     println!(
@@ -226,7 +226,9 @@ fn main() -> Result<(), Error> {
             println!("  {}", card.title);
         }
     }
-    Ok(())
+    let restored = iarsee_sdk::host::restore(&host, alice, alice, fourth)?;
+    assert_eq!(restored.state()?, reader.state()?);
+    v2::migrate(&restored, alice, fourth)
 }
 
 #[test]
@@ -322,15 +324,15 @@ fn conflicting_writes_do_not_consume_revisions() {
     assert_eq!(host.state().unwrap().0[0].as_ref().unwrap().lane, Doing);
 }
 
-#[cfg(test)]
 mod v2 {
-    //! Separate move-counter schema with two writers and a late reader.
-    //! This fixture opens fresh grants in its own scope; it imports no v1 state.
+    //! Separate move-counter schema. Import only through validated operations
+    //! in a new instance, preserving slot IDs. Never reinterpret a v1 snapshot.
 
     use iarsee_sdk::shared::{
-        Delivery, Effect, Error, Gap, Grant, Participant, Permission, Replica, Scope, SharedApp,
-        Status, VERSION,
+        Delivery, Effect, Error, Grant, Participant, Permission, Replica, Scope, SharedApp, VERSION,
     };
+    #[cfg(test)]
+    use iarsee_sdk::shared::{Gap, Status};
 
     const SLOTS: usize = 32;
     const TITLE_BYTES: usize = 80;
@@ -477,6 +479,51 @@ mod v2 {
             Delivery::Applied
         );
         Ok(revision)
+    }
+
+    // Trusted one-time schema upgrade in the local fixture. The host issues
+    // a separate writer grant; historical move counts are unavailable in v1.
+    pub(super) fn migrate(
+        old: &Replica<super::Board>,
+        current: Grant,
+        head: u64,
+    ) -> Result<(), Error> {
+        let snapshot = iarsee_sdk::host::restore(old, current, current, head)?;
+        let mut owner = writer(7);
+        owner.participant.scope.instance = [8; 32];
+        let mut next = Replica::<Board>::open(VERSION, owner, 0)?;
+        for (index, card) in snapshot.state()?.0.iter().enumerate() {
+            let Some(card) = card else { continue };
+            let slot = index as u8;
+            let add = next.propose(Edit::Add {
+                slot,
+                title: card.title.clone(),
+            })?;
+            commit(&mut next, owner.participant, owner, &add)?;
+            let to = match card.lane {
+                super::Lane::Todo => continue,
+                super::Lane::Doing => Lane::Doing,
+                super::Lane::Done => Lane::Done,
+            };
+            let movement = next.propose(Edit::Move {
+                slot,
+                from: Lane::Todo,
+                to,
+                expected_moves: 0,
+            })?;
+            commit(&mut next, owner.participant, owner, &movement)?;
+        }
+        let restarted = iarsee_sdk::host::restore(&next, owner, owner, next.revision())?;
+        assert_eq!(restarted.state()?, next.state()?);
+        let board = restarted.state()?;
+        assert_eq!(board.counts(), [1, 0, 1]);
+        assert_eq!(board.column(Lane::Done).next().unwrap().0, 0);
+        assert_eq!(board.column(Lane::Todo).next().unwrap().0, 1);
+        println!(
+            "Boards v2 after migration and restart: {:?} (Todo, Doing, Done)",
+            board.counts()
+        );
+        Ok(())
     }
 
     #[test]

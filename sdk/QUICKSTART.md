@@ -106,6 +106,52 @@ revocation ends the run. Check `authorize_effect` with the live host grant
 immediately before a write, alongside shared operation authorization. A
 replica disconnect in this example only simulates interrupted delivery.
 
+## Try a reviewed transfer and restart
+
+From `sdk`, run the two public API examples and their focused checks:
+
+```sh
+cargo run --offline --locked -j1 --example shared_dashboard
+cargo run --offline --locked -j1 --example shared_boards
+cargo test --offline --locked -j1 --lib host::tests
+cargo test --offline --locked -j1 --example shared_dashboard --example shared_boards
+```
+
+The [dashboard](examples/shared_dashboard.rs) prints the poll preview and
+`Dashboard: morning 1, afternoon 0`. The task widget changes from `1 open, 1 done`
+to `0 open, 2 done`. Its input contains only shareable rows. Try changing the
+private rows in `reviewed_widget`: neither the two totals nor the committed
+revisions should change. Each round also withdraws export and import separately
+before a successful retry. The example scripts local identities, policy and
+confirmation; it does not obtain user consent or contact another process.
+
+The [board](examples/shared_boards.rs) restores a reader at revision 4, then
+upgrades into a fresh v2 instance by adding cards and replaying their current
+lanes with stable slot IDs. V1 has no move history. V2 counters start at zero
+and count the moves needed to establish those lanes. The final line should be
+`Boards v2 after migration and restart: [1, 0, 1] (Todo, Doing, Done)`.
+Recovery uses typed in-memory snapshots. It does not persist across process exit.
+
+### Wire the host to your own policy store
+
+1. Register an authenticated live `Replica` and its exact resource, grants and
+   committed revision with [`Host::new`](src/host.rs). Share a clone of the
+   same `Budget` across routes in a policy window. Only successful deliveries
+   spend transfers and logical bytes. A host holds one pending review.
+2. Keep separate `Consent` records for export and import. Issue each only on
+   its own permission decision. On withdrawal call `withdraw` or drop the record.
+   A regrant needs a new record even with unchanged app grants. Never create
+   consent from app input, an old preview or a package signature.
+3. Under the host's grant and log lock, look up the mapping and both records
+   with `Access::lookup`. Call `review`, display the exact route, revision,
+   resource and fields, and keep the ticket in trusted UI. Call `cancel` on
+   dismissal. On explicit one-time confirmation, repeat the lookup under the
+   lock, call `confirm`, then route `view` or `widget` only to that consumer.
+4. Apply permission changes immediately. `rotate` needs an independent live
+   writer at the trusted head for producer replacement. `restart` restores a
+   nonempty prefix and discards pending reviews and imported values. `revoke`
+   is terminal, even while suspended. Reopening requires a fresh instance.
+
 ## Optional: adapt an existing plugin host
 
 Keep the plugin's `serve` handler and one `View` reply per event. A host can

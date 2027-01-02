@@ -6,6 +6,11 @@ use iarsee_sdk::shared::{
     Delivery, Error, Gap, Grant, Participant, Permission, Replica, Scope, SharedApp, Status,
     VERSION,
 };
+use iarsee_sdk::{
+    host::{Access, Budget, Consent, Host, TaskWidget},
+    shared::poll::{Choice, Poll},
+    transfer::{Direction, Payload, Request},
+};
 
 const MAX_ROWS: usize = 32;
 const NOTE_BYTES: usize = 64;
@@ -167,7 +172,40 @@ fn main() -> Result<(), Error> {
         assert_eq!((row.count, row.note.as_ref()), (count, note));
         println!("{name}: {} — {}", row.count, row.note);
     }
-    Ok(())
+    // A reviewed tally is a local panel. Never put the payload into the
+    // dashboard's replicated notes or log.
+    let mut voter = alice;
+    voter.participant.scope.package = Poll::PACKAGE;
+    voter.participant.scope.instance = [11; 32];
+    voter.participant.pseudonym = [12; 32];
+    let mut mapped = Request {
+        producer: voter,
+        consumer: alice,
+        resource: [13; 32],
+        revision: 0,
+    };
+    let mut panel = Host::new(
+        Replica::<Poll>::open(VERSION, voter, 0)?,
+        mapped,
+        Budget::new(1, 2),
+    )?;
+    mapped.revision = panel.commit(mapped, Some(Choice::Morning))?;
+    let export = Consent::issue(Direction::Export, mapped);
+    let import = Consent::issue(Direction::Import, mapped);
+    let access = Access::lookup(mapped, Some(&export), Some(&import));
+    let (ticket, route, preview) = panel.review(&access)?;
+    println!(
+        "Review once: {} → {}: {preview:?}",
+        route.producer.participant.scope.package, route.consumer.participant.scope.package
+    );
+    // Scripted confirmation in this offline fixture only.
+    panel.confirm(ticket, &access)?;
+    let Payload::Tally { morning, afternoon } = panel.view(&access)? else {
+        return Err(Error::InvalidOperation);
+    };
+    assert_eq!((*morning, *afternoon), (1, 0));
+    println!("Dashboard: morning {morning}, afternoon {afternoon}");
+    reviewed_widget()
 }
 
 #[test]
@@ -350,9 +388,13 @@ fn public_completion_counts_survive_replay_without_private_tasks() -> Result<(),
 // C24.18: the task widget is a separate destination from the poll dashboard.
 #[test]
 fn reviewed_task_widget_replaces_totals_only_after_authorized_delivery() -> Result<(), Error> {
+    reviewed_widget()
+}
+
+fn reviewed_widget() -> Result<(), Error> {
     use iarsee_sdk::{
         shared::checklist::{Checklist, Item},
-        transfer::{Direction, Payload, Quota, Request, Review, Source, TASK_WIDGET},
+        transfer::TASK_WIDGET,
     };
 
     fn run(include_private: bool) -> Result<[(u8, u8); 2], Error> {
@@ -370,9 +412,18 @@ fn reviewed_task_widget_replaces_totals_only_after_authorized_delivery() -> Resu
         };
         let producer = endpoint(Checklist::PACKAGE, 6, 8);
         let consumer = endpoint(TASK_WIDGET, 7, 9);
-        let mut tasks = Replica::<Checklist>::open(VERSION, producer, 0)?;
-        let mut head = 0;
-        let mut quota = Quota::new(2, 4);
+        let mut mapped = Request {
+            producer,
+            consumer,
+            resource: [10; 32],
+            revision: 0,
+        };
+        let mut tasks = Host::new(
+            Replica::<Checklist>::open(VERSION, producer, 0)?,
+            mapped,
+            Budget::new(2, 4),
+        )?;
+        let mut previous = [None; 2];
         let mut widget = (0, 0);
         let mut history = [widget; 2];
 
@@ -389,44 +440,29 @@ fn reviewed_task_widget_replaces_totals_only_after_authorized_delivery() -> Resu
                 .filter(|&(visible, _)| visible)
                 .enumerate()
             {
-                if tasks
-                    .state()?
-                    .item(slot as u8)
-                    .is_some_and(|(_, old)| old == done)
-                {
+                if previous[slot] == Some(done) {
                     continue;
                 }
-                let effect = tasks.propose(Item {
-                    slot: slot as u8,
-                    label: "Shared".into(),
-                    done,
-                })?;
-                effect.authorize(producer.participant.scope, producer.participant, producer)?;
-                tasks
-                    .state()?
-                    .transition(producer.participant, &effect.operation)?;
-                head += 1;
-                assert_eq!(
-                    tasks.receive(head, &effect, producer.participant, producer)?,
-                    Delivery::Applied
-                );
+                mapped.revision = tasks.commit(
+                    mapped,
+                    Item {
+                        slot: slot as u8,
+                        label: "Shared".into(),
+                        done,
+                    },
+                )?;
+                previous[slot] = Some(done);
             }
-            assert_eq!(head, 2 + round as u64);
-            let current = || Request {
-                producer,
-                consumer,
-                resource: [10; 32],
-                revision: head,
-            };
-            let source = Source::Tasks(&tasks);
+            assert_eq!(mapped.revision, 2 + round as u64);
             let before = widget;
             // Each attempt starts with a new trusted review. Withdraw one
             // permission after approval, then restore it for the next attempt.
             for revoked in [Some(Direction::Export), Some(Direction::Import), None] {
-                let review =
-                    Review::prepare(current(), source, &quota, |_, target| *target == current())?;
-                let (request, preview) = review.preview();
-                assert_eq!(*request, current());
+                let mut export = Consent::issue(Direction::Export, mapped);
+                let mut import = Consent::issue(Direction::Import, mapped);
+                let access = Access::lookup(mapped, Some(&export), Some(&import));
+                let (ticket, request, preview) = tasks.review(&access)?;
+                assert_eq!(*request, mapped);
                 assert_eq!(
                     preview,
                     &Payload::TaskCounts {
@@ -436,23 +472,21 @@ fn reviewed_task_widget_replaces_totals_only_after_authorized_delivery() -> Resu
                 );
                 assert_eq!(widget, before);
                 // Simulate explicit confirmation of this exact preview.
-                let approved = review.approve();
-                let result = approved
-                    .deliver(current(), source, &mut quota, |side, target| {
-                        *target == current() && Some(side) != revoked
-                    })
-                    .and_then(|payload| {
-                        let Payload::TaskCounts { open, done } = payload else {
-                            return Err(Error::InvalidOperation);
-                        };
-                        widget = (open, done);
-                        Ok(())
-                    });
+                match revoked {
+                    Some(Direction::Export) => export.withdraw(),
+                    Some(Direction::Import) => import.withdraw(),
+                    None => {}
+                }
+                let current = Access::lookup(mapped, Some(&export), Some(&import));
+                let result = tasks.confirm(ticket, &current);
                 if revoked.is_some() {
                     assert_eq!(result, Err(Error::Unauthorized));
+                    assert_eq!(tasks.widget(&access), Err(Error::Unauthorized));
                     assert_eq!(widget, before);
                 } else {
                     result?;
+                    let TaskWidget { open, done } = tasks.widget(&access)?;
+                    widget = (open, done);
                     assert_eq!(widget, expected);
                 }
             }
@@ -464,5 +498,8 @@ fn reviewed_task_widget_replaces_totals_only_after_authorized_delivery() -> Resu
     let public = run(false)?;
     assert_eq!(public, [(1, 1), (0, 2)]);
     assert_eq!(run(true)?, public);
+    for (open, done) in public {
+        println!("Task widget: {open} open, {done} done");
+    }
     Ok(())
 }
