@@ -349,6 +349,56 @@ async fn client_checks_pins_before_connecting_and_peek_preserves_the_head() {
 }
 
 #[tokio::test]
+async fn authenticated_empty_view_promotes_a_staged_receipt_once_without_mls_or_ack() {
+    use crate::client::{Client, Failure, read_accepted};
+    use crate::receipt::{self, Inbox};
+    use iarsee_private_store::Store;
+
+    let sender = Endpoint::new("sender");
+    let recipient = Endpoint::new("recipient");
+    let service = Service::init(&sender, &recipient);
+    let dir = tempfile::tempdir_in(service.dir.path().parent().unwrap()).unwrap();
+    let path = dir.path().join("inbox");
+    let mut key = Zeroizing::new([0; 32]);
+    SystemRandom::new().fill(&mut *key).unwrap();
+    let (from, to) = (sender.mls.pin(), recipient.mls.pin());
+    receipt::provision(&path, &key, &from, &to).unwrap();
+    let open = || Store::open_existing(&path, *key).unwrap();
+    // Model the boundary after authenticated staging and service expiry.
+    // No queue mutation, time injection or MLS access during recovery.
+    let wire = sender.seal(&recipient, b"staged");
+    drop(Inbox::attempt_head(open(), &from, Some(&wire), &recipient.mls, Inbox::commit).unwrap());
+    drop(recipient.mls);
+    let read = || read_accepted(&path, &key, &from, &to, wire.id);
+    assert!(matches!(read(), Err(Failure::Unknown)));
+    let client = Client::new(&recipient.direct, &service.card).unwrap();
+    assert!(client.observe("invalid").await.is_err());
+    let staged = open().read().unwrap().unwrap().0;
+    for attempt in 0..3 {
+        let listener = Process::start(
+            service.dir.path(),
+            "recipient",
+            &service.keys[..],
+            Vec::new(),
+        );
+        let view = client.observe(&listener.read().unwrap()).await.unwrap();
+        listener.finish();
+        if attempt == 0 {
+            assert!(matches!(
+                view.recover(&path, &key, &to, &from),
+                Err(Failure::Route)
+            ));
+            assert_eq!(open().read().unwrap().unwrap().0, staged);
+            assert!(matches!(read(), Err(Failure::Unknown)));
+        } else {
+            assert!(view.recover(&path, &key, &from, &to).unwrap().is_none());
+            assert_eq!(open().read().unwrap().unwrap().0, staged + 1);
+            assert_eq!(read().unwrap().as_slice(), b"staged");
+        }
+    }
+}
+
+#[tokio::test]
 async fn library_reopens_accepted_text_and_recovers_ack_without_mls() {
     use crate::client::{Client, Failure, Recipient, read_accepted};
     let sender = Endpoint::new("sender");

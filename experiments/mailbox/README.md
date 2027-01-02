@@ -160,8 +160,12 @@ of the application inbox and never restore it from an older backup.
 
 On a serialized storage worker, `Pending::accept` authenticates the delivery,
 promotes it to the protected inbox and reopens the receipt. `read_accepted`
-returns only promoted text. On restart, `Pending::recover` checks a fresh peek
-against the exact ordered pins and ciphertext without needing private MLS state.
+returns only promoted text. On restart, use `Client::observe` and consume its
+`QueueView::recover` result on the storage worker. An authenticated empty
+peek can finish promoting a staged receipt after expiry without producing
+ACK authority. A transport error never substitutes for an empty observation.
+For an existing head, `Pending::recover` checks the exact ordered pins and
+ciphertext without needing private MLS state.
 Both paths require the host to maintain an independently verified association
 between service, TLS identity, MLS pins and local storage. Only an exact match
 provides a one-use acknowledgement for the original client. Sending it requires
