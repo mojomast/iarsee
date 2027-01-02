@@ -116,7 +116,9 @@ lost ACK. The retry fixture retains its broker session.
 
 This tests protected stores directly, with fixture trust and simulated
 time. It does not combine the clients with the loopback service. The
-checkpoint depends on the pinned provider version and cannot detect a
+test-only v2 checkpoint stores one typed OpenMLS `KeyPackageBundle` and
+signing pair (64 KiB limit). Restoration writes the bundle to a fresh
+provider using its OpenMLS reference. It cannot detect a
 restored backup. Request acceptance and reply deposit are separate commits;
 a crash between them can leave the request accepted without a reply.
 
@@ -142,6 +144,13 @@ also mean expiry. Neither restart receives a private MLS publication key.
 verified service card. It opens no connection. Each `health` or `peek` call
 requires a fresh loopback invitation matching both pins. `peek` returns
 bounded, unverified envelope metadata. It cannot authorize an ACK alone.
+
+`Sender::seal` consumes a volatile sender and prepares one envelope locally
+for a verified recipient and a nonzero ID. The body limit is 4 KiB; the
+KeyPackage and combined encrypted envelope are each limited to 8 KiB.
+Keep `Sealed` for explicit `put` attempts with fresh invitations. A retry
+submits the same bytes. `Stored` and `AlreadyPending` describe the queue;
+neither proves delivery. The sender cannot recover this handle after exit.
 
 For a new receiving route, explicitly provision the protected inbox with a
 fresh key and independently verified sender pin. `Recipient::publish` consumes
