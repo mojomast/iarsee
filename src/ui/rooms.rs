@@ -21,10 +21,11 @@ mod view;
 
 const CHAT_PAGE: usize = 8;
 
-const PRESETS: [BundledTemplate; 3] = [
+const PRESETS: [BundledTemplate; 4] = [
     BundledTemplate::Classic,
     BundledTemplate::CreativeStudio,
     BundledTemplate::Developer,
+    BundledTemplate::Friends,
 ];
 
 fn first_tool(preset: BundledTemplate) -> Option<Panel> {
@@ -930,8 +931,8 @@ impl Iarsee {
 #[cfg(test)]
 mod tests {
     use super::{
-        Delivery, EndReason, LineSource, PRESETS, Panel, PreviousChat, RoomLine, Sharing, Snapshot,
-        Source, Stage, first_tool,
+        BundledTemplate, Delivery, EndReason, LineSource, PRESETS, Panel, PreviousChat, RoomLine,
+        Sharing, Snapshot, Source, Stage, Tool, WorkspacePanel, first_tool,
     };
 
     #[test]
@@ -1010,11 +1011,24 @@ mod tests {
     fn presets_only_select_the_initial_tab() {
         assert_eq!(
             PRESETS.map(first_tool),
-            [None, Some(Panel::Board), Some(Panel::List)]
+            [None, Some(Panel::Board), Some(Panel::List), None]
         );
         for preset in PRESETS {
             assert!(preset.template().shared().permission_requests.is_empty());
         }
+    }
+
+    #[test]
+    fn friends_starts_in_chat_and_keeps_checklist_secondary() {
+        assert_eq!(PRESETS[3], BundledTemplate::Friends);
+        let template = BundledTemplate::Friends.template();
+        let layout = &template.shared().layout;
+        assert_eq!(layout.primary.first(), Some(&WorkspacePanel::Chat));
+        assert!(
+            layout
+                .secondary
+                .contains(&WorkspacePanel::Application(Tool::Checklist))
+        );
     }
 
     #[test]

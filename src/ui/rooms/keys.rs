@@ -178,6 +178,7 @@ impl Rooms {
                 Input(Field::Ip),
                 Input(Field::Card),
                 Button(ReviewGuest),
+                Button(Preset(PRESETS[3])),
             ],
             Stage::Join => vec![
                 Button(Preset(PRESETS[0])),
@@ -187,6 +188,7 @@ impl Rooms {
                 Input(Field::Name),
                 Input(Field::Invite),
                 Button(ReviewHost),
+                Button(Preset(PRESETS[3])),
             ],
             Stage::ReviewGuest { .. } => vec![Button(Edit), Button(ConfirmGuest), Button(Cancel)],
             Stage::ReviewHost { .. } => vec![Button(Edit), Button(ConfirmHost), Button(Cancel)],
@@ -296,7 +298,7 @@ impl Iarsee {
                 ConfirmGuest | ConfirmHost | Edit | CopyInvite => {
                     Some(-self.dialog_scroll.max_offset().y)
                 }
-                CopyCard => Some(px(0.)),
+                CopyCard | Preset(_) => Some(px(0.)),
                 Companion(..) | SaveDraft | SaveChat | SaveIdentity | RestoreIdentity
                 | Recover(_) | RevealCopy | DeleteCopy | ConfirmDeleteCopy => {
                     Some(-self.dialog_scroll.max_offset().y)

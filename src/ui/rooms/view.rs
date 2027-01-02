@@ -17,6 +17,9 @@ impl Iarsee {
                 .child(row().flex_wrap().gap_1().children(
                     PRESETS.map(|p| button(p.name(), Action::Preset(p), rooms.preset == p)),
                 ))
+                .when(rooms.preset == BundledTemplate::Friends, |panel| {
+                    panel.child(note("Start in Chat. Use Checklist later to plan together."))
+                })
         };
         let restore_hint = || note("Saved device? Cancel setup and restore it in LAN Rooms first.");
         let retry = rooms.retry_peer.is_some();
@@ -282,6 +285,9 @@ impl Iarsee {
     fn room_chat(&self, peer: &str, cx: &Context<Self>) -> Div {
         col()
             .gap_2()
+            .when(self.rooms.preset == BundledTemplate::Friends, |panel| {
+                panel.child(self.panel_note("Planning together? Open Checklist to share tasks once both devices approve."))
+            })
             .when(self.rooms.previous.is_some(), |panel| {
                 panel.child(self.room_button("Previous chat", Action::PreviousChat, false, cx))
             })
