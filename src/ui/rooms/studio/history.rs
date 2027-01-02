@@ -4,6 +4,8 @@ use crate::peers::identity::definitions::{History, load_history, save_history};
 use iarsee_native::display_pin;
 use std::sync::Arc;
 
+mod restart;
+
 #[derive(Default)]
 pub(in crate::ui::rooms) struct HistoryState {
     token: Arc<()>,
@@ -16,6 +18,16 @@ struct Scope {
     owner: [u8; 32],
     candidate: Option<History>,
     live: bool,
+}
+
+impl Scope {
+    // Home has only a protected slot. Chat has an active instance. Only
+    // the disconnected scope holds the interruption eligible for review.
+    fn interrupted_history(&self) -> Option<&History> {
+        self.candidate
+            .as_ref()
+            .filter(|h| !self.live && self.owner == h.local_pin)
+    }
 }
 
 struct Review {
@@ -152,6 +164,28 @@ impl Iarsee {
         let Some(scope) = self.rooms.history_scope() else {
             return panel;
         };
+        // A saved slot and the interrupted checkpoint are both local. Neither
+        // can stand in for an independently recovered copy on the peer device.
+        let panel = if let Some(h) = scope.interrupted_history() {
+            let Ok(report) = self.rooms.service.review_studio_reconciliation(h, None) else {
+                return panel.child(
+                    self.panel_note("Studio history changed. Review the protected copy again."),
+                );
+            };
+            if !report.peer_missing() || report.candidate().is_some() {
+                return panel.child(self.panel_note("Studio could not verify the local history."));
+            }
+            panel
+                .child(tag("STUDIO RECOVERY · SHARING OFF", self.ws.theme.accent))
+                .child(self.panel_note(restart::counts(
+                    report.authored_here.local_count,
+                    report.authored_by_peer.local_count,
+                )))
+                .child(self.panel_note(restart::MISSING_PEER))
+                .child(self.panel_note(restart::next_step(self.rooms.can_retry())))
+        } else {
+            panel
+        };
         let state = &self.rooms.custom.history;
         if state.busy {
             return panel.child(self.panel_note("Waiting for protected Studio storage…"));
@@ -250,10 +284,9 @@ impl Iarsee {
             .child(self.panel_note(format!("Definition SHA-256 · {}", display_pin(h.digest))));
         if let Ok(view) = h.review(h.local_pin) {
             panel = panel
-                .child(self.panel_note(format!(
-                    "Your edits: {} · Peer edits: {}",
+                .child(self.panel_note(restart::counts(
                     h.edits[h.local_actor].len(),
-                    h.edits[1 - h.local_actor].len()
+                    h.edits[1 - h.local_actor].len(),
                 )))
                 .children(
                     view.controls
@@ -398,6 +431,42 @@ mod tests {
             local_actor: 0,
             edits: [vec![Edit::Increment { control: 1 }], vec![]],
         }
+    }
+
+    #[test]
+    fn only_matching_interrupted_history_is_shown_as_local_evidence() {
+        let mut h = checkpoint();
+        h.local_actor = 1;
+        h.edits[1] = vec![
+            Edit::Vote {
+                control: 2,
+                option: 0,
+            },
+            Edit::Vote {
+                control: 2,
+                option: 1,
+            },
+        ];
+        let mut scope = Scope {
+            owner: h.local_pin,
+            candidate: Some(h.clone()),
+            live: false,
+        };
+        let current = scope.interrupted_history().unwrap();
+        let report = current.reconcile(scope.owner, None).unwrap();
+        assert!(report.peer_missing());
+        assert!(report.candidate().is_none());
+        assert_eq!(report.authored_here.local_count, 2);
+        assert_eq!(report.authored_by_peer.local_count, 1);
+        assert_eq!(report.authored_by_peer.peer_count, None);
+        scope.live = true;
+        assert!(scope.interrupted_history().is_none());
+        scope.live = false;
+        scope.owner = h.peer_pin;
+        assert!(scope.interrupted_history().is_none());
+        scope.owner = h.local_pin;
+        scope.candidate = None;
+        assert!(scope.interrupted_history().is_none());
     }
 
     #[test]
