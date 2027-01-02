@@ -312,25 +312,54 @@ mod tests {
     fn only_counts_leave_poll_and_pending_reviews_share_quota() {
         let (request, poll) = setup::<Poll>(DASHBOARD, Some(Choice::Morning));
         let source = Source::Poll(&poll);
+        check_route(
+            request,
+            source,
+            Payload::Tally {
+                morning: 1,
+                afternoon: 0,
+            },
+            2,
+        );
         for mut quota in [Quota::new(1, 4), Quota::new(2, 2)] {
             let review = Review::prepare(request, source, &quota, allow).unwrap();
             let pending = Review::prepare(request, source, &quota, allow)
                 .unwrap()
                 .approve();
-            let expected = Payload::Tally {
-                morning: 1,
-                afternoon: 0,
-            };
-            assert_eq!(review.preview(), (&request, &expected));
-            assert_eq!(
-                review.approve().deliver(request, source, &mut quota, allow),
-                Ok(expected)
-            );
+            review
+                .approve()
+                .deliver(request, source, &mut quota, allow)
+                .unwrap();
+            let remaining = (quota.transfers, quota.bytes);
             assert_eq!(
                 pending.deliver(request, source, &mut quota, allow),
                 Err(Error::Capacity)
             );
+            assert_eq!((quota.transfers, quota.bytes), remaining);
         }
+    }
+
+    #[test]
+    fn matching_provenance_cannot_substitute_a_different_tally_after_review() {
+        let (request, original) = setup::<Poll>(DASHBOARD, Some(Choice::Morning));
+        let (same_request, replacement) = setup::<Poll>(DASHBOARD, Some(Choice::Afternoon));
+        assert_eq!(request, same_request);
+        let mut quota = Quota::new(1, 2);
+        let review = Review::prepare(request, Source::Poll(&original), &quota, allow).unwrap();
+        assert_eq!(
+            review.preview().1,
+            &Payload::Tally {
+                morning: 1,
+                afternoon: 0
+            }
+        );
+        assert_eq!(
+            review
+                .approve()
+                .deliver(same_request, Source::Poll(&replacement), &mut quota, allow),
+            Err(Error::InvalidRevision)
+        );
+        assert_eq!((quota.transfers, quota.bytes), (1, 2));
     }
 
     #[test]
@@ -343,28 +372,13 @@ mod tests {
                 color: 15,
             },
         );
-        let source = Source::Sprite(&board);
-        let mut quota = Quota::new(1, 256);
-        let wrong = Request {
-            consumer: grant(DASHBOARD, 3),
-            ..request
-        };
-        assert!(matches!(
-            Review::prepare(wrong, source, &quota, allow),
-            Err(Error::WrongScope)
-        ));
-        assert!(matches!(
-            Review::prepare(request, source, &Quota::new(1, 255), allow),
-            Err(Error::Capacity)
-        ));
-        let approved = Review::prepare(request, source, &quota, allow)
-            .unwrap()
-            .approve();
         let mut rows = [[0; BOARD_SIDE]; BOARD_SIDE];
         rows[3][2] = 15;
-        assert_eq!(
-            approved.deliver(request, source, &mut quota, allow),
-            Ok(Payload::Sprite(Box::new(rows)))
+        check_route(
+            request,
+            Source::Sprite(&board),
+            Payload::Sprite(Box::new(rows)),
+            256,
         );
     }
 
@@ -453,9 +467,19 @@ mod tests {
     }
 
     fn check_route(request: Request, source: Source<'_>, expected: Payload, bytes: usize) {
+        use Direction::{Export, Import};
+
         let mut quota = Quota::new(1, bytes);
+        let destination = request.consumer.participant.scope.package;
         let wrong = Request {
-            consumer: grant(DASHBOARD, 3),
+            consumer: grant(
+                if destination == DASHBOARD {
+                    GAME
+                } else {
+                    DASHBOARD
+                },
+                3,
+            ),
             ..request
         };
         assert!(matches!(
@@ -466,15 +490,34 @@ mod tests {
             Review::prepare(request, source, &Quota::new(1, bytes - 1), allow),
             Err(Error::Capacity)
         ));
-        let mut changed = request;
-        changed.consumer.generation += 1;
-        let pending = Review::prepare(request, source, &quota, allow)
-            .unwrap()
-            .approve();
-        assert_eq!(
-            pending.deliver(changed, source, &mut quota, allow),
-            Err(Error::Unauthorized)
-        );
+        for side in [Export, Import] {
+            let mut current = request;
+            match side {
+                Export => current.producer.generation += 1,
+                Import => current.consumer.generation += 1,
+            }
+            let approved = Review::prepare(request, source, &quota, allow)
+                .unwrap()
+                .approve();
+            assert_eq!(
+                approved.deliver(current, source, &mut quota, allow),
+                Err(Error::Unauthorized),
+                "{destination}: stale {side:?} grant"
+            );
+            assert_eq!((quota.transfers, quota.bytes), (1, bytes));
+
+            // Keep both grants current and withdraw only this policy decision.
+            let approved = Review::prepare(request, source, &quota, allow)
+                .unwrap()
+                .approve();
+            assert_eq!(
+                approved.deliver(request, source, &mut quota, |direction, _| direction
+                    != side),
+                Err(Error::Unauthorized),
+                "{destination}: revoked {side:?} policy"
+            );
+            assert_eq!((quota.transfers, quota.bytes), (1, bytes));
+        }
 
         let mut decisions = Vec::new();
         let mut policy = |direction, target: &Request| {
@@ -489,7 +532,6 @@ mod tests {
                 .deliver(request, source, &mut quota, policy),
             Ok(expected)
         );
-        use Direction::{Export, Import};
         assert_eq!(decisions, [Export, Import, Export, Import]);
         assert_eq!((quota.transfers, quota.bytes), (0, 0));
     }
