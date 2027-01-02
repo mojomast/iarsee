@@ -7,8 +7,8 @@ use sha2::{Digest, Sha256};
 use std::sync::{Arc, OnceLock};
 
 mod history;
-pub use history::History;
 pub(super) use history::Logs;
+pub use history::{EditComparison, EditRelation, History, Reconciliation};
 
 const MAX_DATA: usize = 2048;
 const OFFER_HEADER: usize = 17;
