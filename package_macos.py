@@ -317,6 +317,40 @@ def copy_tracked_resources(resources_dir: Path) -> None:
         shutil.copy2(src, dst)
 
 
+NATIVE_MANIFESTS = {
+    "poll": Path("sdk/poll.toml"),
+    "spark": Path("sdk/spark.toml"),
+    "beacon": Path("sdk/beacon/plugin.toml"),
+}
+
+
+def check_sdk_resources(resources_dir: Path) -> None:
+    """Check the staged standalone SDK before packaging on Linux or macOS."""
+    required = (
+        "Cargo.toml", "Cargo.lock", "README.md",
+        "src/lib.rs", "src/shared.rs", "src/shared/poll.rs", "src/shared/sequencer.rs",
+        "src/shared/checklist.rs", "src/shared/pixel_board.rs",
+        "examples/poll.rs", "examples/spark.rs", "examples/shared_poll.rs",
+        "examples/shared_sequencer.rs", "tests/shared.rs", "tests/checkpoints.rs",
+        "spark/README.md", "spark/LICENSE.md",
+        "beacon/Cargo.toml", "beacon/Cargo.lock", "beacon/README.md", "beacon/LICENSE",
+        "beacon/THIRD_PARTY_NOTICES.md", "beacon/DEPENDENCY_LICENSES.txt",
+        "beacon/src/main.rs", "beacon/src/relay.rs", "beacon/src/wire.rs",
+    )
+    for name in required:
+        path = resources_dir / "sdk" / name
+        if path.is_symlink() or not path.is_file() or not path.stat().st_size:
+            raise ValueError(f"Missing, empty or linked SDK resource: {path}")
+    for app, manifest in NATIVE_MANIFESTS.items():
+        sdk = resources_dir / manifest
+        installed = resources_dir / "plugins" / app / "plugin.toml"
+        if sdk.is_symlink() or not sdk.is_file() or sdk.read_bytes() != installed.read_bytes():
+            raise ValueError(f"SDK manifest missing or differs from installed plugin: {sdk}")
+        spec = tomllib.loads(sdk.read_text(encoding="utf-8"))
+        if spec.get("id") != app or spec.get("component") != app:
+            raise ValueError(f"Unexpected Unix SDK component in {sdk}")
+
+
 def sign_bundle(app_bundle: Path, identity: str, entitlements: Path) -> None:
     # Sign inner native plugin executables first.
     plugins_dir = app_bundle / "Contents/Resources/plugins"
@@ -435,12 +469,7 @@ def main() -> None:
     copy_tracked_resources(resources_dir)
 
     # Native macOS plugin binaries + macOS-adjusted plugin.toml
-    native_manifests = {
-        "poll": Path("sdk/poll.toml"),
-        "spark": Path("sdk/spark.toml"),
-        "beacon": Path("sdk/beacon/plugin.toml"),
-    }
-    for app, manifest_src in native_manifests.items():
+    for app, manifest_src in NATIVE_MANIFESTS.items():
         plugin_dir = resources_dir / "plugins" / app
         plugin_dir.mkdir(parents=True, exist_ok=True)
         exe_dst = plugin_dir / app
@@ -452,6 +481,9 @@ def main() -> None:
             raise ValueError(f"Unexpected native component in {manifest_src}")
         manifest_text = manifest_text.replace(old, f'component = "{app}"')
         (plugin_dir / "plugin.toml").write_text(manifest_text, encoding="utf-8")
+        (resources_dir / manifest_src).write_text(manifest_text, encoding="utf-8")
+
+    check_sdk_resources(resources_dir)
 
     # Dependency notices
     generate_notices(resources_dir, f"macOS ({args.arch})", ARCH_TARGETS[args.arch])

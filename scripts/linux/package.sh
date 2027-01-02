@@ -99,16 +99,17 @@ install -m 0644 demos/duet/{README.md,go.mod,go.sum} demos/duet/*.go "$RESOURCES
 stage_native_manifest demos/duet/plugin.toml "$RESOURCES/demos/duet/plugin.toml" duet
 install -m 0644 demos/ready-board/{README.md,gravity.json,ready.json,switches.json,pixel.json} "$RESOURCES/demos/ready-board/"
 
-# Mirror tracked documentation and screenshots, including newly added files.
+# Mirror tracked documentation, screenshots and SDK integration tests.
 python3 - "$RESOURCES" <<'PY'
 from pathlib import Path
 import shutil
 import subprocess
 import sys
+from package_macos import check_sdk_resources
 
 destination = Path(sys.argv[1])
 tracked = subprocess.check_output(
-    ["git", "ls-files", "-z", "--", "*.md", "docs/screenshots"]
+    ["git", "ls-files", "-z", "--", "*.md", "docs/screenshots", "sdk/tests"]
 ).decode().split("\0")
 for name in filter(None, tracked):
     source = Path(name)
@@ -117,6 +118,7 @@ for name in filter(None, tracked):
     target = destination / source
     target.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(source, target)
+check_sdk_resources(destination)
 PY
 install -m 0644 assets/iarsee.png assets/OFL.txt "$RESOURCES/assets/"
 install -m 0644 assets/OFL.txt "$RESOURCES/docs/OFL.txt"
