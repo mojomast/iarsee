@@ -31,7 +31,8 @@ this. To try two separate profiles on one machine, enter `127.0.0.1`.
 5. Open Pixel Board or Checklist. Both people must allow the same app.
    Each can revoke it. A new grant starts with blank state. Rooms retain
    up to 128 chat lines in memory. The device save excludes chats, drafts
-   and shared app data. Live sessions and delivery queues end on exit.
+   and shared app data. Live sessions and their queues end on exit.
+   The [protected outbox](#queue-text-for-delivery-after-restart) is separate.
    Each direction allows 16,384 events and 64 unacknowledged events.
 6. **Hide room** keeps the session and any sharing active. Use `/rooms` to
    return. **Leave room** clears the live transcript and composer. A disconnect
@@ -79,6 +80,45 @@ interrupted chat is kept this way. Another successful reconnect replaces
 it; leaving, discarding or exiting clears it. Save a protected copy before
 reconnecting if you want to keep it. After a deliberate Leave or a restart,
 create a new room instead.
+
+### Queue text for delivery after restart
+
+**Protected outbox** is a separate, optional exchange between two saved
+devices. Ordinary room messages, drafts, app edits and permissions never
+enter this queue. Each profile can have one outbox.
+
+1. Save or restore both devices before starting a live LAN room. In Chat,
+   both choose **Set up protected outbox**. One person generates and copies
+   a setup code. Share it privately with the other person, who pastes it
+   in the same live room and chooses **Review received code**. The code
+   contains both device fingerprints, the session identifier and a new
+   outbox ID. Clipboard history may keep it.
+2. Compare the full fingerprints and outbox ID over a separate trusted
+   channel. Only if all match, each confirms creation. Wait for confirmation
+   on both devices. Leave the live room.
+3. In `/rooms`, choose **Open protected outbox**, check the identifiers,
+   then open offline. Type a message and choose **Queue locally**. Check
+   the pending count before closing. Unqueued text is discarded. After
+   restarting, restore the same device and open the outbox again. If a
+   local save is uncertain, use **Retry local save** to check or complete the
+   same write. Closing that view discards the unsaved text.
+4. Both people open their outboxes. By default each only receives. To send,
+   choose **Include first message**. One person hosts an exchange and the
+   other joins. Exchange a device card and a fresh invitation, review the
+   address, fingerprints and outgoing text, then confirm on each device.
+   Both devices must be reachable at the same time.
+5. Reopen to review the result. Each direction exchanges at most one
+   message. An acknowledgement means the peer device committed the message.
+   It does not indicate that a person read it. After an interruption a
+   pending message may already have arrived. Retry the original pending
+   item; typing it again creates a separate message.
+
+Up to 64 outgoing messages of 4,096 UTF-8 bytes each can wait locally.
+Acknowledged text leaves the queue. Only the last 64 incoming messages are
+kept. Deleting the outbox removes the local queue, received messages and
+key after confirmation. Your peer and backups may retain copies. Replacing
+one side with an old backup can disrupt delivery. Start a fresh outbox on
+both devices if their histories disagree.
 
 ### Room apps and keyboard controls
 

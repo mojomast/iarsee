@@ -6,7 +6,10 @@ If a connection breaks while both clients are open, the same two devices can
 [reconnect](GUIDE.md#reconnect-after-an-interruption) with a fresh invitation.
 The interrupted chat and draft stay read-only. Each new session needs fresh
 app approvals. You can also save separate encrypted chat and draft copies
-for offline review. Desktop delivery queues still end on exit.
+for offline review. The optional [protected outbox](GUIDE.md#queue-text-for-delivery-after-restart)
+lets two saved devices queue text offline and exchange it after restarting.
+Each person reviews a fresh connection and can send the first queued
+message or receive only. Ordinary live chat still ends on exit.
 
 The Tailcat preview includes resumable transfers and
 paired definitions. See [setup](GUIDE.md#private-lan-rooms) and the

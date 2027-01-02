@@ -121,7 +121,9 @@ After both directions catch up, a final reopen verifies empty outboxes and
 one ordered copy of each message.
 
 The fixed-size exchanges and retry decisions exist only in this test. The
-desktop client does not yet resume delivery over the network. Neither test
+desktop [protected outbox](../../GUIDE.md#queue-text-for-delivery-after-restart)
+uses a [separate exchange](../native/src/exchange.rs) for one explicitly
+reviewed text per direction. It never replays live room events. Neither test
 exercises a production vault, UI effects, app state or permissions. Resuming
 delivery grants no app permissions: the host must check current consent, scope
 and grant generation before applying any app action, including a retry.

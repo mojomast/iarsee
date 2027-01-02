@@ -87,5 +87,9 @@ It is an explicit operator trust decision and does not verify, prevent, or
 observe network traffic. Never use it for an untrusted or unknown build.
 
 ```powershell
-python -B target/team-i/scripts/measure_desktop.py target/iarsee-windows-dev.zip --local-lab
+python -B scripts/measure_desktop.py target/iarsee-windows-dev.zip --local-lab
 ```
+
+The C4 measurement runner requests `SW_SHOWNOACTIVATE` so the trial can
+open a visible window without taking keyboard focus. Use the same launch
+mode for both builds when making a comparison.

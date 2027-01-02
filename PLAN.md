@@ -90,10 +90,13 @@ The legacy trusted-host rooms cannot pass the creator-offline test.
 ### Rooms as workspaces
 
 - **0.2, first priority:** direct private messaging, device continuity,
-  protected storage, delivery and recovery. Keep experiments isolated
-  where these guarantees are incomplete. Validate a portable template
+  protected storage, delivery and recovery. The preview supports manual
+  reconnect, offline draft and chat copies, and reviewed delivery from a
+  separate protected outbox after restart. Both devices must be reachable.
+  Keep experiments isolated where these guarantees are incomplete.
+  Validate a portable template
   with two clean profiles. Require a separate choice for each app.
-- **0.3–0.5:** restore protected private drafts and app state, introduce
+- **0.3–0.5:** extend protected recovery to app state, introduce
   versioned resources and revocable transfers. Start with a pixel editor
   handing a single sprite to a viewer. Add polls, personal notes,
   dashboards and tasks. Separate saved edits from transient presence.

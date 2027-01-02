@@ -4,7 +4,7 @@
 
 Use [the room walkthrough](GUIDE.md#private-lan-rooms) for `/rooms`.
 This two-device preview has its own identity, composer and in-memory
-history. A public device card (`iarsee-device-v1.`) and one-use invitation
+live history. A public device card (`iarsee-device-v1.`) and one-use invitation
 (`iarsee-room-v1.`) establish a direct TLS 1.3 connection after fingerprint
 review. The invitation discloses the host endpoint and device information.
 Only manual private, link-local or loopback IPv4 is supported. There is no
@@ -15,7 +15,7 @@ session. Each checks a fresh invitation against the original device pins.
 Inside the new mutually authenticated TLS connection, both must identify
 the same interrupted session before chat opens. This links the sessions
 for the two participants. A normal join cannot complete a reconnect.
-The new session has independent receipts and app grants. No pending text,
+The new session has independent receipts and app grants. No pending live text,
 board edits or checklist data is replayed.
 
 Saving the device protects its private key with a separate OS-vault-backed
@@ -31,6 +31,14 @@ It omits display names, the composer, queues, app data and permissions.
 The profile reveals the presence and approximate size of each saved copy.
 Deleting a copy removes its key first; an interruption can leave an encrypted
 file blocking a new save. Backups and clipboard history can retain copies.
+
+The [protected outbox](GUIDE.md#queue-text-for-delivery-after-restart)
+uses a dedicated encrypted database and vault key. Set it up in a live
+chat using a private `iarsee-outbox-v1.` code. Each side stores the same
+random outbox ID and both device fingerprints. After restart, restore
+the device manually. Both devices must be reachable for each reviewed
+exchange. Each can send one queued message or receive only. A lost
+receipt leaves the same message available for an explicit retry.
 The Contacts commands below use different keys, invitations and transports.
 
 ## Tailcat development build

@@ -104,8 +104,11 @@ def measure(archive, seconds, timeout, mode):
         env = os.environ.copy()
         for key in ("IARSEE_DATA_DIR", "APPDATA", "LOCALAPPDATA", "USERPROFILE", "HOME", "TEMP", "TMP"):
             env[key] = str(profile)
+        startup = subprocess.STARTUPINFO()
+        startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        startup.wShowWindow = 4  # SW_SHOWNOACTIVATE
         started = time.perf_counter()
-        process = subprocess.Popen([str(exe)], cwd=profile, env=env)
+        process = subprocess.Popen([str(exe)], cwd=profile, env=env, startupinfo=startup)
         try:
             while True:
                 if process.poll() is not None:

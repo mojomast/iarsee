@@ -106,8 +106,18 @@ and record the platform, build hash and outcome without credentials or chat text
    Confirm the previous chat is read-only, its draft stays out of the new
    composer and new receipts leave old labels unchanged. Verify that sharing
    needs two new approvals and the board starts blank. Explicit Leave must
-   give no reconnect option. Dispose of the test accounts and profiles
-   together with their credentials.
+   give no reconnect option.
+6. Follow the [protected outbox walkthrough](GUIDE.md#queue-text-for-delivery-after-restart).
+   Queue two messages on one device and one on the other, exit both processes,
+   restart offline and restore. Inspect the encrypted database and journals
+   for synthetic plaintext. Try a second process on the same profile while
+   the outbox is open: the lease should block it.
+7. Restore LAN access. First exchange with one person receiving only, then
+   swap roles and exchange in both directions. Confirm the pending and
+   received counts after each operation. Check that neither an ordinary
+   room nor a changed peer can retrieve queued text. Delete the outboxes
+   and verify that independent protected copies remain available. Dispose
+   of the test accounts and profiles together with their credentials.
 
 ### Extension boundaries
 
