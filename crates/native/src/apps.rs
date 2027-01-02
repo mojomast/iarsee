@@ -24,6 +24,7 @@ pub struct Snapshot {
     pub(super) instances: [Option<[u8; 16]>; 2],
     pub(super) confirmed: [u64; 2],
     pub(super) peer_revoked: [u64; 2],
+    pending: [bool; 2],
 }
 
 impl Snapshot {
@@ -34,11 +35,33 @@ impl Snapshot {
         self.instances[panel as usize]
     }
 
-    pub(super) fn current(&self, gate: &Gate) -> bool {
-        self.confirmed
-            .iter()
-            .zip(gate.iter())
-            .all(|(&serial, live)| serial == live.load(Ordering::Acquire))
+    /// A local change has not reached the worker yet. No grant, instance
+    /// or data is exposed for this panel until its serial catches up.
+    pub fn pending(&self, panel: Panel) -> bool {
+        self.pending[panel as usize]
+    }
+
+    // Each app has its own consent stream. Never discard a peer revoke
+    // because a local change in the other app is still in flight.
+    pub(super) fn reconcile(&mut self, gate: &Gate, requested: &mut [bool; 2]) {
+        for (i, allowed) in [&mut self.board_allowed, &mut self.list_allowed]
+            .into_iter()
+            .enumerate()
+        {
+            if self.confirmed[i] == gate[i].load(Ordering::Acquire) {
+                requested[i] = *allowed;
+            } else {
+                self.pending[i] = true;
+                *allowed = false;
+                self.instances[i] = None;
+            }
+        }
+        if self.pending(Panel::Board) {
+            self.board = None;
+        }
+        if self.pending(Panel::List) {
+            self.list = None;
+        }
     }
 }
 
@@ -349,6 +372,7 @@ impl Apps {
     pub(super) fn notify(&self, events: &Events) -> Result<(), &'static str> {
         let [board, list] = &self.slots;
         let snapshot = Snapshot {
+            pending: [false; 2],
             board_allowed: board.allowed[self.local],
             list_allowed: list.allowed[self.local],
             instances: [board.instance(), list.instance()],
@@ -376,6 +400,36 @@ impl Apps {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_consent_redacts_only_its_own_panel_and_preserves_peer_revoke() {
+        for stale in [Panel::Board, Panel::List] {
+            let i = stale as usize;
+            let gate = Gate::default();
+            gate[i].store(2, Ordering::Release);
+            let mut requested = [true; 2];
+            let mut snapshot = Snapshot::default();
+            snapshot.peer_revoked[1 - i] = 3;
+            snapshot.instances[i] = Some([1; 16]);
+            match stale {
+                Panel::Board => {
+                    snapshot.board_allowed = true;
+                    snapshot.board = Some([1; 256]);
+                }
+                Panel::List => {
+                    snapshot.list_allowed = true;
+                    snapshot.list = Some(vec![Some(("stale".into(), false))]);
+                }
+            }
+            snapshot.reconcile(&gate, &mut requested);
+            assert!(snapshot.pending(stale));
+            assert_eq!(snapshot.peer_revoked[1 - i], 3);
+            assert!(requested[i] && !requested[1 - i]);
+            assert_eq!(snapshot.instances, [None; 2]);
+            assert!(!snapshot.board_allowed && !snapshot.list_allowed);
+            assert!(snapshot.board.is_none() && snapshot.list.is_none());
+        }
+    }
 
     #[test]
     fn crossed_revoke_cancels_unobserved_approval_on_both_devices() {

@@ -443,13 +443,17 @@ impl Rooms {
             self.identity
                 .offline_review
                 .close(matches!(&screen.0, State::Job(_)));
-            if let State::Job(job) = &screen.0 {
-                if job.work == Work::Storage {
-                    self.identity
-                        .track_cancelled_outbox(job.task.abort_handle());
+            self.status = match &screen.0 {
+                State::Job(job) => {
+                    if job.work == Work::Storage {
+                        self.identity
+                            .track_cancelled_outbox(job.task.abort_handle());
+                    }
+                    Some(job.work.stopped().into())
                 }
-                self.status = Some(job.work.stopped().into());
-            }
+                State::RetryWrite(_) => Some(format!("Local save unconfirmed. {UNCERTAIN}")),
+                _ => None,
+            };
             self.clear_setup(window, cx);
             self.keyboard = None;
         }

@@ -421,6 +421,50 @@ async fn encrypted_apps_require_both_grants_and_clear_on_revoke() {
 }
 
 #[tokio::test]
+async fn queued_peer_revoke_survives_unrelated_allow_then_cancel() {
+    let rt = Handle::current();
+    let (mut a, mut b) = (Service::new(&rt), Service::new(&rt));
+    a.host("a", "127.0.0.1", &b.card().unwrap()).unwrap();
+    let Event::Invitation(inv) = next(&mut a).await else {
+        panic!("missing invitation")
+    };
+    b.join("b", &inv).unwrap();
+    for device in [&mut a, &mut b] {
+        assert!(matches!(next(device).await, Event::Connected(_)));
+    }
+    a.allow(Panel::Board, true).unwrap();
+    snapshot(&mut a).await;
+    snapshot(&mut b).await;
+    b.allow(Panel::Board, true).unwrap();
+    for device in [&mut a, &mut b] {
+        assert!(snapshot(device).await.board.is_some());
+    }
+
+    // The receipt proves the preceding revoke is in A's event queue.
+    // Leave it there while changing the unrelated Checklist gate twice.
+    b.allow(Panel::Board, false).unwrap();
+    assert!(snapshot(&mut b).await.board.is_none());
+    let id = b.send("barrier").unwrap();
+    assert!(matches!(next(&mut b).await, Event::Submitted(n) if n == id));
+    assert!(matches!(next(&mut b).await, Event::Acknowledged(n) if n == id));
+    a.allow(Panel::List, true).unwrap();
+    a.allow(Panel::List, false).unwrap();
+    let revoked = snapshot(&mut a).await;
+    assert!(revoked.pending(Panel::List));
+    assert!(!revoked.board_allowed && revoked.board.is_none());
+    assert!(revoked.instance_id(Panel::Board).is_none());
+    assert!(a.paint(1, 2, 3).is_err());
+    assert!(matches!(next(&mut a).await, Event::Text(t) if t == "barrier"));
+    let stale = snapshot(&mut a).await;
+    assert!(stale.pending(Panel::List) && !stale.list_allowed);
+    assert!(a.allow(Panel::List, true).is_err());
+    let current = snapshot(&mut a).await;
+    assert!(!current.pending(Panel::List) && !current.list_allowed);
+    a.allow(Panel::List, true).unwrap();
+    assert!(snapshot(&mut a).await.list_allowed);
+}
+
+#[tokio::test]
 async fn revoke_outranks_a_full_edit_queue_and_regrant_starts_blank() {
     let rt = Handle::current();
     let (mut a, mut b) = (Service::new(&rt), Service::new(&rt));

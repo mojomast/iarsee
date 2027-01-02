@@ -329,21 +329,16 @@ impl Service {
     }
     pub fn poll(&mut self) -> Option<Event> {
         let s = self.session.as_mut()?;
-        let event = loop {
-            match s.events.try_recv() {
-                Ok(Event::Apps(snapshot)) if !snapshot.current(&s.gate) => continue,
-                Ok(event) => break event,
-                Err(mpsc::error::TryRecvError::Empty) => return None,
-                Err(mpsc::error::TryRecvError::Disconnected) => {
-                    break Event::Ended(EndReason::Interrupted);
-                }
-            }
+        let mut event = match s.events.try_recv() {
+            Ok(event) => event,
+            Err(mpsc::error::TryRecvError::Empty) => return None,
+            Err(mpsc::error::TryRecvError::Disconnected) => Event::Ended(EndReason::Interrupted),
         };
         match event {
-            Event::Apps(ref snapshot) => {
+            Event::Apps(ref mut snapshot) => {
+                snapshot.reconcile(&s.gate, &mut s.requested);
                 s.checklist.observe(snapshot);
                 s.displayed = snapshot.instances;
-                s.requested = [snapshot.board_allowed, snapshot.list_allowed];
                 s.confirmed = snapshot.confirmed;
                 s.peer_revoked = snapshot.peer_revoked;
             }

@@ -172,8 +172,12 @@ impl Apps {
         window: &mut Window,
         cx: &mut Context<Iarsee>,
     ) {
-        self.board_consent.observe(snapshot.board_allowed);
-        self.list_consent.observe(snapshot.list_allowed);
+        if !snapshot.pending(Panel::Board) {
+            self.board_consent.observe(snapshot.board_allowed);
+        }
+        if !snapshot.pending(Panel::List) {
+            self.list_consent.observe(snapshot.list_allowed);
+        }
         if self.board_consent != Consent::Allowed {
             snapshot.board = None;
         }
