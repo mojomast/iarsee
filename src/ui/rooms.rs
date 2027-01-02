@@ -14,8 +14,10 @@ use zeroize::Zeroizing;
 mod apps;
 mod companion;
 mod custom;
+mod groups;
 mod identity;
 mod keys;
+mod mailbox;
 mod outbox;
 mod personal;
 mod studio;
@@ -58,6 +60,8 @@ pub(super) enum Action {
     SaveDraft,
     SaveChat,
     Outbox(outbox::Op),
+    Groups(groups::Op),
+    Mailbox(mailbox::Op),
     Layout(personal::Op),
     Recover(Slot),
     RevealCopy,
@@ -355,6 +359,8 @@ pub(super) struct Rooms {
     service: Service,
     runtime: tokio::runtime::Handle,
     outbox: Option<Box<outbox::Screen>>,
+    groups: groups::Panel,
+    mailbox: mailbox::Panel,
     unconfirmed_save: Option<outbox::LocalWrite>,
     layout_review: Option<personal::Review>,
     preferred_view: Option<([u8; 32], BundledTemplate)>,
@@ -421,6 +427,8 @@ impl Rooms {
         check_definition_access(
             &self.stage,
             self.outbox.is_some()
+                || self.groups.visible()
+                || self.mailbox.visible()
                 || self.layout_review.is_some()
                 || self.identity.recovery.is_some(),
             self.definition_owner(),
@@ -497,6 +505,8 @@ impl Rooms {
             service: Service::new(runtime),
             runtime: runtime.clone(),
             outbox: None,
+            groups: Default::default(),
+            mailbox: Default::default(),
             unconfirmed_save: None,
             layout_review: None,
             preferred_view: None,
@@ -559,6 +569,9 @@ impl Rooms {
     }
 
     pub(super) fn hide(&mut self, window: &mut Window, cx: &mut Context<Iarsee>) {
+        self.groups.close();
+        self.mailbox.close();
+        self.forget_studio_review();
         self.inline_controls.clear();
         self.studio_open = false;
         self.workspace_open = false;
@@ -654,6 +667,22 @@ impl Rooms {
         window: &mut Window,
         cx: &mut Context<Iarsee>,
     ) -> Result<(), String> {
+        if self.groups.visible()
+            || self.mailbox.visible()
+            || matches!(action, Action::Groups(_) | Action::Mailbox(_))
+        {
+            if action == Action::Cancel {
+                self.groups.close();
+                self.mailbox.close();
+            } else if self.focus_order().contains(&keys::Target::Button(action)) {
+                match action {
+                    Action::Groups(op) => self.group_action(op, window, cx),
+                    Action::Mailbox(op) => return self.mailbox_action(op, window, cx),
+                    _ => {}
+                }
+            }
+            return Ok(());
+        }
         if let Some(review) = &mut self.chat_review {
             if action == Action::Cancel {
                 self.chat_review = None;
