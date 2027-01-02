@@ -1,18 +1,28 @@
 //! The parent hosts Bob and the trusted test sequencer. Neither child hosts
-//! another peer. Only public setup data, MLS wire messages and ACKs cross pipes.
-use super::super::is_pinned;
+//! another peer. The supervisor passes Charlie's unread recovery pipe directly
+//! to his successor. Its one-use witness outlives only this supervised restart.
+use super::super::{
+    Rejection, is_pinned,
+    restart::{Checkpoint, RecoveryError, checkpoint_directory},
+};
 use super::{
-    ARGS, Bootstrap, CommitLog, CredentialWithKey, Device, LeafNodeParameters, MlsGroup, ROLE,
-    check_member_view, read_frame, write_frame,
+    ARGS, Bootstrap, CommitLog, CredentialWithKey, Device, GroupId, LeafNodeParameters, MlsGroup,
+    ROLE, check_member_view, read_frame, write_frame,
 };
 use std::{
+    fs::File,
     io::{self, Read, Write},
+    path::{Path, PathBuf},
     process::{Child, ChildStderr, ChildStdin, Command, Stdio},
     sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
 
+const DIRECTORY: &str = "IARSEE_MLS_CHARLIE_SCRATCH";
+const REQUEST: &str = "restart-request";
+const QUESTION: &[u8] = b"Back after restart?";
+const ANSWER: &[u8] = b"Same Charlie, same group";
 const CHARLIE_ARGS: [&str; 2] = [
     "--exact",
     "creator_exit::three_process::independent_peers_after_creator_exit",
@@ -33,16 +43,25 @@ fn check_after_commit(
         return check_member_view(group, pins, &boot.id, boot.epoch + 1);
     }
     assert_eq!(round, 2);
-    assert_eq!(group.group_id(), &boot.id);
-    assert_eq!(group.epoch().as_u64(), boot.epoch + 2);
-    assert_eq!(group.members().count(), 2);
     let [alice, bob, charlie] = *pins;
-    for (pin, expected) in [(alice, 0), (bob, 1), (charlie, 1)] {
+    assert!(
+        !group
+            .members()
+            .any(|m| is_pinned(&[alice], &m.credential, &m.signature_key))
+    );
+    check_survivors(group, &boot.id, boot.epoch + 2, [bob, charlie]);
+}
+
+fn check_survivors(group: &MlsGroup, id: &GroupId, epoch: u64, pins: [&CredentialWithKey; 2]) {
+    assert_eq!(group.group_id(), id);
+    assert_eq!(group.epoch().as_u64(), epoch);
+    assert_eq!(group.members().count(), 2);
+    for pin in pins {
         let matches = group
             .members()
             .filter(|m| is_pinned(&[pin], &m.credential, &m.signature_key))
             .count();
-        assert_eq!(matches, expected);
+        assert_eq!(matches, 1);
     }
 }
 
@@ -76,24 +95,79 @@ fn run_charlie() {
         write_frame(&mut output, &charlie.send(&mut group, answer));
     }
     assert_eq!(input.read(&mut [0]).unwrap(), 0);
+    // Bob has consumed the last response and closed his input pipe. From
+    // here only the replacement child reads this pipe, including the raw key.
+    Checkpoint::save_for_successor(
+        PathBuf::from(std::env::var_os(DIRECTORY).unwrap()),
+        charlie,
+        group,
+        &mut output,
+    )
+    .unwrap();
 }
 
-// Keep ownership of both children on the supervisor thread even if spawning
-// the second child fails, a pipe stalls or the protocol worker panics.
+// Supplied by the still-live trusted Bob after the first Charlie exited.
+// This file contains public bindings and ciphertexts only, never a Welcome,
+// wrapping key, witness, provider state or epoch authenticator.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Request {
+    id: GroupId,
+    epoch: u64,
+    bob: CredentialWithKey,
+    charlie: CredentialWithKey,
+    consumed: Vec<u8>,
+    fresh: Vec<u8>,
+}
+
+fn resume_charlie() {
+    assert!(std::env::args_os().skip(1).eq(CHARLIE_ARGS));
+    let directory = PathBuf::from(std::env::var_os(DIRECTORY).unwrap());
+    let mut file = File::open(directory.join(REQUEST)).unwrap();
+    let request: Request = read_frame(&mut file);
+    assert_eq!(file.read(&mut [0]).unwrap(), 0);
+    let mut saved = Checkpoint::from_predecessor(directory, &mut io::stdin().lock()).unwrap();
+    let pins = [&request.bob, &request.charlie];
+    let (charlie, mut group, ()) = saved
+        .restore_with(&request.id, &request.charlie, &pins)
+        .unwrap();
+    assert!(matches!(
+        saved.restore_with::<()>(&request.id, &request.charlie, &pins),
+        Err(RecoveryError::MissingWitness)
+    ));
+    check_survivors(&group, &request.id, request.epoch, pins);
+    assert_eq!(
+        charlie.open_application(&mut group, &request.consumed, &request.bob),
+        Err(Rejection::InvalidMessage)
+    );
+    let text = charlie
+        .open_application(&mut group, &request.fresh, &request.bob)
+        .unwrap();
+    assert_eq!(text, QUESTION);
+    write_frame(io::stderr().lock(), &charlie.send(&mut group, ANSWER));
+}
+
+// Keep ownership on the supervisor thread across spawn failures, stalled
+// pipes and worker panics.
 struct Guard(Child);
 
 impl Guard {
-    fn start(args: [&str; 2], role: &str) -> (Self, ChildStdin, ChildStderr) {
-        let mut guard = Self(
+    fn spawn(args: [&str; 2], role: &str, directory: &Path, input: Stdio) -> Self {
+        Self(
             Command::new(std::env::current_exe().unwrap())
                 .args(args)
                 .env(ROLE, role)
-                .stdin(Stdio::piped())
+                .env(DIRECTORY, directory)
+                .stdin(input)
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped())
                 .spawn()
                 .unwrap(),
-        );
+        )
+    }
+
+    fn start(args: [&str; 2], role: &str, directory: &Path) -> (Self, ChildStdin, ChildStderr) {
+        let mut guard = Self::spawn(args, role, directory, Stdio::piped());
         let input = guard.0.stdin.take().unwrap();
         let output = guard.0.stderr.take().unwrap();
         (guard, input, output)
@@ -126,13 +200,18 @@ impl Drop for Guard {
 #[test]
 fn independent_peers_after_creator_exit() {
     if let Some(role) = std::env::var_os(ROLE) {
+        if role == "Resume" {
+            return resume_charlie();
+        }
         assert_eq!(role, "Charlie");
         return run_charlie();
     }
 
     let deadline = Instant::now() + Duration::from_secs(30);
-    let (mut alice, mut to_alice, mut from_alice) = Guard::start(ARGS, "Alice");
-    let (mut charlie, mut to_charlie, mut from_charlie) = Guard::start(CHARLIE_ARGS, "Charlie");
+    let directory = checkpoint_directory();
+    let (mut alice, mut to_alice, mut from_alice) = Guard::start(ARGS, "Alice", directory.path());
+    let (mut charlie, mut to_charlie, mut from_charlie) =
+        Guard::start(CHARLIE_ARGS, "Charlie", directory.path());
     let (exited, gate) = mpsc::channel();
     let worker = thread::spawn(move || {
         let bob = Device::new("Bob");
@@ -152,6 +231,7 @@ fn independent_peers_after_creator_exit() {
         gate.recv().unwrap();
 
         let mut log = CommitLog::new(&group);
+        let mut consumed = Vec::new();
         for (round, (question, answer)) in ROUNDS.into_iter().enumerate() {
             if round > 0 {
                 let wire = if round == 1 {
@@ -178,13 +258,14 @@ fn independent_peers_after_creator_exit() {
                 check_after_commit(&group, &boot, &pins, round);
                 write_frame(&mut to_charlie, &selected);
             }
-            write_frame(&mut to_charlie, &bob.send(&mut group, question));
+            consumed = bob.send(&mut group, question);
+            write_frame(&mut to_charlie, &consumed);
             let reply: Vec<u8> = read_frame(&mut from_charlie);
             let received = bob.open_application(&mut group, &reply, &pin).unwrap();
             assert_eq!(received, answer);
         }
         drop(to_charlie);
-        assert_eq!(from_charlie.read(&mut [0]).unwrap(), 0);
+        (bob, group, pin, consumed, from_charlie)
     });
     alice.require_success(deadline, "Alice");
     exited.send(()).unwrap();
@@ -193,5 +274,39 @@ fn independent_peers_after_creator_exit() {
         assert!(Instant::now() < deadline, "Bob timed out");
         thread::sleep(Duration::from_millis(10));
     }
-    worker.join().unwrap();
+    let (bob, mut group, pin, consumed, recovery) = worker.join().unwrap();
+    let request = Request {
+        id: group.group_id().clone(),
+        epoch: group.epoch().as_u64(),
+        bob: bob.credential.clone(),
+        charlie: pin,
+        consumed,
+        fresh: bob.send(&mut group, QUESTION),
+    };
+    write_frame(
+        File::create_new(directory.path().join(REQUEST)).unwrap(),
+        &request,
+    );
+    let mut successor = Guard::spawn(
+        CHARLIE_ARGS,
+        "Resume",
+        directory.path(),
+        Stdio::from(recovery),
+    );
+    let mut output = successor.0.stderr.take().unwrap();
+    let reader = thread::spawn(move || {
+        let reply: Vec<u8> = read_frame(&mut output);
+        assert_eq!(output.read(&mut [0]).unwrap(), 0);
+        reply
+    });
+    successor.require_success(deadline, "restarted Charlie");
+    while !reader.is_finished() {
+        assert!(Instant::now() < deadline, "Charlie reply timed out");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let reply = reader.join().unwrap();
+    let text = bob
+        .open_application(&mut group, &reply, &request.charlie)
+        .unwrap();
+    assert_eq!(text, ANSWER);
 }
