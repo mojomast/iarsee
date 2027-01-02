@@ -31,7 +31,11 @@ impl Panel {
     /// Poll first. Only a fresh, explicit provisioner review may consume this
     /// local plan. Recheck its generation on every asynchronous completion.
     pub(super) fn staged(&self, device: Option<Fingerprint>) -> Option<(u64, &setup::Plan)> {
-        self.state.staged(device)
+        self.state.staged(device).filter(|(_, plan)| {
+            plan.participants.iter().all(|participant| {
+                iarsee_direct::fingerprint(&participant.card).ok() == Some(participant.direct_pin)
+            })
+        })
     }
 
     pub(super) fn poll(&mut self) -> bool {

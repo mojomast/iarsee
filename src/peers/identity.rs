@@ -12,7 +12,9 @@ use zeroize::Zeroizing;
 mod rooms;
 mod vault;
 
-pub(crate) use rooms::{copies, definitions, mailbox, native_store, outbox, room_layout};
+pub(crate) use rooms::{
+    copies, definitions, group_custody, mailbox, native_store, outbox, room_layout,
+};
 
 const ENTRY_LEN: usize = 64;
 type Entry = Zeroizing<[u8; ENTRY_LEN]>;

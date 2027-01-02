@@ -37,6 +37,12 @@ pub trait Custody: Witness {
     fn bound(&self, record: &Anchor, device: &Device, local: &membership::Pin) -> bool;
 }
 
+impl Custody for crate::peers::identity::group_custody::Lease {
+    fn bound(&self, record: &Anchor, device: &Device, local: &membership::Pin) -> bool {
+        Self::bound(self, record, device, local)
+    }
+}
+
 pub enum Phase {
     Stage,
     Register,

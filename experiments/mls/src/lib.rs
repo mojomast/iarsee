@@ -10,4 +10,6 @@ pub mod membership;
 #[cfg(not(target_family = "wasm"))]
 pub mod ordering;
 #[cfg(not(target_family = "wasm"))]
+pub mod provision;
+#[cfg(not(target_family = "wasm"))]
 pub mod recovery;
