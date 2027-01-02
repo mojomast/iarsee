@@ -19,14 +19,14 @@ const STORAGE: &str = "Protected mailbox unavailable. Preserve both databases an
 const USAGE: &str =
     "mailbox init DIR | health DIR | serve DIR sender|recipient (private pipes required)";
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Endpoint {
     card: String,
     pin: Pin,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Route {
     version: u8,
@@ -142,14 +142,93 @@ pub(crate) async fn run(args: &[String]) -> Result<(), &'static str> {
             .read_to_end(&mut supplied)
             .map_err(|_| INPUT)?;
     }
-    if *config_key == *queue_key || *config_key == [0; 32] || *queue_key == [0; 32] {
+    if operation == "init" {
+        return output(&Operator::provision(
+            dir,
+            &config_key,
+            &queue_key,
+            &supplied,
+        )?);
+    }
+    if !supplied.is_empty() {
         return Err(INPUT);
     }
-    let config = dir.join("config.sqlite");
-    let queue = dir.join("mailbox.sqlite");
-    if operation == "init" {
+    // The original CLI uses the manager's private directory and key pair as
+    // its binding. Embedded hosts must also supply the reviewed public route.
+    let mut operator = Operator::load(dir, &config_key, &queue_key, None)?;
+    let role = match role {
+        None => {
+            let crate::client::Health { pending, bytes } = operator.health()?;
+            return output(&format!("pending={pending} bytes={bytes}"));
+        }
+        Some("sender") => Role::Sender,
+        Some("recipient") => Role::Recipient,
+        _ => return Err(USAGE),
+    };
+    let listener = operator.listen(role).await?;
+    output(&listener.invitation())?;
+    listener.serve().await
+}
+
+/// Local operator for one protected, directed queue. Construct and run it
+/// on an isolated worker: opening and committing the stores can block.
+pub struct Operator {
+    identity: Device,
+    route: Route,
+    broker: Broker,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    Sender,
+    Recipient,
+}
+
+/// One explicit invitation. Dropping before `serve` closes the listener.
+/// Once serving has begun, cancellation cannot guarantee a request was not
+/// committed. Reconcile the exact head before taking another action.
+#[must_use]
+pub struct Listener<'a> {
+    host: Host,
+    broker: &'a mut Broker,
+    authorized: &'a Pin,
+}
+
+impl Listener<'_> {
+    pub fn invitation(&self) -> String {
+        self.host.invitation()
+    }
+
+    pub async fn serve(self) -> Result<(), &'static str> {
+        transport::serve(self.host, self.broker, self.authorized).await
+    }
+}
+
+impl Operator {
+    fn check(dir: &Path, config: &[u8; 32], queue: &[u8; 32]) -> Result<(), &'static str> {
+        if config == queue
+            || *config == [0; 32]
+            || *queue == [0; 32]
+            || !fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir())
+        {
+            return Err(INPUT);
+        }
+        Ok(())
+    }
+
+    /// First setup only, in a caller-controlled private directory. Keep the
+    /// returned service card and reviewed registration independently of disk.
+    pub fn provision(
+        dir: &Path,
+        config_key: &[u8; 32],
+        queue_key: &[u8; 32],
+        supplied: &[u8],
+    ) -> Result<String, &'static str> {
+        Self::check(dir, config_key, queue_key)?;
+        let config = dir.join("config.sqlite");
+        let queue = dir.join("mailbox.sqlite");
         let identity = Device::generate().map_err(|_| STORAGE)?;
-        let route = Route::parse(&supplied, &identity)?;
+        let route = Route::parse(supplied, &identity)?;
         // Never replace a partial initialization. Publish the public card
         // only after durable creation of both independently keyed stores.
         if config.try_exists().map_err(|_| STORAGE)? || queue.try_exists().map_err(|_| STORAGE)? {
@@ -162,7 +241,7 @@ pub(crate) async fn run(args: &[String]) -> Result<(), &'static str> {
         let mut record = Zeroizing::new(Vec::with_capacity(4 + secret.len() + supplied.len()));
         record.extend_from_slice(&(secret.len() as u32).to_be_bytes());
         record.extend_from_slice(&secret);
-        record.extend_from_slice(&supplied);
+        record.extend_from_slice(supplied);
         store.commit(0, &record).map_err(|_| STORAGE)?;
         Broker::create(
             Store::open(&queue, *queue_key).map_err(|_| STORAGE)?,
@@ -170,46 +249,90 @@ pub(crate) async fn run(args: &[String]) -> Result<(), &'static str> {
             route.recipient.pin,
             now()?,
         )?;
-        return output(&identity.card());
+        Ok(identity.card())
     }
-    if !supplied.is_empty() {
-        return Err(INPUT);
+
+    /// Verify both endpoints, both roles and the service before touching the
+    /// queue. No repair, key regeneration or network activity on restart.
+    pub fn open_existing(
+        dir: &Path,
+        config_key: &[u8; 32],
+        queue_key: &[u8; 32],
+        service_card: &str,
+        registration: &[u8],
+    ) -> Result<Self, &'static str> {
+        Self::load(
+            dir,
+            config_key,
+            queue_key,
+            Some((service_card, registration)),
+        )
     }
-    for path in [&config, &queue] {
-        if !fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
+
+    fn load(
+        dir: &Path,
+        config_key: &[u8; 32],
+        queue_key: &[u8; 32],
+        reviewed: Option<(&str, &[u8])>,
+    ) -> Result<Self, &'static str> {
+        Self::check(dir, config_key, queue_key)?;
+        let config = dir.join("config.sqlite");
+        let queue = dir.join("mailbox.sqlite");
+        for path in [&config, &queue] {
+            if !fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
+                return Err(STORAGE);
+            }
+        }
+        let store = Store::open_existing(&config, *config_key).map_err(|_| STORAGE)?;
+        let (rev, bytes) = store.read().map_err(|_| STORAGE)?.ok_or(STORAGE)?;
+        let bytes = Zeroizing::new(bytes);
+        if rev != 1 {
             return Err(STORAGE);
         }
-    }
-    let store = Store::open_existing(&config, *config_key).map_err(|_| STORAGE)?;
-    let (rev, bytes) = store.read().map_err(|_| STORAGE)?.ok_or(STORAGE)?;
-    let bytes = Zeroizing::new(bytes);
-    if rev != 1 {
-        return Err(STORAGE);
-    }
-    let (len, data) = bytes.split_first_chunk::<4>().ok_or(STORAGE)?;
-    let (key, json) = data
-        .split_at_checked(u32::from_be_bytes(*len) as usize)
-        .ok_or(STORAGE)?;
-    let identity = Device::restore(key).map_err(|_| STORAGE)?;
-    let route = Route::parse(json, &identity)?;
-    let mut broker = Broker::open(
-        Store::open_existing(&queue, *queue_key).map_err(|_| STORAGE)?,
-        route.sender.pin.clone(),
-        route.recipient.pin.clone(),
-        now()?,
-    )?;
-    let endpoint = match role {
-        None => {
-            let (pending, bytes) = broker.health(now()?)?;
-            return output(&format!("pending={pending} bytes={bytes}"));
+        let (len, data) = bytes.split_first_chunk::<4>().ok_or(STORAGE)?;
+        let (key, json) = data
+            .split_at_checked(u32::from_be_bytes(*len) as usize)
+            .ok_or(STORAGE)?;
+        let identity = Device::restore(key).map_err(|_| STORAGE)?;
+        let route = Route::parse(json, &identity)?;
+        if let Some((card, expected)) = reviewed
+            && (fingerprint(card).map_err(|_| INPUT)? != identity.fingerprint()
+                || Route::parse(expected, &identity)? != route)
+        {
+            return Err("Mailbox identity or route changed. Verify all endpoints again.");
         }
-        Some("sender") => route.sender,
-        Some("recipient") => route.recipient,
-        _ => return Err(USAGE),
-    };
-    let host = Host::bind(&identity, Ipv4Addr::LOCALHOST, &endpoint.card)
-        .await
-        .map_err(|_| "Listener unavailable.")?;
-    output(&host.invitation())?;
-    transport::serve(host, &mut broker, &endpoint.pin).await
+        let broker = Broker::open(
+            Store::open_existing(&queue, *queue_key).map_err(|_| STORAGE)?,
+            route.sender.pin.clone(),
+            route.recipient.pin.clone(),
+            now()?,
+        )?;
+        Ok(Self {
+            identity,
+            route,
+            broker,
+        })
+    }
+
+    /// Apply expiry and return queue totals. An empty queue is not a receipt.
+    pub fn health(&mut self) -> Result<crate::client::Health, &'static str> {
+        let (pending, bytes) = self.broker.health(now()?)?;
+        Ok(crate::client::Health { pending, bytes })
+    }
+
+    /// Explicit loopback start. Only one invitation can borrow this operator.
+    pub async fn listen(&mut self, role: Role) -> Result<Listener<'_>, &'static str> {
+        let endpoint = match role {
+            Role::Sender => &self.route.sender,
+            Role::Recipient => &self.route.recipient,
+        };
+        let host = Host::bind(&self.identity, Ipv4Addr::LOCALHOST, &endpoint.card)
+            .await
+            .map_err(|_| "Listener unavailable.")?;
+        Ok(Listener {
+            host,
+            broker: &mut self.broker,
+            authorized: &endpoint.pin,
+        })
+    }
 }
