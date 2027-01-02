@@ -83,7 +83,7 @@ impl Iarsee {
                 .child(
                     callout()
                         .child(self.display("Private LAN room", t.accent, 17.))
-                        .child(note("Chat with one other device on your LAN over direct, mutually authenticated TLS. Chat stays in memory unless you save a copy."))
+                        .child(note("Chat with one other device on your LAN over direct, mutually authenticated TLS. Live chat stays in memory unless you save a copy."))
                 )
                 .child(note("Start on the guest device: open Join room and send its public device card to the host. Use a trusted channel outside the room to compare fingerprints."))
                 .when(rooms.identity.busy().is_none(), |panel| panel.child(
@@ -97,7 +97,7 @@ impl Iarsee {
                         .child(tag("CURRENT DEVICE FINGERPRINT", t.accent))
                         .child(div().child(rooms.service.fingerprint()))
                         .child(note("Save stores this device key locally. Restore it manually after restarting. You can use a temporary device if storage is unavailable."))
-                        .child(note("Room identity is separate from Contacts. Save or restore it to keep one encrypted draft and one chat copy on this device. Apps stay in memory."))
+                        .child(note("Room identity is separate from Contacts. Save or restore it for encrypted draft and chat copies. Set up a protected outbox in a live chat to queue text for later. Apps stay in memory."))
                         .when(rooms.identity.busy().is_none() && rooms.identity.background_notice().is_none(), |device| device.child(
                             row()
                                 .flex_wrap()

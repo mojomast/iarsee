@@ -277,7 +277,7 @@ impl Iarsee {
         if let Target::Button(action) = target {
             use super::Action::*;
             let y = match action {
-                Outbox(op) => Some(if op.at_top() {
+                Outbox(op) => Some(if op.at_top(self.rooms.outbox.as_deref()) {
                     px(0.)
                 } else {
                     -self.dialog_scroll.max_offset().y

@@ -31,6 +31,7 @@ pub(in crate::ui) enum Op {
     Open,
     Reveal,
     QueueText,
+    RetryWrite,
     History,
     Page(usize),
     Toggle,
@@ -45,11 +46,12 @@ pub(in crate::ui) enum Op {
 }
 
 impl Op {
-    pub(super) fn at_top(self) -> bool {
+    pub(super) fn at_top(self, screen: Option<&Screen>) -> bool {
         matches!(
             self,
             Self::CopyCard | Self::Generate | Self::Page(_) | Self::QueueText
-        )
+        ) || (self == Self::History
+            && matches!(screen, Some(Screen(State::Ready(loaded))) if loaded.page.is_some()))
     }
 }
 
@@ -100,6 +102,17 @@ struct Loaded {
 
 impl Loaded {
     fn read(queue: Queue, lease: File) -> Result<Box<Self>, String> {
+        let state = Self::snapshot(&queue)?;
+        Ok(Box::new(Self {
+            queue,
+            lease,
+            state,
+            send: false,
+            page: None,
+        }))
+    }
+
+    fn snapshot(queue: &Queue) -> Result<Checkpoint, String> {
         let state = queue.checkpoint().map_err(|_| INVALID)?;
         if state.draft.is_some()
             || state
@@ -114,28 +127,7 @@ impl Loaded {
         {
             return Err(INVALID.into());
         }
-        Ok(Box::new(Self {
-            queue,
-            lease,
-            state,
-            send: false,
-            page: None,
-        }))
-    }
-
-    fn enqueue(mut self, text: Zeroizing<String>) -> Result<Reply, String> {
-        let mut attempt = [0; 16];
-        SystemRandom::new()
-            .fill(&mut attempt)
-            .map_err(|_| "Could not allocate a message ID.")?;
-        let status = self
-            .queue
-            .enqueue(self.state.next_sequence, attempt, text.as_bytes(), false)
-            .map_err(|_| UNCERTAIN)?;
-        if status != OutboundStatus::Queued {
-            return Err(UNCERTAIN.into());
-        }
-        Self::read(self.queue, self.lease).map(Reply::Loaded)
+        Ok(state)
     }
 
     fn pages(&self) -> usize {
@@ -143,10 +135,40 @@ impl Loaded {
     }
 }
 
+// Retain the exact request and the lease until an ambiguous write can be
+// checked. A retry must never allocate the next sequence or a second attempt.
+struct LocalWrite {
+    loaded: Box<Loaded>,
+    attempt: iarsee_delivery::Attempt,
+    text: Zeroizing<String>,
+}
+
+impl LocalWrite {
+    fn commit(mut self) -> Reply {
+        let loaded = &mut self.loaded;
+        let result = loaded.queue.enqueue(
+            loaded.state.next_sequence,
+            self.attempt,
+            self.text.as_bytes(),
+            false,
+        );
+        if matches!(result, Ok(OutboundStatus::Queued))
+            && let Ok(state) = Loaded::snapshot(&loaded.queue)
+        {
+            loaded.state = state;
+            loaded.send = false;
+            Reply::Loaded(self.loaded)
+        } else {
+            Reply::RetryWrite(self)
+        }
+    }
+}
+
 enum Reply {
     Created,
     Inspect(Binding),
     Loaded(Box<Loaded>),
+    RetryWrite(LocalWrite),
     Deleted,
     Exchanged(Report),
 }
@@ -185,6 +207,7 @@ enum State {
     Create(Binding, Option<String>),
     Review(Binding),
     Ready(Box<Loaded>),
+    RetryWrite(LocalWrite),
     Link(Box<Link>),
     Job(Job),
     Delete(Binding, u64),
@@ -211,6 +234,7 @@ impl Screen {
             State::Create(_, Some(_)) => vec![b(CopyCode), b(Create)],
             State::Create(_, None) => vec![b(Create)],
             State::Review(_) => vec![b(Reveal)],
+            State::RetryWrite(_) => vec![b(RetryWrite)],
             State::Ready(loaded) => {
                 let mut order = Vec::new();
                 if let Some(page) = loaded.page {
@@ -287,6 +311,10 @@ impl Rooms {
     pub(super) fn close_outbox(&mut self, window: &mut Window, cx: &mut Context<Iarsee>) {
         if let Some(screen) = self.outbox.take() {
             if let State::Job(job) = &screen.0 {
+                if !job.network {
+                    self.identity
+                        .track_cancelled_outbox(job.task.abort_handle());
+                }
                 self.status = Some(if job.network {
                     "Stopped waiting. A message may have arrived. Review the protected outbox before retrying."
                 } else {
@@ -392,10 +420,20 @@ impl Rooms {
                     store::delete(pin, binding, revision).map(|()| Reply::Deleted)
                 });
             }
+            (RetryWrite, Some(State::RetryWrite(_))) => {
+                let Some(screen) = self.outbox.take() else {
+                    return Err(INVALID.into());
+                };
+                let State::RetryWrite(write) = screen.0 else {
+                    return Err(INVALID.into());
+                };
+                self.outbox_work(move || Ok(write.commit()));
+            }
             (QueueText | Host | Join, Some(State::Ready(loaded))) => {
-                let text = Zeroizing::new(self.name.read(cx).value().trim().to_owned());
+                let text = Zeroizing::new(self.name.read(cx).value().to_string());
+                let mut attempt = [0; 16];
                 if op == QueueText {
-                    if !iarsee_room_core::printable(&text, 4096) {
+                    if text.trim().is_empty() || !iarsee_room_core::printable(&text, 4096) {
                         return Err("Queue 1–4096 UTF-8 bytes without control characters.".into());
                     }
                     if loaded.state.pending.len() >= iarsee_delivery::MAX_PENDING {
@@ -403,6 +441,9 @@ impl Rooms {
                             "Outbox full. Exchange the first message before adding another.".into(),
                         );
                     }
+                    SystemRandom::new()
+                        .fill(&mut attempt)
+                        .map_err(|_| "Could not allocate a message ID.")?;
                 } else if !text.is_empty() {
                     return Err("Queue or clear the unsaved text first.".into());
                 }
@@ -412,10 +453,15 @@ impl Rooms {
                 let State::Ready(loaded) = screen.0 else {
                     return Err(INVALID.into());
                 };
-                self.clear_setup(window, cx);
                 if op == QueueText {
-                    self.outbox_work(move || loaded.enqueue(text));
+                    let write = LocalWrite {
+                        loaded,
+                        attempt,
+                        text,
+                    };
+                    self.outbox_work(move || Ok(write.commit()));
                 } else {
+                    self.clear_setup(window, cx);
                     let Loaded {
                         queue,
                         lease,
@@ -516,8 +562,13 @@ impl Rooms {
                 "Check both fingerprints before opening your outbox.".into()
             }
             Ok(Reply::Loaded(loaded)) => {
+                self.clear_setup(window, cx);
                 self.show_outbox(State::Ready(loaded));
-                "Offline · Nothing sent".into()
+                "Offline · Opening the outbox sends nothing.".into()
+            }
+            Ok(Reply::RetryWrite(write)) => {
+                self.show_outbox(State::RetryWrite(write));
+                "Could not confirm the local save. No text was sent.".into()
             }
             Ok(Reply::Exchanged(report)) => {
                 let sent = if report.sent {

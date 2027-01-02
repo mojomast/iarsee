@@ -353,6 +353,7 @@ impl Rooms {
     }
 
     pub(super) fn hide(&mut self, window: &mut Window, cx: &mut Context<Iarsee>) {
+        let closing_outbox = self.outbox.is_some();
         self.close_outbox(window, cx);
         self.identity.discard_result();
         self.keyboard = None;
@@ -367,7 +368,9 @@ impl Rooms {
             self.apps.tab = None;
             return;
         }
+        let notice = closing_outbox.then(|| self.status.take()).flatten();
         self.discard(window, cx);
+        self.status = notice;
     }
 
     fn discard(&mut self, window: &mut Window, cx: &mut Context<Iarsee>) {
@@ -721,10 +724,10 @@ impl Iarsee {
         }
         if stage != std::mem::discriminant(&self.rooms.stage)
             || tab != self.rooms.apps.tab
+            || matches!(action, Action::Outbox(op) if op != outbox::Op::Toggle)
             || matches!(
                 action,
                 Action::ChatPage(_)
-                    | Action::Outbox(_)
                     | Action::DeleteCopy
                     | Action::Cancel
                     | Action::ReviewUnconfirmed
@@ -751,7 +754,8 @@ impl Iarsee {
             .identity
             .poll(&mut rooms.service, &mut rooms.status, current);
         let mut changed = stored;
-        if rooms.poll_outbox(visible, window, cx) {
+        let outbox_changed = rooms.poll_outbox(visible, window, cx);
+        if outbox_changed {
             self.dialog_scroll = ScrollHandle::default();
             rooms.keyboard = None;
             if visible {
@@ -833,7 +837,9 @@ impl Iarsee {
                         reason,
                         reviewing: false,
                     };
-                    rooms.status = None;
+                    if !outbox_changed {
+                        rooms.status = None;
+                    }
                     rooms.close_outbox(window, cx);
                     rooms.keyboard = None;
                     rooms.apps.reset(window, cx);

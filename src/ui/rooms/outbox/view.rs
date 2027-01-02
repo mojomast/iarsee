@@ -40,8 +40,6 @@ impl Iarsee {
                     .gap_1()
                     .p_2()
                     .bg(rgb(t.bg))
-                    .max_h(px(144.))
-                    .overflow_y_scroll()
                     .child(self.panel_note(pending_label(state, item.sequence)))
                     .child(Label::new(body_text(&item.body)).selectable(true))
             })
@@ -63,6 +61,10 @@ impl Iarsee {
                 .child(devices(binding))
                 .child(note("Verify both devices and the outbox ID. Opening shows local text without contacting the other device."))
                 .child(button("Details match · Open offline", Reveal, true)),
+            State::RetryWrite(write) => panel
+                .child(note("Retry the same save to avoid a duplicate. Closing discards this unsaved view. Check the queue before entering the text again."))
+                .child(Label::new(write.text.to_string()).selectable(true))
+                .child(button("Retry local save", RetryWrite, true)),
             State::Ready(loaded) => {
                 let state = &loaded.state;
                 if let Some(page) = loaded.page {
@@ -87,8 +89,9 @@ impl Iarsee {
                     .child(self.panel_field("New outgoing message", Some("Unqueued text is lost on close"), &rooms.name))
                     .child(button("Queue locally", QueueText, false))
                     .children(first(state))
-                    .when(!state.pending.is_empty(), |p| p.child(button(
-                        if loaded.send { "Send first message · Switch to receive only" } else { "Receive only · Include first message" }, Toggle, false)))
+                    .when(!state.pending.is_empty(), |p| p
+                        .child(note(if loaded.send { "Next exchange: send the first message and receive." } else { "Next exchange: receive only." }))
+                        .child(button(if loaded.send { "Switch to receive only" } else { "Include first message" }, Toggle, false)))
                     .child(note("Both devices must be online. One hosts and one joins. Review the address, device and outgoing text before connecting."))
                     .child(row().gap_2().flex_wrap()
                         .child(button("Host exchange", Host, true))

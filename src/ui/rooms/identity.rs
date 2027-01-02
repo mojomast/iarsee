@@ -41,6 +41,7 @@ struct Pending {
 pub(super) struct Identity {
     runtime: Handle,
     pending: Option<Pending>,
+    cancelled_outbox: Option<tokio::task::AbortHandle>,
     saved_pin: Option<[u8; 32]>,
     pub(super) recovery: Option<Recovery>,
 }
@@ -50,6 +51,7 @@ impl Identity {
         Self {
             runtime: runtime.clone(),
             pending: None,
+            cancelled_outbox: None,
             saved_pin: None,
             recovery: None,
         }
@@ -70,7 +72,16 @@ impl Identity {
         })
     }
 
+    pub(super) fn track_cancelled_outbox(&mut self, task: tokio::task::AbortHandle) {
+        self.cancelled_outbox = Some(task);
+    }
+
     pub(super) fn background_notice(&self) -> Option<&'static str> {
+        if self.cancelled_outbox.is_some() {
+            return Some(
+                "Waiting for the previous outbox operation to finish. Its result will be ignored.",
+            );
+        }
         let pending = self.pending.as_ref().filter(|p| p.discarded)?;
         Some(match pending.operation {
             Operation::Copy(..) => {
@@ -87,7 +98,7 @@ impl Identity {
 
     pub(super) fn start(&mut self, operation: Operation, service: &Service) -> Result<(), String> {
         // Stopping the wait releases setup, but the OS call still owns the only vault slot.
-        if self.pending.is_some() {
+        if self.pending.is_some() || self.cancelled_outbox.is_some() {
             return Err(
                 "Wait for the previous storage request to finish before saving or restoring."
                     .into(),
@@ -153,7 +164,7 @@ impl Identity {
             .saved_pin
             .filter(|_| self.saved(service))
             .ok_or("Save or restore this device in LAN Rooms before using protected copies.")?;
-        if self.pending.is_some() {
+        if self.pending.is_some() || self.cancelled_outbox.is_some() {
             return Err("Wait for the previous storage request to finish.".into());
         }
         let slot = request.slot();
@@ -182,6 +193,13 @@ impl Identity {
         status: &mut Option<String>,
         requesting_view_visible: bool,
     ) -> bool {
+        if let Some(task) = &self.cancelled_outbox {
+            if !task.is_finished() {
+                return false;
+            }
+            self.cancelled_outbox = None;
+            return true;
+        }
         let Some(pending) = &mut self.pending else {
             return false;
         };
@@ -251,6 +269,27 @@ mod tests {
             discarded: false,
         });
         (identity, send)
+    }
+
+    #[tokio::test]
+    async fn cancelled_outbox_holds_vault_slot_until_worker_exits() {
+        let mut identity = Identity::new(&Handle::current());
+        let mut service = Service::new(&Handle::current());
+        identity.saved_pin = service.device_pin();
+        let (finish, wait) = tokio::sync::oneshot::channel::<()>();
+        let worker = tokio::task::spawn_blocking(move || wait.blocking_recv());
+        identity.track_cancelled_outbox(worker.abort_handle());
+        assert!(identity.start(Operation::Restore, &service).is_err());
+        assert!(
+            identity
+                .copy(&service, Request::Inspect(Slot::Draft))
+                .is_err()
+        );
+        assert!(!identity.poll(&mut service, &mut None, true));
+        finish.send(()).unwrap();
+        worker.await.unwrap().unwrap();
+        assert!(identity.poll(&mut service, &mut None, false));
+        assert!(identity.background_notice().is_none());
     }
 
     #[tokio::test]
