@@ -173,6 +173,13 @@ impl Rooms {
         if op == Op::Open {
             return self.identity.load_layout(&self.service);
         }
+        if op == Op::Reset {
+            self.apps.placements = companion::Placements::default();
+            self.preferred_view = None;
+            self.layout_review = None;
+            self.status = Some("Classic and default window positions restored for this launch. Saved settings are unchanged.".into());
+            return Ok(());
+        }
         let pin = self.service.device_pin().ok_or("No current device.")?;
         let Some(review) = &mut self.layout_review else {
             return Ok(());
@@ -183,12 +190,6 @@ impl Rooms {
         }
         match op {
             Op::Select(preset) => review.candidate.preset = preset,
-            Op::Reset => {
-                self.apps.placements = companion::Placements::default();
-                self.preferred_view = None;
-                self.layout_review = None;
-                self.status = Some("Classic and default window positions restored for this launch. Saved settings are unchanged.".into());
-            }
             Op::Use => {
                 let saved = review.saved.ok_or("No saved layout.")?;
                 self.apps.placements.apply(saved)?;
@@ -206,7 +207,7 @@ impl Rooms {
                 self.identity.save_layout(&self.service, revision, value)?;
                 self.layout_review = None;
             }
-            Op::Open => unreachable!(),
+            Op::Open | Op::Reset => unreachable!(),
         }
         Ok(())
     }

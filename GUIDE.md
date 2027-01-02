@@ -188,7 +188,9 @@ discards live chat and the current draft.
    **Personal layout** again to check it.
 
 **Reset this launch only** restores Classic and default window positions
-without changing the saved layout. Check which displays are connected before
+without changing the saved layout. After applying a layout, this button is
+also available on the Rooms home screen without reading the vault again.
+Check which displays are connected before
 opening a window that could show shared content.
 
 The layout contains one preset and up to two rectangles. It excludes room

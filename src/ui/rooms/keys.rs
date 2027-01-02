@@ -210,6 +210,9 @@ impl Rooms {
             && matches!(self.stage, Stage::Home)
         {
             order.push(Target::Button(Action::Layout(personal::Op::Open)));
+            if self.preferred_view.is_some() {
+                order.push(Target::Button(Action::Layout(personal::Op::Reset)));
+            }
         }
         FocusOrder {
             targets: order,
@@ -463,6 +466,11 @@ impl Iarsee {
             (Action::Tab(tab), Stage::Chat(_)) => Some(Target::Button(Action::Tab(tab))),
             _ => self.rooms.keyboard.filter(|target| order.contains(target)),
         };
+        if matches!(target, Some(Target::Button(Action::Layout(_)))) {
+            // The opener belongs to the next rendered panel, whose height
+            // isn't available yet. Ask the scroll handle to use its new end.
+            self.dialog_scroll.scroll_to_bottom();
+        }
         self.focus_room_target(target, window, cx);
     }
 

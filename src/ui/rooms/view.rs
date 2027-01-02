@@ -158,6 +158,7 @@ impl Iarsee {
                         .when(rooms.identity.offline_review.remembered().is_some(), |p| p.child(self.outbox_review_option(outbox::Op::Forget, cx)))
                         .child(note("Review your saved starting view and read-only window positions on this device."))
                         .child(button("Personal layout", Action::Layout(personal::Op::Open), false))
+                        .when(rooms.preferred_view.is_some(), |p| p.child(button("Reset this launch only", Action::Layout(personal::Op::Reset), false)))
                 )),
             Stage::Create => panel
                 .when(!retry, |panel| panel.child(templates())
