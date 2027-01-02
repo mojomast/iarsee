@@ -1,7 +1,10 @@
 //! Local, read-only projections. The room owns the only strong reference to
 //! each window's lifetime token, including while GPUI is opening the window.
 use super::*;
+use iarsee_workspaces::{PersonalLayout, WindowRect};
 use std::cell::Cell;
+
+const INVALID_LAYOUT: &str = "Invalid companion window placement.";
 
 // A bounds event needs no host redraw. Keep only logical rectangles here.
 #[derive(Default)]
@@ -19,6 +22,60 @@ impl Placements {
 
     fn get(&self, panel: Panel) -> Option<Bounds<Pixels>> {
         self.0[panel as usize].get()
+    }
+
+    pub(super) fn snapshot(&self, preset: BundledTemplate) -> Result<PersonalLayout, &'static str> {
+        let layout = PersonalLayout {
+            preset,
+            board: self.get(Panel::Board).map(window_rect).transpose()?,
+            checklist: self.get(Panel::List).map(window_rect).transpose()?,
+        };
+        layout.valid().then_some(layout).ok_or(INVALID_LAYOUT)
+    }
+
+    // Only replace hints for future manual opens. The caller owns the preset.
+    pub(super) fn apply(&self, layout: PersonalLayout) -> Result<(), &'static str> {
+        if !layout.valid() {
+            return Err(INVALID_LAYOUT);
+        }
+        let board = layout.board.map(logical_bounds);
+        let checklist = layout.checklist.map(logical_bounds);
+        self.0[Panel::Board as usize].set(board);
+        self.0[Panel::List as usize].set(checklist);
+        Ok(())
+    }
+}
+
+fn window_rect(rect: Bounds<Pixels>) -> Result<WindowRect, &'static str> {
+    let [x, y, width, height] = [
+        rect.origin.x,
+        rect.origin.y,
+        rect.size.width,
+        rect.size.height,
+    ]
+    .map(f32::from);
+    // Check the original values before rounding or saturating float casts.
+    let position = -1_000_000.0..=1_000_000.0;
+    let dimension = 1.0..=65_535.0;
+    if !position.contains(&x)
+        || !position.contains(&y)
+        || !dimension.contains(&width)
+        || !dimension.contains(&height)
+    {
+        return Err(INVALID_LAYOUT);
+    }
+    Ok(WindowRect {
+        x: x.round() as i32,
+        y: y.round() as i32,
+        width: width.round() as u32,
+        height: height.round() as u32,
+    })
+}
+
+fn logical_bounds(rect: WindowRect) -> Bounds<Pixels> {
+    Bounds {
+        origin: point(px(rect.x as f32), px(rect.y as f32)),
+        size: size(px(rect.width as f32), px(rect.height as f32)),
     }
 }
 
@@ -42,6 +99,7 @@ fn overlap(a: Bounds<Pixels>, b: Bounds<Pixels>) -> f32 {
 fn placement<D: Eq>(
     panel: Panel,
     saved: Option<Bounds<Pixels>>,
+    other: Option<Bounds<Pixels>>,
     preferred: Option<D>,
     displays: impl IntoIterator<Item = (D, Bounds<Pixels>)>,
 ) -> Option<(D, Bounds<Pixels>)> {
@@ -60,19 +118,51 @@ fn placement<D: Eq>(
     let height = wanted.height.max(px(280.)).min(area.size.height);
     let dx = area.size.width - width;
     let dy = area.size.height - height;
+    let size = size(width, height);
+    let left = area.origin.x;
+    let top = area.origin.y;
+    let right = left + dx;
+    let bottom = top + dy;
+    let center = point(left + px(f32::from(dx) / 2.), top + px(f32::from(dy) / 2.));
     let origin = if let Some(rect) = saved.filter(|_| coverage > 0.) {
         point(
-            rect.origin.x.clamp(area.origin.x, area.origin.x + dx),
-            rect.origin.y.clamp(area.origin.y, area.origin.y + dy),
+            rect.origin.x.clamp(left, right),
+            rect.origin.y.clamp(top, bottom),
         )
+    } else if saved.is_some()
+        && let Some(peer) = other
+    {
+        // If both windows lost their display, reserve opposite sides in either
+        // open order. Stack them vertically if they only fit that way.
+        let x = if panel == Panel::Board { left } else { right };
+        let y = if panel == Panel::Board { top } else { bottom };
+        let preferred = if dx >= width {
+            point(x, center.y)
+        } else if dy >= height {
+            point(center.x, y)
+        } else {
+            point(x, y)
+        };
+        // Prefer the first candidate on ties. A moved companion may occupy it.
+        [
+            preferred,
+            center,
+            point(left, top),
+            point(right, top),
+            point(left, bottom),
+            point(right, bottom),
+        ]
+        .into_iter()
+        .min_by(|&a, &b| {
+            overlap(Bounds { origin: a, size }, peer)
+                .total_cmp(&overlap(Bounds { origin: b, size }, peer))
+        })?
+    } else if saved.is_none() && area.size.width >= px(780.) {
+        let offset = px(if panel == Panel::Board { -186. } else { 186. });
+        point(center.x + offset, center.y)
     } else {
-        let mut x = area.origin.x + px(f32::from(dx) / 2.);
-        if saved.is_none() && area.size.width >= px(780.) {
-            x += px(if panel == Panel::Board { -186. } else { 186. });
-        }
-        point(x, area.origin.y + px(f32::from(dy) / 2.))
+        center
     };
-    let size = size(width, height);
     Some((id, Bounds { origin, size }))
 }
 
@@ -103,6 +193,10 @@ pub(super) fn open(
     let placed = placement(
         panel,
         placements.get(panel),
+        placements.get(match panel {
+            Panel::Board => Panel::List,
+            Panel::List => Panel::Board,
+        }),
         preferred,
         cx.displays().into_iter().map(|d| (d.id(), d.bounds())),
     );
@@ -342,14 +436,119 @@ impl Render for Companion {
 #[cfg(test)]
 mod tests {
     use super::{
-        Bounds, EndReason, Modifiers, Panel, Pixels, Placements, Stage, WindowBounds, matches_view,
-        placement, point, px, scroll_target, size,
+        Bounds, BundledTemplate, EndReason, Modifiers, Panel, PersonalLayout, Pixels, Placements,
+        Stage, WindowBounds, WindowRect, matches_view, overlap, placement, point, px,
+        scroll_target, size,
     };
 
     fn rect(x: f32, y: f32, width: f32, height: f32) -> Bounds<Pixels> {
         Bounds {
             origin: point(px(x), px(y)),
             size: size(px(width), px(height)),
+        }
+    }
+
+    #[test]
+    fn personal_layout_rounds_logical_pixels_and_replaces_both_hints() {
+        let saved = Placements::default();
+        let preset = BundledTemplate::Friends;
+        let board = rect(-80.5, 10.49, 359.75, 430.5);
+        saved.remember(Panel::Board, true, WindowBounds::Windowed(board));
+        let snapshot = saved.snapshot(preset).unwrap();
+        assert_eq!(snapshot.preset, preset);
+        assert_eq!(
+            snapshot.board,
+            Some(WindowRect {
+                x: -81,
+                y: 10,
+                width: 360,
+                height: 431
+            })
+        );
+        assert_eq!(snapshot.checklist, None);
+        assert_eq!(saved.get(Panel::Board), Some(board));
+
+        let layout = PersonalLayout {
+            preset,
+            board: snapshot.board,
+            checklist: Some(WindowRect {
+                x: 1_000_000,
+                y: -1_000_000,
+                width: 1,
+                height: 65_535,
+            }),
+        };
+        saved.apply(layout).unwrap();
+        assert_eq!(saved.get(Panel::Board), Some(rect(-81., 10., 360., 431.)));
+        assert_eq!(
+            saved.get(Panel::List),
+            Some(rect(1_000_000., -1_000_000., 1., 65_535.))
+        );
+        assert_eq!(saved.snapshot(preset).unwrap(), layout);
+        saved.apply(snapshot).unwrap();
+        assert_eq!(saved.get(Panel::List), None);
+        saved.apply(PersonalLayout::default()).unwrap();
+        assert_eq!(saved.get(Panel::Board), None);
+    }
+
+    #[test]
+    fn snapshot_rejects_invalid_geometry_before_rounding() {
+        let saved = Placements::default();
+        for invalid in [
+            rect(f32::NAN, 0., 360., 430.),
+            rect(0., f32::INFINITY, 360., 430.),
+            rect(-1_000_000.25, 0., 360., 430.),
+            rect(0., 1_000_000.25, 360., 430.),
+            rect(0., 0., 0.75, 430.),
+            rect(0., 0., 360., 65_535.25),
+        ] {
+            saved.0[Panel::List as usize].set(Some(invalid));
+            assert!(saved.snapshot(BundledTemplate::Classic).is_err());
+        }
+    }
+
+    #[test]
+    fn invalid_layout_never_clears_or_replaces_either_hint() {
+        let saved = Placements::default();
+        let good = WindowRect {
+            x: -10,
+            y: 20,
+            width: 400,
+            height: 500,
+        };
+        let original = PersonalLayout {
+            preset: BundledTemplate::CreativeStudio,
+            board: Some(good),
+            checklist: Some(WindowRect { x: 390, ..good }),
+        };
+        saved.apply(original).unwrap();
+        for bad in [
+            WindowRect {
+                x: -1_000_001,
+                ..good
+            },
+            WindowRect {
+                y: 1_000_001,
+                ..good
+            },
+            WindowRect { width: 0, ..good },
+            WindowRect {
+                height: 65_536,
+                ..good
+            },
+        ] {
+            for (board, checklist) in [(None, Some(bad)), (Some(bad), Some(good))] {
+                assert!(
+                    saved
+                        .apply(PersonalLayout {
+                            board,
+                            checklist,
+                            ..original
+                        })
+                        .is_err()
+                );
+                assert_eq!(saved.snapshot(original.preset).unwrap(), original);
+            }
         }
     }
 
@@ -386,12 +585,12 @@ mod tests {
         ];
         let saved = rect(-320., 200., 400., 500.);
         assert_eq!(
-            placement(Panel::Board, Some(saved), Some(1), displays),
+            placement(Panel::Board, Some(saved), None, Some(1), displays),
             Some((2, rect(-400., 50., 400., 500.)))
         );
         let inside = rect(-740.5, -10., 360., 430.);
         assert_eq!(
-            placement(Panel::Board, Some(inside), Some(1), displays),
+            placement(Panel::Board, Some(inside), None, Some(1), displays),
             Some((2, inside))
         );
     }
@@ -404,12 +603,38 @@ mod tests {
             (2, rect(800., 0., 900., 700.)),
         ];
         assert_eq!(
-            placement(Panel::List, saved, Some(1), displays),
+            placement(Panel::List, saved, None, Some(1), displays),
             Some((1, rect(200., 50., 400., 500.)))
         );
         let tiny = (3, rect(10., -20., 250., 240.));
-        assert_eq!(placement(Panel::List, saved, None, [tiny]), Some(tiny));
-        assert_eq!(placement(Panel::List, saved, Some(1), []), None);
+        assert_eq!(
+            placement(Panel::List, saved, None, None, [tiny]),
+            Some(tiny)
+        );
+        assert_eq!(placement(Panel::List, saved, None, Some(1), []), None);
+    }
+
+    #[test]
+    fn equal_windows_from_a_missing_monitor_separate_in_either_open_order() {
+        let missing = Some(rect(-1600., 0., 400., 500.));
+        for area in [rect(0., 0., 800., 600.), rect(10., -50., 600., 1000.)] {
+            let place = |panel, other| {
+                placement(panel, missing, other, Some(1), [(1, area)])
+                    .unwrap()
+                    .1
+            };
+            for (first, second) in [(Panel::Board, Panel::List), (Panel::List, Panel::Board)] {
+                let a = place(first, missing);
+                let b = place(second, Some(a));
+                assert_eq!(b, place(second, missing));
+                assert_eq!(overlap(a, b), 0.);
+                for window in [a, b] {
+                    assert_eq!(overlap(window, area), 400. * 500.);
+                }
+                // Even if the other window was moved into our preferred spot.
+                assert_eq!(overlap(a, place(first, Some(a))), 0.);
+            }
+        }
     }
 
     #[test]
