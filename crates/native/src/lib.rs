@@ -92,7 +92,7 @@ pub struct SessionBinding {
 
 struct Session {
     task: JoinHandle<()>,
-    events: mpsc::Receiver<Event>,
+    events: mpsc::Receiver<(Event, Completion)>,
     writing: watch::Receiver<Option<u64>>,
     commands: mpsc::Sender<Command>,
     controls: mpsc::Sender<Command>,
@@ -103,7 +103,7 @@ struct Session {
     checklist: apps::ChecklistSlots,
     displayed: [Option<[u8; 16]>; 2],
     studio: Option<([u8; 16], studio::Phase)>,
-    studio_deciding: bool,
+    studio_pending: u8,
     checkpoint: Arc<OnceLock<studio::Recovery>>,
     retired: Option<[u8; 16]>,
     next: u64,
@@ -285,6 +285,7 @@ impl Service {
         };
         let checklist = apps::ChecklistSlots::new(matches!(start, Start::Create(..)));
         let (tx, events) = mpsc::channel(128);
+        let tx = Events(tx);
         let gate = Gate::default();
         let worker_gate = gate.clone();
         let checkpoint = Arc::new(OnceLock::new());
@@ -300,7 +301,7 @@ impl Service {
         let worker_binding = binding.clone();
         let task = self.runtime.spawn(async move {
             if let Err(reason) = connect(setup, rx, &tx, worker_gate, &worker_binding).await {
-                let _ = tx.send(Event::Ended(reason)).await;
+                let _ = tx.0.send((Event::Ended(reason), Completion::None)).await;
             }
         });
         self.session = Some(Session {
@@ -317,7 +318,7 @@ impl Service {
             checklist,
             displayed: [None; 2],
             studio: None,
-            studio_deciding: false,
+            studio_pending: 0,
             retired: None,
             next: 1,
             connected: false,
@@ -343,6 +344,10 @@ impl Service {
             .map_err(|_| BUSY.into())
     }
 
+    pub fn studio_pending(&self) -> bool {
+        self.session.as_ref().is_some_and(|s| s.studio_pending != 0)
+    }
+
     /// A decision is valid only for the displayed offer in this session.
     /// Stop overtakes queued edits; an in-flight write cannot be withdrawn.
     pub fn studio(
@@ -359,7 +364,7 @@ impl Service {
             request,
             Request::Share(_) | Request::Approve | Request::Sync
         );
-        if decision && s.studio_deciding {
+        if decision && s.studio_pending != 0 {
             return Err(BUSY.into());
         }
         match (&request, s.studio) {
@@ -374,6 +379,7 @@ impl Service {
                 let permit = s.controls.try_reserve().map_err(|_| BUSY)?;
                 s.retired = Some(id);
                 s.studio = None;
+                s.studio_pending += 1;
                 permit.send(Command::Studio(expected, Box::new(request)));
                 return Ok(());
             }
@@ -382,7 +388,7 @@ impl Service {
         s.commands
             .try_send(Command::Studio(expected, Box::new(request)))
             .map_err(|_| BUSY)?;
-        s.studio_deciding |= decision;
+        s.studio_pending += u8::from(decision);
         Ok(())
     }
 
@@ -421,7 +427,12 @@ impl Service {
     pub fn poll(&mut self) -> Option<Event> {
         let s = self.session.as_mut()?;
         let mut event = match s.events.try_recv() {
-            Ok(event) => event,
+            Ok((event, completion)) => {
+                if matches!(completion, Completion::Decision) {
+                    s.studio_pending -= 1;
+                }
+                event
+            }
             Err(mpsc::error::TryRecvError::Empty) => return None,
             Err(mpsc::error::TryRecvError::Disconnected) => Event::Ended(EndReason::Interrupted),
         };
@@ -433,13 +444,8 @@ impl Service {
                 {
                     *next = None;
                 }
-                let displayed = next.as_ref().map(|state| (state.instance, state.phase));
-                if displayed != s.studio || displayed.is_none() {
-                    s.studio_deciding = false;
-                }
-                s.studio = displayed;
+                s.studio = next.as_ref().map(|state| (state.instance, state.phase));
             }
-            Event::StudioError(_) => s.studio_deciding = false,
             Event::Apps(ref mut snapshot) => {
                 snapshot.reconcile(&s.gate, &mut s.requested);
                 s.checklist.observe(snapshot);
@@ -492,7 +498,20 @@ impl Commands {
         }
     }
 }
-type Events = mpsc::Sender<Event>;
+// Keep local completion and its visible result in the same queue slot.
+// A peer snapshot or a stale edit error must never release a decision.
+enum Completion {
+    None,
+    Decision,
+}
+
+struct Events(mpsc::Sender<(Event, Completion)>);
+
+impl Events {
+    fn try_send(&self, event: Event) -> Result<(), ()> {
+        self.0.try_send((event, Completion::None)).map_err(|_| ())
+    }
+}
 async fn connect(
     setup: Setup,
     commands: Commands,
@@ -706,7 +725,7 @@ async fn run(
         let data = loop {
             tokio::select! {
                 biased;
-                _=events.closed()=>{
+                _=events.0.closed()=>{
                     if let Ok((_,bytes))=room.local(Action::Leave) {
                         write(&mut writer,&bytes).await?;
                         // Keep the socket alive while the peer consumes Leave.
@@ -731,14 +750,19 @@ async fn run(
                             write(&mut writer, &bytes).await?;
                         }
                         Some(Command::Studio(expected, request))=>{
-                            match apps.studio.local(*request, expected) {
+                            let completion = match &*request {
+                                studio::Request::Edit(_) => Completion::None,
+                                _ => Completion::Decision,
+                            };
+                            let result = match apps.studio.local(*request, expected) {
                                 Ok(op) => {
                                     let (_,bytes)=room.application(op).map_err(|_|Limit)?;
                                     write(&mut writer,&bytes).await?;
-                                    publish_studio(&apps.studio, events)?;
+                                    Event::Studio(apps.studio.snapshot().map(Box::new))
                                 }
-                                Err(error) => events.try_send(Event::StudioError(error)).map_err(|_|Limit)?,
-                            }
+                                Err(error) => Event::StudioError(error),
+                            };
+                            events.0.try_send((result, completion)).map_err(|_|Limit)?;
                         }
                         Some(cmd)=>{
                             if let Some(op)=apps.local(cmd).map_err(|_|Protocol)? {

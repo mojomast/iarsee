@@ -112,6 +112,13 @@ reconnecting if you want to keep it. After a deliberate Leave or a restart,
 create a new room instead. If either device hit a session limit or lacks
 the reconnect controls, both people must pair afresh.
 
+If the connection drops during setup and only one device reached the new
+chat, the devices can disagree on which chat was interrupted. Save any
+remaining text you need and pair afresh. The client will not fall back to
+an older room. For a matching interrupted Studio project, both people
+must [renew sharing and sync their edits](docs/app-studio.md#run-a-project-together)
+before using the controls again.
+
 ### Queue text for delivery after restart
 
 **Protected outbox** is a separate, optional exchange between two saved
