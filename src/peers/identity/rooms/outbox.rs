@@ -251,7 +251,7 @@ mod tests {
     };
     pub(super) const TEXT: &[u8] = b"private message queued before restart";
 
-    fn slot<'a>(vault: &'a FakeVault, profile: &'a Profile) -> Slot<'a> {
+    fn slot<'a>(vault: &'a dyn Vault, profile: &'a Profile) -> Slot<'a> {
         Slot {
             vault,
             profile,
@@ -324,31 +324,38 @@ mod tests {
         assert!(*device_key == *vault.load(&device).unwrap());
     }
 
-    #[test]
-    fn denied_key_removal_releases_lease_and_keeps_reviewed_checkpoint() {
-        struct DenyRemoval(FakeVault);
-        impl Vault for DenyRemoval {
-            fn save_new(&self, p: &Profile, key: &Entry) -> Result<(), IdentityError> {
-                self.0.save_new(p, key)
-            }
+    struct FailingRemoval<'a> {
+        vault: &'a FakeVault,
+        remove_first: bool,
+    }
 
-            fn load(&self, p: &Profile) -> Result<Entry, IdentityError> {
-                self.0.load(p)
-            }
-
-            fn forget(&self, _: &Profile) -> Result<(), IdentityError> {
-                Err(IdentityError::Vault)
-            }
+    impl Vault for FailingRemoval<'_> {
+        fn save_new(&self, p: &Profile, key: &Entry) -> Result<(), IdentityError> {
+            self.vault.save_new(p, key)
         }
 
+        fn load(&self, p: &Profile) -> Result<Entry, IdentityError> {
+            self.vault.load(p)
+        }
+
+        fn forget(&self, p: &Profile) -> Result<(), IdentityError> {
+            if self.remove_first {
+                self.vault.forget(p)?;
+            }
+            Err(IdentityError::Vault)
+        }
+    }
+
+    #[test]
+    fn denied_key_removal_releases_lease_and_keeps_reviewed_checkpoint() {
         let dir = TestDirectory::new();
         let p = profile(&dir.profile().directory).unwrap();
-        let vault = DenyRemoval(FakeVault::default());
-        let first = Slot {
+        let vault = FakeVault::default();
+        let denied = FailingRemoval {
             vault: &vault,
-            profile: &p,
-            local: SESSION.local_pin,
+            remove_first: false,
         };
+        let first = slot(&denied, &p);
         let (mut delivery, lease) = first.open(SESSION, true).unwrap();
         delivery.enqueue(1, [7; 16], TEXT, false).unwrap();
         let revision = delivery.checkpoint().unwrap().revision;
@@ -357,13 +364,106 @@ mod tests {
         assert_eq!(first.delete(SESSION, revision).unwrap_err(), UNAVAILABLE);
         assert!(*vault.load(&p).unwrap() == *key);
 
-        let next = slot(&vault.0, &p);
+        let next = slot(&vault, &p);
         let (delivery, lease) = next.open(SESSION, false).unwrap();
         let restored = delivery.checkpoint().unwrap();
         assert_eq!(restored.revision, revision);
         assert!(restored.pending[0].body.as_bytes() == TEXT);
         drop((delivery, lease));
         next.delete(SESSION, revision).unwrap();
+    }
+
+    #[test]
+    fn ambiguous_key_removal_blocks_reuse_and_preserves_ciphertext_and_other_slots() {
+        use iarsee_delivery::transcript::{self, Line, Source};
+
+        let dir = TestDirectory::new();
+        let device = dir.profile();
+        let vault = FakeVault::default();
+        open_store(&vault, &device, true)
+            .unwrap()
+            .commit(0, b"saved device")
+            .unwrap();
+
+        // Seed the independent copy formats directly, without resolving the app profile.
+        let create_copy = |name: &str, service: &'static str, tag: &[u8; 32]| {
+            let mut p = Profile::open(&device.directory).unwrap();
+            p.service = service;
+            p.account.push_str(&format!(".native-{name}"));
+            let path = p.directory.join(format!("native-{name}.sqlite3"));
+            let entry = tagged_entry(tag).unwrap();
+            vault.save_new(&p, &entry).unwrap();
+            let store = open_with_key(&path, &entry).unwrap();
+            (store, p, path)
+        };
+        let (draft, draft_profile, draft_path) = create_copy(
+            "draft",
+            "com.mojomast.iarsee.native-draft.v1",
+            b"iarsee-native-draft-store-key-v1",
+        );
+        drop(Delivery::create_with_draft(draft, SESSION, b"saved draft").unwrap());
+        let (chat, chat_profile, chat_path) = create_copy(
+            "chat",
+            "com.mojomast.iarsee.native-chat.v1",
+            b"iarsee-native-chat-store-key-v01",
+        );
+        let lines = [Line {
+            source: Source::Peer,
+            text: Zeroizing::new("saved chat".into()),
+        }];
+        transcript::create(chat, SESSION, &lines).unwrap();
+
+        let p = profile(&device.directory).unwrap();
+        let first = slot(&vault, &p);
+        let (mut delivery, lease) = first.open(SESSION, true).unwrap();
+        delivery.enqueue(1, [7; 16], TEXT, false).unwrap();
+        let revision = delivery.checkpoint().unwrap().revision;
+        drop((delivery, lease));
+        let path = p.directory.join(FILE);
+        let ciphertext = fs::read(&path).unwrap();
+        assert!(vault.load(&p).is_ok());
+        let check_retained = || {
+            assert!(matches!(vault.load(&p), Err(IdentityError::Missing)));
+            assert!(fs::read(&path).unwrap() == ciphertext);
+            assert_eq!(file_len(&p.directory.join(MARKER)).unwrap(), Some(0));
+            assert_eq!(file_len(&p.directory.join(TEMP)).unwrap(), None);
+            assert!(!has_sidecars(&p.directory, FILE).unwrap());
+            assert!(!has_sidecars(&p.directory, TEMP).unwrap());
+        };
+        let ambiguous = FailingRemoval {
+            vault: &vault,
+            remove_first: true,
+        };
+        let result = slot(&ambiguous, &p).delete(SESSION, revision);
+        assert_eq!(result.unwrap_err(), UNAVAILABLE);
+        check_retained();
+
+        // The vault is healthy again. A missing key cannot authorize cleanup or setup.
+        let reopened = profile(&device.directory).unwrap();
+        let next = slot(&vault, &reopened);
+        assert_eq!(next.inspect().unwrap_err(), INVALID);
+        assert_eq!(next.open(SESSION, false).err().as_deref(), Some(INVALID));
+        assert_eq!(next.delete(SESSION, revision).unwrap_err(), INVALID);
+        let replacement = Binding {
+            room: [9; 32],
+            ..SESSION
+        };
+        for binding in [SESSION, replacement] {
+            assert_eq!(next.open(binding, true).err().as_deref(), Some(OCCUPIED));
+        }
+        check_retained();
+
+        let identity = open_store(&vault, &device, false).unwrap();
+        assert_eq!(
+            identity.read().unwrap(),
+            Some((1, b"saved device".to_vec()))
+        );
+        let read_copy =
+            |p: &Profile, path: &Path| open_published(path, &vault.load(p).unwrap()).unwrap();
+        let draft = Delivery::open(read_copy(&draft_profile, &draft_path), SESSION, false).unwrap();
+        assert!(draft.checkpoint().unwrap().draft.unwrap().as_bytes() == b"saved draft");
+        let chat = read_copy(&chat_profile, &chat_path);
+        assert!(transcript::read(chat, SESSION).unwrap() == lines);
     }
 
     #[test]
