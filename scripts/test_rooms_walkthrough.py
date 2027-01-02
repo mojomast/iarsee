@@ -1,5 +1,6 @@
 """Pure fixtures only: no GPUI process, window access, OCR or capture."""
 import os
+import sys
 from pathlib import Path
 import unittest
 from unittest.mock import Mock, patch
@@ -7,6 +8,7 @@ from unittest.mock import Mock, patch
 if __package__:
     from . import rooms_walkthrough as walk
 else:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
     import rooms_walkthrough as walk
 
 
@@ -24,6 +26,17 @@ def summary(name):
             + row("description none", 230) + row("no later invitations", 260)
             + row("workspace", 290) + row("device", 370)
             + row("group name next workspace", 460))
+
+
+class NavigationTests(unittest.TestCase):
+    def test_magnified_row_requires_both_labels(self):
+        image = Mock(size=(1484, 925))
+        home = row("private lan room", 262) + row("group _ _", 489, 431)
+        strip = [("group", 151, 76), ("rooms", 284, 75), ("mailbox", 544, 71)]
+        with patch.object(walk, "recognize", side_effect=[home, strip, home, strip[:2]]):
+            self.assertEqual(walk.home_button(image, None, "mailbox"), (562, 487))
+            with self.assertRaises(walk.Blocked):
+                walk.home_button(image, None, "group")
 
 
 class DraftTests(unittest.TestCase):

@@ -117,6 +117,24 @@ def require(words, phrases):
         raise Blocked("unexpected-panel")
 
 
+def home_button(image, profile, panel):
+    words = recognize(image, profile)
+    require(words, ("private lan room",))
+    anchors = [(x, y) for label, x, y in words if label == "group"]
+    if len(anchors) != 1:
+        raise Blocked("ambiguous-control")
+    x, y = anchors[0]
+    # Small pixel lettering needs more magnification than the full frame.
+    left, top = x - 50, y - 25
+    strip = image.crop((left, top, left + 249, top + 51)).resize((747, 153))
+    labels = [(label, left + u // 3, top + v // 3)
+              for label, u, v in recognize(strip, profile)]
+    target = button([w for w in words if abs(w[2] - y) > 25] + labels, image.size, panel)
+    if abs(target[1] - y) > 6:
+        raise Blocked("unexpected-layout")
+    return target
+
+
 def button(words, size, panel):
     require(words, ("private lan room", "group rooms"))
     points = []
@@ -287,7 +305,7 @@ def navigate(process, desktop, panel, profile, evidence, steps):
         if stage != panel:
             steps[stage]["crop"] = "above-workspace"
 
-    clicked_ms = click(home, button(recognize(home, profile), home.size, panel))
+    clicked_ms = click(home, home_button(home, profile, panel))
     image, words, captured = observe()
     require(words, PANELS[panel])
     retain(panel, image, "saved-device-required" if panel == "mailbox" else "host-unavailable",
