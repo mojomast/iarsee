@@ -175,6 +175,18 @@ remembered open fails. This option never connects or approves a send.
    item; typing it again creates a separate message. If the histories disagree,
    stop retrying. Compare saved messages and receipt counts with your peer.
 
+**Optional manual host retries.** After **Include first message**, choose
+**Review manual host retries…** and check the text, both devices and your
+address. **Allow retries · Prepare without connecting** starts a ten-minute
+window for this message only. Each preparation counts toward six attempts.
+Confirm each connection separately and share its fresh invitation privately.
+The guest can leave their outbox in receive-only mode.
+
+After an eligible interruption, **Prepare another attempt** becomes available
+following a short delay. Waiting never opens a listener. A peer acknowledgement
+stops retries even when saving the local receipt is uncertain. Closing the
+panel cancels permission; it cannot recall text already sent.
+
 Up to 64 outgoing messages of 4,096 UTF-8 bytes each can wait locally.
 Text leaves the queue when the sender saves the matching receipt. If saving
 fails, the original item may still be pending. Only the last 64 incoming messages are
