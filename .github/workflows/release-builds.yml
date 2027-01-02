@@ -58,11 +58,11 @@ jobs:
           $exitCode = $LASTEXITCODE
           $lines = @($result | ForEach-Object { "$_".Trim() })
           $successes = @($lines -match '^test result: ok\. 1 passed;').Count
-          $markers = @($lines -ceq 'IARSEE_OUTBOX_PROBE_COMPLETE_V2').Count
+          $markers = @($lines -ceq 'IARSEE_OUTBOX_PROBE_COMPLETE_V3').Count
           if ($exitCode -ne 0 -or $successes -ne 1 -or $markers -ne 1) {
             throw "Native vault probe incomplete: exit=$exitCode, passing summaries=$successes, cleanup markers=$markers."
           }
-          "Windows Credential Manager on ${env:GITHUB_SHA}: one parent test passed; checked contention, restart, independent copies, layout save and clear, and cleanup." >> $env:GITHUB_STEP_SUMMARY
+          "Windows Credential Manager on ${env:GITHUB_SHA}: one parent test passed; checked contention, restart, independent copies, layout and creator definitions, reviewed clears and six-credential cleanup." >> $env:GITHUB_STEP_SUMMARY
       - name: Build and collect notices
         run: |
           $PSNativeCommandUseErrorActionPreference = $true

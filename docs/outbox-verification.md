@@ -42,7 +42,7 @@ and synthetic keys. Physical network loss and power failure remain untested.
 ## Optional native vault probe
 
 **Use a disposable OS login or VM with an empty vault.** This test writes
-four persistent credentials for that login. Run it only with the operator's
+six persistent credentials for that login. Run it only with the operator's
 permission, in an interactive session with a private local temporary directory
 and file locking. Keep the vault available through cleanup. Use Rust 1.100.1+
 and the [desktop build prerequisites](../README.md) with locked dependencies
@@ -85,17 +85,18 @@ macOS or Linux:
 IARSEE_TEST_OUTBOX_VAULT=disposable cargo test --locked --offline --bin iarsee -- --ignored --exact peers::identity::rooms::outbox::native_vault::disposable_outbox --nocapture
 ```
 
-Require **one passed test** and `IARSEE_OUTBOX_PROBE_COMPLETE_V2`.
+Require **one passed test** and `IARSEE_OUTBOX_PROBE_COMPLETE_V3`.
 Zero selected tests provide no evidence. Record
 the commit, OS, backend and result. Keep the printed target identifiers local
 until cleanup is confirmed.
 
 ## What a pass establishes
 
-- A fresh temporary profile with a random 128-bit suffix starts with four
+- A fresh temporary profile with a random 128-bit suffix starts with six
   absent test targets. The probe uses independent keys for a queued message,
-  a draft, a transcript and a personal layout. It checks the profile files
-  for the synthetic text, layout record and raw keys.
+  a draft, a transcript, a personal layout, a local Studio draft and a
+  workspace definition. It scans the profile files for synthetic text,
+  definition bytes, the layout record, the owner pin and raw keys.
 - A second process cannot inspect or open the outbox while the parent holds
   its lease. Deletion also fails. After release, wrong peer, duplicate creation
   and stale deletion attempts leave the checkpoint recoverable. A changed
@@ -107,7 +108,11 @@ until cleanup is confirmed.
 - The Friends starting view and negative board position survive a stale
   clear attempt, restart and outbox deletion. A reviewed clear advances the
   layout revision to two. A child confirms the empty record and both copies.
-  A final process checks that all four credentials are absent. The parent
+- Separate Studio and workspace stores reject a different owner and
+  mismatched reviewed contents at the same revision. Fresh processes read
+  the expected definitions before and after outbox deletion, then confirm
+  the empty records after reviewed clears.
+- A final process checks that all six credentials are absent. The parent
   verifies directory removal before reporting success.
 
 The probe uses the outbox storage code and the encrypted draft and transcript
@@ -118,7 +123,8 @@ For those manual checks see [LAN room recovery](../DEVELOPMENT.md#lan-room-recov
 ## Cleanup and interruptions
 
 The service is `com.mojomast.iarsee.test.outbox.v1`; accounts are hashes of
-the temporary directory with `.probe-outbox`, `.probe-draft`, `.probe-chat` or `.probe-layout`
+the temporary directory with `.probe-outbox`, `.probe-draft`, `.probe-chat`,
+`.probe-layout`, `.probe-studio` or `.probe-workspace`
 appended. Windows displays `service/account`. The Linux item label is
 `iarsee disposable outbox test`. An occupied or inaccessible target stops
 setup. Cleanup checks the exact attempted value before deletion, verifies
@@ -126,7 +132,7 @@ absence on success and retries outstanding entries on error or panic unwind.
 Failure paths attempt temporary directory removal on a best-effort basis.
 
 Forced termination, a locked vault or denied access can leave entries behind.
-Check the four printed targets in the disposable login's credential manager.
+Check the printed targets in the disposable login's credential manager.
 Remove only confirmed leftovers from this run; never bulk-delete by label
 or service. Deleting files alone leaves credentials intact. If ownership is
 uncertain, discard the disposable login or VM with its vault.
