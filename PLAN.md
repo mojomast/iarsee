@@ -95,14 +95,16 @@ The legacy trusted-host rooms cannot pass the creator-offline test.
   separate protected outbox after restart. Both devices must be reachable.
   Personal room layouts now save a starting view and two window rectangles
   under a separate key. Verify restart on each platform and changes of
-  display before relying on placement. Validate a portable template with
-  two clean profiles. Require a separate choice for each app.
+  display before relying on placement. Fresh Create and Join can review
+  one of four bundled templates for this setup. Validate the handoff on
+  two physical machines and confirm each app needs separate approval.
 - **0.3–0.5:** extend protected recovery to app state, introduce
   versioned resources and revocable transfers. Bring the isolated sprite
   handoff and SDK poll into reviewed room apps. Add personal notes,
   dashboards and tasks. Separate saved edits from transient presence.
 - **0.6:** integrate the offline Studio editor, event simulator and SDK
-  starter with Script Studio. Review source and licenses before remixing;
+  starter with Script Studio. The offline CLI can compare two validated
+  projects. Review source and licenses before remixing;
   preserve lineage and issue new identities. Extend signed packages with
   inspect, disable, update, rollback, export, deletion and uninstall.
   Keep receipt, installation, trust, grants and execution distinct.

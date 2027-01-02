@@ -258,17 +258,23 @@ already delivered. Dropping a handle alone does not revoke its snapshots.
 
 ## Build and try the channel poll
 
-From the project root on Windows:
+From the root of a fresh Independence source checkout on Windows, install
+the [desktop prerequisites](../DEVELOPMENT.md#run-checks). The following
+builds the host and poll. Add `--offline` to both Cargo commands if their
+locked dependencies are cached.
 
 ```powershell
-cargo build --offline --locked --release --manifest-path sdk/Cargo.toml --example poll --target-dir target/sdk
-New-Item -ItemType Directory -Force plugins/poll
+cargo build --locked --bin iarsee --target-dir target
+cargo build --locked --release --manifest-path sdk/Cargo.toml --example poll --target-dir target/sdk
+New-Item -ItemType Directory plugins/poll -ErrorAction Stop
 ```
 
 1. Copy `target/sdk/release/examples/poll.exe` to `plugins/poll/poll.exe` and
    copy `sdk/poll.toml` to `plugins/poll/plugin.toml`.
-2. Launch `iarsee.exe --isolated-app "<absolute path of poll.exe>"`, using the
-   absolute path to the installed executable.
+2. From the same checkout, run
+   `& .\target\debug\iarsee.exe --isolated-app (Resolve-Path .\plugins\poll\poll.exe).Path`.
+   This selects the installed copy for this launch. Only authorize a build
+   you trust.
 3. Select a channel and run `/demos poll`. Review which channel it can read
    and click **Run isolated**. Escape hides the panel; the channel grant
    remains active. Disable the poll in `/plugin` to revoke its access.

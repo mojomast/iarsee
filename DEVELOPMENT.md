@@ -74,8 +74,12 @@ when changing either path.
 
 ### LAN room recovery checks
 
-Run `python -B scripts/check_independence.py --offline --target-dir crates/native/target`
-for the eleven standalone manifests after populating the Cargo cache. The
+On a connected build machine, run `python -B scripts/check_independence.py`
+once to resolve and check all eleven locked standalone manifests. Fetching
+only the desktop and SDK dependencies misses the isolated experiments.
+Repeat with `python -B scripts/check_independence.py --offline` before
+testing without internet. Keep the default `target/independence-check`
+local to this checkout. Avoid sharing build outputs between worktrees. The
 two real-time native timeout checks run separately with
 `cargo test --offline --locked -j1 --manifest-path crates/native/Cargo.toml --test rooms -- --ignored --nocapture`.
 Allow at least 25 seconds. The desktop tests use an injected vault. The operator-assisted Windows
@@ -123,8 +127,17 @@ and record the platform, build hash and outcome without credentials or chat text
    Restart offline. Check that restore alone leaves Classic selected and
    opens no app windows. Apply the layout and verify placement after fresh
    approvals and manual opening. Clear it, reopen it and confirm the saved
-   device and copies still work. Dispose of the test accounts and profiles
-   together with their credentials.
+   device and copies still work.
+9. Before exchanging cards in another fresh setup, [share a Creative Studio
+   template](GUIDE.md#share-a-starting-view) between two clean profiles.
+   Review it, change the clipboard to another template and apply the original
+   review. Check that the original view is selected and the saved layout
+   is unchanged. Repeat with **Keep current view** and verify typed fields
+   survive. Reject extra personal fields without displaying the input.
+   Complete pairing and confirm both apps still need fresh approvals.
+
+Use synthetic data and disposable clipboards with history and sync disabled.
+Dispose of the test accounts and profiles together with their credentials.
 
 ### Extension boundaries
 
@@ -151,8 +164,9 @@ stops all apps and requires fresh review. `/plugin reload` triggers it manually.
 
 ## Run checks
 
-From a source checkout on Windows with Rust MSVC, the C++ Build Tools,
-Windows SDK, CMake and NASM installed:
+From an Independence source checkout on Windows with Rust MSVC 1.100.1+
+(Beacon minimum), rustfmt, Clippy, C++ Build Tools, Windows SDK, CMake
+and NASM installed:
 
 ```powershell
 cargo fmt --check
@@ -181,7 +195,8 @@ separately. Local relay tests leave Internet connectivity unverified.
 
 For the published packages and verification instructions, see the
 [Ritz release](https://github.com/mojomast/iarsee/releases/tag/v0.1.4).
-Build from `v0.1.4` to match that source. The steps below cover Windows;
+To reproduce Ritz, use the instructions at that tag. The steps below
+build **0.2.0 Independence** from `integration/independence` on Windows;
 see [Linux](LINUX.md) and [macOS](MACOS.md) for their packaging commands.
 
 Use a clean checkout. The full package additionally needs Python 3.11+,
