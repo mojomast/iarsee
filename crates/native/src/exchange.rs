@@ -633,6 +633,167 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn abrupt_exit_after_receive_before_ack_retries_exactly_once() {
+        use std::{
+            io,
+            path::Path,
+            pin::Pin,
+            process::{Command, exit},
+            task::{Context, Poll},
+        };
+        const CHILD: &str = "IARSEE_TEST_RECEIVE_EXIT";
+        const TEST: &str =
+            "exchange::tests::abrupt_exit_after_receive_before_ack_retries_exactly_once";
+        const EXIT: i32 = 73;
+
+        // Fail at the receiver's very first write after durable acceptance.
+        // The sender must never see even the length prefix of that ACK.
+        struct ExitBeforeAck(
+            tokio::io::WriteHalf<DuplexStream>,
+            Option<watch::Receiver<Progress>>,
+        );
+        impl AsyncWrite for ExitBeforeAck {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                bytes: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                if self
+                    .1
+                    .as_ref()
+                    .is_some_and(|rx| rx.borrow().incoming == Some(InboundStatus::Accepted))
+                {
+                    exit(EXIT);
+                }
+                Pin::new(&mut self.0).poll_write(cx, bytes)
+            }
+            fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.0).poll_flush(cx)
+            }
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.0).poll_shutdown(cx)
+            }
+        }
+
+        fn stores(root: &Path, create: bool) -> [Leased; 2] {
+            let peer = Binding {
+                local_pin: BINDING.peer_pin,
+                peer_pin: BINDING.local_pin,
+                ..BINDING
+            };
+            [("a", BINDING, [4; 32]), ("b", peer, [7; 32])].map(|(name, binding, key)| {
+                let lease = File::options()
+                    .read(true)
+                    .write(true)
+                    .create_new(create)
+                    .open(root.join(format!("{name}.lock")))
+                    .unwrap();
+                lease.try_lock().unwrap();
+                let path = root.join(format!("{name}.sqlite"));
+                let db = if create {
+                    Store::open(&path, key)
+                } else {
+                    Store::open_existing(&path, key)
+                }
+                .unwrap();
+                Leased {
+                    delivery: Delivery::open(db, binding, create).unwrap(),
+                    _lease: lease,
+                }
+            })
+        }
+
+        let child = std::env::var_os(CHILD);
+        let directory;
+        let root = if let Some(ref path) = child {
+            assert!(std::env::args_os().skip(1).eq(["--exact", TEST]));
+            Path::new(path)
+        } else {
+            directory = tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+            let root = directory.path();
+            {
+                let [mut a, _b] = stores(root, true);
+                a.delivery.enqueue(1, [5; 16], b"first", false).unwrap();
+                a.delivery.enqueue(2, [6; 16], b"later", false).unwrap();
+            }
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST])
+                .env(CHILD, root)
+                .status()
+                .unwrap();
+            assert_eq!(status.code(), Some(EXIT));
+            root
+        };
+
+        let [a, b] = stores(root, false);
+        let sender = a.delivery.checkpoint().unwrap();
+        let receiver = b.delivery.checkpoint().unwrap();
+        if child.is_none() {
+            assert_eq!(
+                (sender.submitted_through, sender.acknowledged_through),
+                (1, 0)
+            );
+            assert_eq!(sender.pending.len(), 2);
+            for (item, (seq, attempt, body)) in sender
+                .pending
+                .iter()
+                .zip([(1, [5; 16], b"first"), (2, [6; 16], b"later")])
+            {
+                assert_eq!((item.sequence, item.attempt), (seq, attempt));
+                assert_eq!(item.body.as_bytes(), body);
+            }
+            assert_eq!(receiver.inbound_through, 1);
+            assert_eq!(receiver.inbound_replay.len(), 1);
+            assert_eq!(receiver.inbound_replay[0].body.as_bytes(), b"first");
+        }
+        let (left, right) = duplex(8192);
+        let (progress, rx) = watch::channel(Progress::default());
+        let (read, write) = tokio::io::split(right);
+        let right = tokio::io::join(read, ExitBeforeAck(write, child.is_some().then_some(rx)));
+        let outgoing = watch::channel(Progress::default()).0;
+        let (sent, received) = tokio::join!(
+            transfer(
+                left,
+                true,
+                Review::new(&sender, true).unwrap(),
+                a,
+                &outgoing
+            ),
+            transfer(
+                right,
+                false,
+                Review::new(&receiver, false).unwrap(),
+                b,
+                &progress
+            )
+        );
+        assert!(child.is_none(), "child did not stop before ACK");
+        assert!(sent.unwrap().sent);
+        let report = received.unwrap();
+        assert!(report.duplicate && !report.received && !report.sent);
+        let [a, b] = stores(root, false);
+        let after = a.delivery.checkpoint().unwrap();
+        assert_eq!(
+            (after.submitted_through, after.acknowledged_through),
+            (1, 1)
+        );
+        assert_eq!(after.revision, sender.revision + 1);
+        assert_eq!(after.pending.len(), 1);
+        assert_eq!(after.pending[0].sequence, 2);
+        assert_eq!(after.pending[0].attempt, [6; 16]);
+        assert_eq!(after.pending[0].body.as_bytes(), b"later");
+        let unchanged = b.delivery.checkpoint().unwrap();
+        assert_eq!(unchanged.revision, receiver.revision);
+        assert_eq!(
+            unchanged.content_digest().unwrap(),
+            receiver.content_digest().unwrap()
+        );
+    }
+
+    #[tokio::test]
     async fn lost_or_wrong_ack_keeps_original_submission_for_explicit_retry() {
         let dir = tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut store = open(&dir);

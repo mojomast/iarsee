@@ -16,6 +16,29 @@ check compares the authenticated payload against the still-live review.
 Older valid snapshots can go undetected when no independent review survives.
 These tests need no OS credentials.
 
+## Process interruption checks
+
+Run these in a source checkout with cached dependencies:
+
+```sh
+cargo test --offline --locked -j1 --manifest-path crates/delivery/Cargo.toml --lib interrupted_
+cargo test --offline --locked -j1 --manifest-path crates/native/Cargo.toml --lib abrupt_exit_after_receive
+```
+
+The delivery cases hold a SQLite read lock and terminate a child writer
+after its journal becomes nonempty. An interrupted incoming write must
+leave the full 64-entry replay window intact. A completed retry evicts
+only its oldest entry. Retrying those same bytes again must leave the
+revision unchanged.
+
+The native case runs both sides of the text transfer in one child with
+separate encrypted stores and exclusive leases. The child exits after
+committing the incoming text, before writing any ACK bytes. The parent
+reopens both stores and explicitly retries exactly the first message.
+The receiver reports a duplicate, the sender records one receipt and the
+second message remains unsubmitted. This uses in-memory duplex streams
+and synthetic keys. Physical network loss and power failure remain untested.
+
 ## Optional native vault probe
 
 **Use a disposable OS login or VM with an empty vault.** This test writes

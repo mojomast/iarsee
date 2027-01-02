@@ -228,7 +228,9 @@ worker protocols, checks the signed Maple demo and tests a signed install,
 tamper rejection and update in a temporary folder.
 The SDK check runs Rust code from the product. Use trusted builds only.
 It copies the 29 required files to a fresh directory and runs the locked
-tests, shared poll and silent sequencer with Cargo offline. On Linux pass
+tests, shared poll and silent sequencer with Cargo offline. It also creates
+and customizes a standalone poll starter, generates that project's own
+lockfile offline and checks its test output and final tally. On Linux pass
 the extracted `usr/share/iarsee/sdk` directory. On macOS pass the bundle's
 `Contents/Resources/sdk` directory.
 Inspect the archive and notices before publishing. Compare its SHA-256

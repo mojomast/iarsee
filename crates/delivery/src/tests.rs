@@ -706,6 +706,47 @@ fn interrupted_preparation_leaves_the_review_valid_until_submission_commits() {
 }
 
 #[test]
+fn interrupted_receive_keeps_the_full_replay_window_until_commit() {
+    let (_directory, path) = database();
+    let mut delivery = open(&path, true);
+    delivery.enqueue(1, ATTEMPT, b"reply", false).unwrap();
+    let next = REPLAY_WINDOW as u64 + 1;
+    for sequence in 1..next {
+        delivery.receive(sequence, b"prior").unwrap();
+    }
+    let before = delivery.checkpoint().unwrap();
+    drop(delivery);
+
+    interrupt_update(&path, "receive");
+    let old = open(&path, false).checkpoint().unwrap();
+    assert_eq!(old.revision, before.revision);
+    assert_eq!(
+        old.content_digest().unwrap(),
+        before.content_digest().unwrap()
+    );
+    assert_eq!(old.inbound_replay[0].sequence, 1);
+    assert_eq!(old.inbound_through, next - 1);
+
+    assert!(child_update(&path, "receive").status().unwrap().success());
+    let mut reopened = open(&path, false);
+    assert_eq!(
+        reopened.receive(next, MESSAGE).unwrap(),
+        InboundStatus::Duplicate
+    );
+    let after = reopened.checkpoint().unwrap();
+    assert_eq!(after.revision, before.revision + 1);
+    assert_eq!(after.inbound_replay.len(), REPLAY_WINDOW);
+    assert_eq!(after.inbound_replay[0].sequence, 2);
+    assert_eq!(
+        after.inbound_replay.last().unwrap().body.as_bytes(),
+        MESSAGE
+    );
+    assert_eq!(after.inbound_through, next);
+    assert_eq!(after.pending[0].body.as_bytes(), b"reply");
+    assert_eq!(after.submitted_through, 0);
+}
+
+#[test]
 fn interrupted_ack_keeps_submitted_message_retryable_until_receipt_commits() {
     let (_directory, path) = database();
     let mut delivery = open(&path, true);
@@ -805,9 +846,20 @@ fn update_worker() {
             OutboundStatus::Queued
         ),
         "prepare" => {
-            let revision = delivery.checkpoint().unwrap().revision;
-            delivery.prepare_front(revision, 1, ATTEMPT).unwrap();
+            let reviewed = delivery.checkpoint().unwrap();
+            delivery
+                .prepare_reviewed_front(
+                    reviewed.revision,
+                    1,
+                    ATTEMPT,
+                    reviewed.content_digest().unwrap(),
+                )
+                .unwrap();
         }
+        "receive" => assert_eq!(
+            delivery.receive(REPLAY_WINDOW as u64 + 1, MESSAGE).unwrap(),
+            InboundStatus::Accepted
+        ),
         "ack" => assert_eq!(
             delivery.acknowledge(1).unwrap(),
             OutboundStatus::Acknowledged
