@@ -1,6 +1,6 @@
 //! One bounded, blocking worker per exclusively leased profile. No desktop
 //! credentials, invitations or private endpoint state are stored in actions.
-use super::{Panel, adapter::*, handoff};
+use super::{Panel, adapter::*, handoff, sync};
 use irc_mailbox::{
     client::Failure,
     persistent::{Binding, Delivery, Endpoint as Store, Error, State},
@@ -14,8 +14,14 @@ use std::{
     sync::mpsc::{self, Receiver, SyncSender, TryRecvError},
     time::Duration,
 };
-use tokio::runtime::Runtime;
+use tokio::{
+    runtime::{Handle, Runtime},
+    sync::watch,
+};
 use zeroize::Zeroizing;
+
+mod supervised;
+use supervised::ReceiveJob;
 
 /// Immutable, independently reviewed public identity. MLS display pins are
 /// SHA-256 of serde_json::to_vec(&binding.pin) for this library version.
@@ -73,31 +79,100 @@ impl Profile {
 struct Job {
     intent: Intent,
     reply: SyncSender<Event>,
-    cancel: Receiver<()>,
+    cancel: Cancel,
+}
+
+struct Cancel {
+    pending: Receiver<()>,
+    reset: watch::Receiver<bool>,
 }
 
 enum Message {
     Work(Box<Job>),
+    Receive(Box<ReceiveJob>),
     Reset,
 }
-struct Bridge(SyncSender<Message>);
+struct Bridge {
+    tx: SyncSender<Message>,
+    reset: watch::Sender<bool>,
+    receiving: Option<watch::Sender<bool>>,
+}
+
+impl Bridge {
+    fn new(tx: SyncSender<Message>) -> Self {
+        Self {
+            tx,
+            reset: watch::channel(false).0,
+            receiving: None,
+        }
+    }
+    fn revoke(&mut self) {
+        if let Some(stop) = self.receiving.take() {
+            stop.send_replace(true);
+        }
+    }
+}
+
+impl Drop for Bridge {
+    fn drop(&mut self) {
+        self.revoke();
+        self.reset.send_replace(true);
+    }
+}
 
 impl Endpoint for Bridge {
     fn start(&mut self, intent: Intent, reply: SyncSender<Event>, cancel: Receiver<()>) {
+        self.revoke();
         if self
-            .0
+            .tx
             .try_send(Message::Work(Box::new(Job {
                 intent,
                 reply: reply.clone(),
-                cancel,
+                cancel: Cancel {
+                    pending: cancel,
+                    reset: self.reset.subscribe(),
+                },
             })))
             .is_err()
         {
             let _ = reply.try_send(Event::Unavailable);
         }
     }
+    fn start_supervised(
+        &mut self,
+        approved: &Snapshot,
+        invitation: handoff::Invitation,
+        runtime: Handle,
+        reply: SyncSender<Event>,
+        stop: watch::Sender<bool>,
+    ) {
+        self.revoke();
+        if *self.reset.borrow() || !sync::eligible(approved) {
+            let _ = reply.try_send(Event::Changed);
+            return;
+        }
+        let job = ReceiveJob {
+            scope: approved.scope,
+            invitation,
+            runtime,
+            reply: reply.clone(),
+            stop: stop.subscribe(),
+            deadline: tokio::time::Instant::now() + iarsee_native::sync::ATTEMPT_TIMEOUT,
+        };
+        if self.tx.try_send(Message::Receive(Box::new(job))).is_ok() {
+            self.receiving = Some(stop);
+        } else {
+            let _ = reply.try_send(Event::Unavailable);
+        }
+    }
     fn reset(&mut self) {
-        let _ = self.0.try_send(Message::Reset);
+        self.revoke();
+        self.reset.send_replace(true);
+        // If the queue is full, keep this endpoint revoked. An old grant
+        // must never escape a reset which could not reach the worker.
+        if self.tx.try_send(Message::Reset).is_ok() {
+            self.reset = watch::channel(false).0;
+        }
     }
 }
 
@@ -136,7 +211,7 @@ impl Panel {
             .spawn(move || worker.run(rx))
             .is_ok()
         {
-            panel.connect(Box::new(Bridge(tx)));
+            panel.connect(Box::new(Bridge::new(tx)));
         }
         panel
     }
@@ -177,8 +252,8 @@ fn local(error: Failure) -> Event {
     }
 }
 
-fn active(cancel: &Receiver<()>) -> ResultOf<()> {
-    if matches!(cancel.try_recv(), Err(TryRecvError::Empty)) {
+fn active(cancel: &Cancel) -> ResultOf<()> {
+    if !*cancel.reset.borrow() && matches!(cancel.pending.try_recv(), Err(TryRecvError::Empty)) {
         Ok(())
     } else {
         Err(Event::Uncertain)
@@ -189,13 +264,15 @@ fn active(cancel: &Receiver<()>) -> ResultOf<()> {
 // worker and still go through revision reconciliation before the next job.
 fn once<T>(
     rt: &Runtime,
-    cancel: &Receiver<()>,
+    cancel: &Cancel,
     request: impl Future<Output = Result<T, Error>>,
 ) -> ResultOf<T> {
     active(cancel)?;
+    let mut reset = cancel.reset.clone();
     rt.block_on(async {
         tokio::select! {
             biased;
+            _ = reset.changed() => Err(Event::Uncertain),
             _ = async { while active(cancel).is_ok() { tokio::time::sleep(Duration::from_millis(40)).await; } } => Err(Event::Uncertain),
             result = request => result.map_err(|e| match e {
                 Error::Local(f) => local(f),
@@ -223,9 +300,16 @@ impl Worker {
         };
         let mut deferred = None;
         while let Some(message) = deferred.take().or_else(|| rx.recv().ok()) {
-            let Message::Work(job) = message else {
-                self.current = None;
-                continue;
+            let job = match message {
+                Message::Work(job) => job,
+                Message::Receive(job) => {
+                    self.supervised(&rt, *job);
+                    continue;
+                }
+                Message::Reset => {
+                    self.current = None;
+                    continue;
+                }
             };
             let result = self.execute(&rt, &rx, &job, &mut deferred);
             if matches!(result, Err(Event::Reconcile)) {
@@ -307,12 +391,19 @@ impl Worker {
         Ok(scope)
     }
 
-    fn invitation(&mut self, call: Call, cancel: &Receiver<()>) -> ResultOf<handoff::Invitation> {
+    fn invitation(&mut self, call: Call, cancel: &Cancel) -> ResultOf<handoff::Invitation> {
         active(cancel)?;
         if self.used.len() >= 4096 {
             return Err(Event::Unavailable);
         }
         let invite = self.host.take_invitation(call).ok_or(Event::MissingInput)?;
+        self.consume(invite)
+    }
+
+    fn consume(&mut self, invite: handoff::Invitation) -> ResultOf<handoff::Invitation> {
+        if self.used.len() >= 4096 {
+            return Err(Event::Unavailable);
+        }
         if invite.text.is_empty() || invite.text.len() > 32768 {
             return Err(Event::MissingInput);
         }
@@ -682,7 +773,9 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let (stop, cancel) = mpsc::sync_channel(1);
+        let (stop, pending) = mpsc::sync_channel(1);
+        let (_reset, reset) = watch::channel(false);
+        let cancel = Cancel { pending, reset };
         stop.send(()).unwrap();
         let outcome = once::<()>(&rt, &cancel, async { panic!("unexpected dispatch") });
         assert!(matches!(outcome, Err(Event::Uncertain)));

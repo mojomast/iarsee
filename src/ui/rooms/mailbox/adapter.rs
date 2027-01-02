@@ -2,6 +2,7 @@
 //! invitations and exclusive store leases. Never put those in a room action.
 pub use irc_mailbox::persistent::{Action as Change, MAX_RECEIPTS as ITEMS, Role};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
+use tokio::{runtime::Handle, sync::watch};
 use zeroize::Zeroizing;
 
 pub type Pin = [u8; 32];
@@ -170,6 +171,17 @@ pub enum Event {
 /// metadata only; setup requires an independently provisioned unbound store.
 pub trait Endpoint: Send {
     fn start(&mut self, intent: Intent, reply: SyncSender<Event>, cancel: Receiver<()>);
+    /// Optional dedicated path. Never fall back to a manual Once or its slot.
+    fn start_supervised(
+        &mut self,
+        _approved: &Snapshot,
+        _invitation: super::handoff::Invitation,
+        _runtime: Handle,
+        reply: SyncSender<Event>,
+        _stop: watch::Sender<bool>,
+    ) {
+        let _ = reply.try_send(Event::Unavailable);
+    }
     fn reset(&mut self) {}
 }
 
@@ -184,10 +196,14 @@ pub struct Pending {
     pub step: Step,
     events: Receiver<Event>,
     cancel: Option<SyncSender<()>>,
+    supervised: Option<watch::Sender<bool>>,
 }
 
 impl Drop for Pending {
     fn drop(&mut self) {
+        if let Some(stop) = self.supervised.take() {
+            stop.send_replace(true);
+        }
         if let Some(cancel) = self.cancel.take() {
             let _ = cancel.try_send(());
         }
@@ -214,22 +230,64 @@ impl Pending {
             step,
             events,
             cancel: Some(cancel),
+            supervised: None,
+        }
+    }
+
+    /// Explicit confirmation only. The original invitation moves directly to
+    /// the leased worker. No message bodies are copied into the supervisor.
+    pub(super) fn supervised_receive(
+        host: &mut dyn Endpoint,
+        approved: &Snapshot,
+        invitation: super::handoff::Invitation,
+        runtime: Handle,
+    ) -> Self {
+        let (reply, events) = mpsc::sync_channel(1);
+        let stop = watch::channel(false).0;
+        if approved.valid() && super::sync::eligible(approved) {
+            host.start_supervised(approved, invitation, runtime, reply, stop.clone());
+        } else {
+            let _ = reply.try_send(Event::Changed);
+        }
+        Self {
+            step: Step::Load(approved.scope),
+            events,
+            cancel: None,
+            supervised: Some(stop),
         }
     }
 
     pub fn check(&mut self, owner: Pin, current: Option<&Snapshot>) -> Option<Event> {
+        if let (Some(stop), Step::Load(scope)) = (&self.supervised, self.step) {
+            if *stop.borrow()
+                || !scope.route.valid(owner)
+                || current.is_some_and(|s| s.scope != scope)
+            {
+                stop.send_replace(true);
+                return Some(Event::Changed);
+            }
+        }
         let event = match self.events.try_recv() {
             Ok(event) => event,
             Err(TryRecvError::Empty) => return None,
             Err(TryRecvError::Disconnected) => return Some(Event::Uncertain),
         };
         self.cancel = None;
+        let supervised = self.supervised.take().is_some();
         let valid = match (&event, self.step) {
             (Event::Candidate(scope), Step::Inspect(_)) => {
                 scope.route.valid(owner) && scope.version != [0; 32]
             }
             (Event::Loaded(s), Step::Load(expected)) => {
-                s.scope.route == expected.route && s.scope.route.valid(owner) && s.valid()
+                s.scope.route == expected.route
+                    && s.scope.route.valid(owner)
+                    && s.valid()
+                    && (!supervised
+                        || (s.scope.version != expected.version
+                            && matches!(
+                                &s.contents,
+                                Contents::Inbox(_, Receive::NoHead | Receive::AckUncertain(_))
+                            )))
             }
             (Event::Reviewed(review), Step::Review(scope, count)) => {
                 scope.route.valid(owner)
