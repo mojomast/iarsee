@@ -72,6 +72,96 @@ See [roadmap](../PLAN.md) and [existing platform procedure](../PORTING.md).
 
 ### C5 and C6 integration
 
+#### Reviewed delivery and portable setup · `e580fdf` · distribution HOLD
+
+- **Coordinator, messaging:** `4ff6cd2`, `6c178db` check the reviewed
+  revision and content digest before an uncertain local retry, deletion and
+  protected exchange. The native exchange repeats the content check on
+  the snapshot used to commit submission intent. Two synthetic histories
+  with identical counters and attempts but different text or later items
+  cannot substitute for the original review. The lease remains exclusive.
+  This cannot detect rollback before a review. `e671b96` and `5b2fcbc`
+  preserve known incoming saves, duplicates and matching peer ACKs when
+  waiting stops. A completed result takes priority. Cancellation while a
+  receipt write was pending left its local outcome uncertain; reopening
+  tested both success and denied persistence. A blocked worker could not
+  restore a forgotten in-memory copy. The latter regression exercises
+  the job, device check and discard helper outside the desktop focus loop.
+- **Coordinator, setup:** `3ce734c` offers [four bundled starting views](../GUIDE.md#share-a-starting-view)
+  in fresh Create and Join. The user can review one suggestion and apply
+  it to this setup. No app approval, code, credentials, personal positions
+  or messages travel with it. `60bcc1a` and `e580fdf` document setup,
+  recovery and developer prerequisites.
+- **Paired Windows worker:** `f000e4c` exercised both setup roles, malformed,
+  oversized and permission-bearing input, Keep, Use, Escape, pairing,
+  independent app approvals and pairing again. Coordinator checked the 85
+  events and 34 nonblank captures in `pair-template-w05e_rzy`. Both initial
+  consent panels matched the fresh pairing pixel for pixel. `a11c289`
+  restored the Checklist window after two client restarts. The 57 events
+  and 23 captures in `pair-layout-checklist-1qyczmg1` showed fresh grants,
+  manual opening, identical blank pixels at `(106, 92, 709, 764)`, a new
+  remote item, remote revocation and acknowledged chat in both directions.
+  Pixel Board and keyboard placement checks passed again. The worker saw
+  a final update error during guest teardown in each walkthrough. These
+  fixtures are separate commits on private desktops, with synthetic storage
+  and clipboard boundaries and real loopback. Evidence lives under
+  `target/team-pair/target`. Physical clipboard transfer, OS reboot and
+  changes of display remain open.
+- **Workspace and creator workers:** `303169b` and `6698f2c` cover separate
+  CLI processes, optional app review, fresh workspace identity and independent
+  personal placement. `9197bb1` restores default declines at EOF in the
+  local demo; reviewed imports require complete choices. `ff0746c` and
+  `94c1293` compare validated offline Studio projects and make invisible
+  changes to license claims visible. Claims remain unverified. SDK `8f1e4cd`
+  exercises missing history, reapproval and instance replacement. A worker
+  customized and ran the starter offline with a fresh lockfile in 9.77 s
+  for the cold build and run. The [measurements](independence-baseline.md)
+  include five scripted creator journeys (median 64.82 ms) and three paired
+  runs (median sends to receipt 84.4 and 80.2 ms). Human review and physical
+  network latency were outside those measurements.
+- **Group worker:** `21c9894` and `cded84a` extend the [isolated OpenMLS
+  journey](../experiments/mls/README.md#native-child-process-regression).
+  After Bob catches up and replies, a second child restores his next
+  encrypted checkpoint. A replay is rejected; both original peers accept
+  both replies. All agree on seven lines. Grants expire and a failed
+  restore consumes its witness. Both launching processes remain alive on
+  one OS account. The test uses private pipes. Parent loss, durable freshness,
+  interruption between MLS operations and persistent delivery, and automatic
+  group catch-up still block desktop integration.
+- **Combined Windows checks:** 251 desktop tests excluding the real vault,
+  248 standalone tests across eleven manifests plus two additional native
+  wall-clock tests = **501 distinct Rust tests**. Filtered child reruns are
+  excluded. Formatting, strict Clippy, 20 Python tests (including the four
+  starter checks added in `c642e2d`) and byte comparisons
+  of the three frozen notices passed. Intermediate unsigned archive
+  `target/iarsee-60bcc1a.zip` (151 files, 29,934,741 bytes, SHA-256
+  `e82882f9e79d5f0e1ff4580a2cc7579f8a74754f61e063efe2e84766700b2f8c`)
+  passed portable verification, 22 SDK tests, both collaborative examples
+  and a private-desktop walkthrough. It predates the final submission check.
+- **Unsigned Windows preview:** `target/iarsee-e580fdf.zip`, 151 files,
+  29,934,600 bytes, SHA-256 `9bcc565701e5e8cea80cd1cfc1080302ce9ab80ccbf62a92c7df8470a6ed71af`.
+  Extracted `target/Independence-9BCC5657/iarsee-windows-dev/iarsee.exe`
+  matches the release-mode binary, SHA-256
+  `ab5de814be8717885564c4b581a344ad2bda342633bf72465690b2c7446e29a4`.
+  The preview was visible in the background. All four previous previews
+  remained responsive. Verified eight Wasm workers, signed install and
+  update, wrong-key and unsigned-change rejection, caption controls and
+  13 scroll captures under `target/iarsee-qa-0783b2d98217487099ea325c45428170`.
+  One private-desktop Lab launch: 0.734 s to a responsive window,
+  127,057,920 bytes working set, 100,544,512 private bytes and 1.094% idle
+  CPU of one logical core over ten seconds. `c642e2d` checked this ZIP's
+  29-file SDK offline. The 22 tests, two examples and a separate customized
+  starter passed. The starter generated its own lockfile and rejected a
+  stale withdrawal after reapproval. These repeated SDK tests are outside
+  the Rust total.
+
+**Next assignments:** the paired worker will check keyboard discard while a
+synthetic worker is blocked. The group and delivery reviewers are assessing
+abrupt process exits; the layout and creator reviewers are checking focus
+and packaged onboarding. Coordinator owns integration, CI, the draft and
+the [physical LAN procedure](physical-lan.md). Do not infer physical LAN
+readiness or desktop group support from these results.
+
 #### Review checkpoint `7c1dfa5` · distribution HOLD
 
 - `26df915` samples the active write before draining queued submissions.
