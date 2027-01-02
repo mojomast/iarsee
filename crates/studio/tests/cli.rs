@@ -211,6 +211,183 @@ fn offline_remix_walkthrough() {
 }
 
 #[test]
+fn compare_before_remix_is_static_and_tracks_controls_by_id() {
+    let dir = directory();
+    let before = iarsee_studio::export(&iarsee_studio::bundled_project()).unwrap();
+    fs::write(dir.join("before.json"), &before).unwrap();
+    let edit = cli(
+        &dir,
+        &["edit", "before.json", "after.json"],
+        "yes\nappearance\nClub\n#334455\nremove hello\nadd text note\nMeet here\n\
+         move poll 1\ntitle\nWhich day?\noptions\nMon | Thu | Fri\nstep counter\n3\nsave\nyes\n",
+    );
+    assert!(edit.status.success(), "{edit:?}");
+    let after = fs::read(dir.join("after.json")).unwrap();
+    let child = iarsee_studio::decode(&after).unwrap();
+    let result = cli(&dir, &["compare", "before.json", "after.json"], "");
+    assert!(result.status.success(), "{result:?}");
+    let text = output(&result);
+    for detail in [
+        "Static comparison: before.json -> after.json",
+        "Provenance: unverified claims",
+        "No execution, grants or remix approval",
+        &format!("Project: community-poll r1 -> {} r1", child.id),
+        "Immediate source: none -> community-poll r1 (schema 2)",
+        "- title: \"Community poll\"",
+        "+ title: \"Club\"",
+        "+ accent: \"#334455\"",
+        "[poll] position 3 -> 1",
+        "[poll] changed",
+        "+ label: \"Which day?\"",
+        "- option 1: \"Art\"",
+        "+ option 3: \"Fri\"",
+        "[counter] changed",
+        "- step: 1",
+        "+ step: 3",
+        "[note] added at 3",
+        "[hello] removed from 1",
+        &format!("[{}] added at 2", child.id),
+        "+ license: \"Unspecified\"",
+    ] {
+        assert!(text.contains(detail), "missing {detail} in {text}");
+    }
+    assert!(!text.contains("Local synthetic run:"));
+    assert!(!text.contains("Type yes"));
+    assert!(!text.contains("Cheers")); // unchanged label
+    assert_eq!(fs::read(dir.join("before.json")).unwrap(), before);
+    assert_eq!(fs::read(dir.join("after.json")).unwrap(), after);
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+    let blocked = cli(&dir, &["edit", "after.json", "next.json"], "");
+    assert!(String::from_utf8_lossy(&blocked.stderr).contains("requires CC0"));
+}
+
+#[test]
+fn compare_ignores_formatting_but_reports_replaced_controls_and_altered_claims() {
+    let dir = directory();
+    let mut project = iarsee_studio::bundled_project();
+    let args = ["compare", "a.json", "b.json"];
+    fs::write(dir.join("a.json"), iarsee_studio::export(&project).unwrap()).unwrap();
+    fs::write(dir.join("b.json"), serde_json::to_vec(&project).unwrap()).unwrap();
+    let equal = cli(&dir, &args, "");
+    assert!(equal.status.success());
+    assert!(output(&equal).contains("No project changes."));
+    assert!(output(&equal).contains("unverified claims"));
+
+    project.controls[2] = iarsee_studio::Control::Counter {
+        id: "poll".into(),
+        label: "Votes".into(),
+        step: 2,
+    };
+    project.revision = 2;
+    let claim = &mut project.lineage[0];
+    claim.revision = 2;
+    claim.author = "A \"quote\"\u{202e}".into();
+    claim.license = "Other".into();
+    claim.source = "local".into();
+    fs::write(dir.join("b.json"), iarsee_studio::export(&project).unwrap()).unwrap();
+    let changed = cli(&dir, &args, "");
+    assert!(changed.status.success());
+    let text = output(&changed);
+    for detail in [
+        "- kind: \"Poll\"",
+        "+ kind: \"Counter\"",
+        "- option 2: \"Science\"",
+        "[community-poll] changed",
+        "+ revision: 2",
+        r#"+ author: "A \"quote\"\u{202e}""#,
+        "- license: \"CC0-1.0\"",
+        "+ license: \"Other\"",
+        "+ source: \"local\"",
+    ] {
+        assert!(text.contains(detail), "missing {detail} in {text}");
+    }
+    assert!(!text.contains('\u{202e}'));
+}
+
+#[test]
+fn compare_bounds_output_even_for_disjoint_full_projects() {
+    let dir = directory();
+    for prefix in ["a", "b"] {
+        let mut project = iarsee_studio::bundled_project();
+        let text = prefix.repeat(160);
+        project.id = format!("{prefix}16");
+        project.title = text.clone();
+        project.accent = format!("#{}", prefix.repeat(6));
+        project.parent = Some(iarsee_studio::SourceVersion {
+            id: format!("{prefix}15"),
+            revision: 1,
+            schema_version: 2,
+        });
+        project.lineage = (1..=16)
+            .map(|i| iarsee_studio::Attribution {
+                project: format!("{prefix}{i}"),
+                revision: 1,
+                author: text.clone(),
+                license: text.clone(),
+                source: text.clone(),
+            })
+            .collect();
+        project.controls = (1..=12)
+            .map(|i| iarsee_studio::Control::Poll {
+                id: format!("{prefix}_poll{i}"),
+                label: text.clone(),
+                options: (1..=8).map(|j| format!("{j}{}", &text[1..])).collect(),
+            })
+            .collect();
+        let bytes = serde_json::to_vec(&project).unwrap();
+        fs::write(dir.join(format!("{prefix}.json")), bytes).unwrap();
+    }
+    let result = cli(&dir, &["compare", "a.json", "b.json"], "");
+    assert!(result.status.success(), "{result:?}");
+    let text = output(&result);
+    // 11 header/metadata lines, up to 11 per control and 5 per claim per file.
+    assert!(text.lines().count() <= 11 + 2 * (12 * 11 + 16 * 5));
+    assert!(text.lines().all(|line| line.len() <= 200));
+    assert_eq!(text.matches("option 8:").count(), 24);
+    assert!(text.contains("[a16] removed from 16"));
+    assert!(text.contains("[b16] added at 16"));
+    assert!(text.contains(&format!("+ license: {:?}", "b".repeat(160))));
+}
+
+#[test]
+fn compare_rejects_either_bad_input_without_partial_output() {
+    let dir = directory();
+    let project = iarsee_studio::bundled_project();
+    fs::write(
+        dir.join("ok.json"),
+        iarsee_studio::export(&project).unwrap(),
+    )
+    .unwrap();
+    fs::create_dir(dir.join("dir.json")).unwrap();
+    fs::write(
+        dir.join("big.json"),
+        vec![b' '; iarsee_studio::MAX_PACKAGE_BYTES + 1],
+    )
+    .unwrap();
+    let mut bad = serde_json::to_value(project).unwrap();
+    bad["lineage"][0]["revision"] = 9.into();
+    fs::write(dir.join("bad.json"), bad.to_string()).unwrap();
+    bad["lineage"][0]["revision"] = 1.into();
+    bad["grants\u{1b}"] = "run".into();
+    fs::write(dir.join("unknown.json"), bad.to_string()).unwrap();
+    for (name, error) in [
+        ("../ok.json", "simple .json filename"),
+        ("dir.json", "regular project file"),
+        ("big.json", "package too large"),
+        ("bad.json", "attribution does not match"),
+        ("unknown.json", "invalid project"),
+    ] {
+        for args in [["compare", name, "ok.json"], ["compare", "ok.json", name]] {
+            let result = cli(&dir, &args, "");
+            assert!(!result.status.success(), "{args:?}");
+            assert!(result.stdout.is_empty());
+            assert!(String::from_utf8_lossy(&result.stderr).contains(error));
+            assert!(!result.stderr.contains(&0x1b));
+        }
+    }
+}
+
+#[test]
 fn duplicate_walkthrough_preserves_source_and_requires_fresh_review() {
     let creator = directory();
     let built = cli(

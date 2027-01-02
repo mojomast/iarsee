@@ -1,3 +1,5 @@
+mod compare;
+
 use iarsee_studio::{
     bundled_project, decode, export, new_identity, Action, Attribution, Control, Editor, Project,
     Session, MAX_PACKAGE_BYTES,
@@ -362,6 +364,14 @@ fn run() -> Result<(), String> {
             safe_filename(name)?;
             inspect(&read_package(name)?);
         }
+        [command, before, after] if command == "compare" => {
+            safe_filename(before)?;
+            safe_filename(after)?;
+            let old = read_package(before).map_err(|e| format!("{before}: {e}"))?;
+            let new = read_package(after).map_err(|e| format!("{after}: {e}"))?;
+            println!("Static comparison: {before} -> {after}");
+            compare::report(&old, &new);
+        }
         [command, name] if command == "receive" => {
             safe_filename(name)?;
             interactive_receive(name)?;
@@ -387,7 +397,7 @@ fn run() -> Result<(), String> {
         [command, path] if command == "review" => inspect(&read_package(path)?),
         [command, path] if command == "run" => interactive_receive(path)?,
         _ => {
-            return Err("usage: iarsee-studio inspect [file.json] | build <new.json> | studio <new.json> | edit <source.json> <new.json> | receive <file.json> | remix <new-file> | review <file> | run <file>".into())
+            return Err("usage: iarsee-studio inspect [file.json] | compare <before.json> <after.json> | build <new.json> | studio <new.json> | edit <source.json> <new.json> | receive <file.json> | remix <new-file> | review <file> | run <file>".into())
         }
     }
     Ok(())

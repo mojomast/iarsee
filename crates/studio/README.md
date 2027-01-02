@@ -118,6 +118,33 @@ Validation requires distinct project IDs, the current ID and revision last,
 and the immediate source ID and revision immediately before it for remixes.
 The chain has room for 16 contributions including the original.
 
+### Compare two files before remixing
+
+Put both files in the current directory. For example, to review a proposed
+replacement for `my-poll.json`:
+
+```text
+cargo run --offline --locked -j1 -- compare my-poll.json proposed.json
+```
+
+Both files must pass the same filename, regular-file, 32 KiB and schema checks
+as `inspect` before any report appears. `-` shows the first file's values and
+`+` the second's. JSON formatting differences are ignored. The report compares
+identity, revision, immediate source, title and accent. It matches controls by
+ID and attribution claims by project ID. Positions and poll options start at
+1; changing an ID appears as a removal and an addition. Look for changes to
+control kinds, labels, steps, choices and the author, license or source claims.
+Each changed text value is quoted on its own line. The schema bounds each file
+to 12 controls, 8 options per poll, 16 claims and 160 bytes per text value.
+
+**Provenance is unverified**, even when the files match. Use `inspect` to read
+unchanged claims and check all terms independently. `compare` runs no project,
+writes no files, imports no grants and records no consent. `edit` still requires
+its own review. A completed comparison exits successfully whether or not the
+projects differ.
+
+### Receive a project
+
 To simulate a recipient on Windows PowerShell, from the crate directory use a
 new directory and copy the package without overwriting. These commands assume
 Cargo's default `target` directory and the build from the command above:
@@ -133,8 +160,9 @@ Pop-Location
 Use another new directory if `target/recipient` already exists. The recipient
 sees the validated package and its **unverified** claims
 before being asked to type `yes` for a fresh local synthetic run; any other
-answer declines. Nothing runs merely from review. `inspect`, `build`, `studio`,
-`edit` and `receive` accept only simple `.json` filenames in their current directory.
+answer declines. Nothing runs merely from review. `inspect`, `compare`, `build`,
+`studio`, `edit` and `receive` accept only simple `.json` filenames in their
+current directory.
 Export writes and syncs a same-directory temporary file, then publishes it with
 a no-overwrite hard link. A write or link failure cannot expose a partial
 destination; unsupported filesystems fail closed. Temporary cleanup failures are

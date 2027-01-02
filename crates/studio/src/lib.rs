@@ -64,12 +64,12 @@ pub enum Control {
 }
 
 impl Control {
-    fn id(&self) -> &str {
+    pub fn id(&self) -> &str {
         match self {
             Self::Text { id, .. } | Self::Counter { id, .. } | Self::Poll { id, .. } => id,
         }
     }
-    fn label(&self) -> &str {
+    pub fn label(&self) -> &str {
         match self {
             Self::Text { label, .. } | Self::Counter { label, .. } | Self::Poll { label, .. } => {
                 label
