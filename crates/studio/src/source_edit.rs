@@ -12,12 +12,27 @@ pub fn source_json(project: &Project) -> Result<String, String> {
 /// Refresh the base after a successful edit, undo, or redo. A formatting-only
 /// change is a no-op. Control order and content can change, but IDs must stay.
 pub fn apply_source(editor: &mut Editor, base: &str, edited: &str) -> Result<(), String> {
-    let current = editor.project();
+    let next = preview_source(editor.project(), base, edited)?;
+    editor.commit(next)
+}
+
+/// Build an inert candidate, using the same checks as Apply. The caller must
+/// still recheck the exact base at commit time, even for the same revision.
+pub fn preview_source(current: &Project, base: &str, edited: &str) -> Result<Project, String> {
     // Ordinary edits do not advance the project's revision.
     if source_json(current)? != base {
         return Err("project changed; reload the source before applying edits".into());
     }
-    let next = decode(edited.as_bytes())?;
+    let next = decode(edited.as_bytes()).map_err(|message| match message.as_str() {
+        "invalid counter step" => "Counter step must be an integer from 1 to 100.".into(),
+        "invalid poll options" => {
+            "Polls need 2–8 distinct, nonempty options of at most 160 bytes each.".into()
+        }
+        "invalid or duplicate control" => {
+            "Keep control IDs unique and labels nonempty (maximum 160 bytes).".into()
+        }
+        _ => message,
+    })?;
     // Serde can also read structs as positional arrays and infer missing
     // optional fields. Require the complete named document shown to the user.
     let document: serde_json::Value =
@@ -39,7 +54,8 @@ pub fn apply_source(editor: &mut Editor, base: &str, edited: &str) -> Result<(),
         return Err("control IDs cannot be added, removed or renamed in source".into());
     }
     // Recheck the size in exported form before recording a single history entry.
-    editor.commit(next)
+    export(&next)?;
+    Ok(next)
 }
 
 fn control_ids(project: &Project) -> BTreeSet<&str> {
@@ -54,6 +70,37 @@ mod tests {
 
     fn editor() -> Editor {
         Editor::reviewed_remix(&bundled_project(), "Sam", |_| Ok(true)).unwrap()
+    }
+
+    #[test]
+    fn preview_is_inert_and_apply_rechecks_the_base() {
+        let mut editor = editor();
+        let base = source_json(editor.project()).unwrap();
+        let edited = base.replace("Cheers", "Claps");
+        let preview = preview_source(editor.project(), &base, &edited).unwrap();
+        assert_ne!(&preview, editor.project());
+        assert!(editor.undo().is_err());
+        editor.set_counter_step("counter", 7).unwrap();
+        assert!(apply_source(&mut editor, &base, &edited).is_err());
+        editor.undo().unwrap();
+        apply_source(&mut editor, &base, &edited).unwrap();
+        assert_eq!(editor.project(), &preview);
+    }
+
+    #[test]
+    fn preview_errors_are_actionable_and_do_not_echo_input() {
+        let editor = editor();
+        let p = editor.project();
+        let base = source_json(p).unwrap();
+        let bad = base.replacen('{', "{\n\"private value\":1,", 1);
+        let message = preview_source(p, &base, &bad).unwrap_err();
+        assert!(message.contains("line 2, column"));
+        assert!(!message.contains("private"));
+        let bad = base.replace("\"step\": 1", "\"step\": 0");
+        assert!(preview_source(p, &base, &bad)
+            .unwrap_err()
+            .contains("1 to 100"));
+        assert!(preview_source(p, &base, &" ".repeat(MAX_PACKAGE_BYTES + 1)).is_err());
     }
 
     #[test]
