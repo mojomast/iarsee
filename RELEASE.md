@@ -12,11 +12,17 @@ lets two saved devices queue text offline and exchange it after restarting.
 Each person reviews a fresh connection and can send the first queued
 message or receive only. Ordinary live chat still ends on exit.
 
-The Tailcat preview includes resumable transfers and
-paired definitions. See [setup](GUIDE.md#private-lan-rooms) and the
-[release gates](docs/independence.md). MLS groups, workspace portability
-and Studio experiments have separate test instructions. No public
-Independence build has been issued.
+Create and simulate a poll in [App Studio](docs/app-studio.md), customize
+a [workspace](docs/workspace-manager.md) or draw a sprite. Each tool
+can exchange unencrypted JSON files. A saved device can keep one encrypted
+project and one template through an explicit save and review. No automatic
+restore, app approvals or live poll sharing are included.
+
+The Tailcat preview includes resumable transfers and paired definitions.
+The three-person MLS and asynchronous mailbox experiments remain isolated
+from the desktop. See [privacy and delivery](docs/privacy-and-delivery.md),
+[setup](GUIDE.md#private-lan-rooms) and the [release gates](docs/independence.md).
+No public Independence build has been issued.
 
 ## iarsee 0.1.4 · Ritz — desktop preview
 

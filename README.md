@@ -29,6 +29,12 @@ See the [room walkthrough](GUIDE.md#private-lan-rooms), [verification
 ledger](docs/independence.md) and [roadmap](PLAN.md). The published Ritz
 download predates these features.
 
+Try the [offline creator tools](GUIDE.md#local-creator-tools-in-independence)
+without a developer toolchain. Use `/appstudio` to edit a poll and try it
+with synthetic participants. Use `/workspaces` to customize a template or
+`/pixels` to draw a sprite. [Review what gets saved and shared](docs/privacy-and-delivery.md)
+before exporting a file. These tools work separately from IRC and LAN chat.
+
 ![Ritz in the offline iarsee Lab with pixel portraits and the channel switchbar](docs/screenshots/ritz-workspace.png)
 
 **iarsee** (say the letters “I R C”) starts with the parts of classic IRC that reward muscle memory: slash commands, aliases, a switchbar and movable conversations. Keep a busy channel open while you answer a question in another. Click a header to change where you’re typing. Your unfinished reply stays with its channel.
