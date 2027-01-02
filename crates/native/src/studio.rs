@@ -6,6 +6,10 @@ use iarsee_studio::{Project, View, live::Live};
 use sha2::{Digest, Sha256};
 use std::sync::{Arc, OnceLock};
 
+mod history;
+pub use history::History;
+pub(super) use history::Logs;
+
 const MAX_DATA: usize = 2048;
 const OFFER_HEADER: usize = 17;
 
@@ -237,6 +241,11 @@ impl Studio {
         {
             return Err(STALE.into());
         }
+        check_size(&prior.project)?;
+        let digest: [u8; 32] = Sha256::digest(iarsee_studio::export(&prior.project)?).into();
+        if prior.instance == [0; 16] || prior.digest != digest {
+            return Err(INVALID.into());
+        }
         let live = prior
             .live
             .rebuild(&prior.project, prior.actor, usize::from(!self.creator))?;
@@ -246,6 +255,9 @@ impl Studio {
             .chain_update(prior.instance)
             .chain_update(prior.digest)
             .finalize();
+        if hash[..16] == prior.instance || hash[..16] == [0; 16] {
+            return Err(STALE.into());
+        }
         self.current = Some(Session {
             project: prior.project.clone(),
             digest: prior.digest,

@@ -4,11 +4,6 @@ use crate::peers::identity::definitions::{History, load_history, save_history};
 use iarsee_native::display_pin;
 use std::sync::Arc;
 
-// The native worker owns the ordered actor logs. Only it can export an
-// authenticated checkpoint or install one for the normal retry handshake.
-type Export = fn(&Service) -> Option<History>;
-type StageRetry = fn(&mut Service, History) -> Result<(), String>;
-
 #[derive(Default)]
 pub(in crate::ui::rooms) struct HistoryState {
     token: Arc<()>,
@@ -64,7 +59,7 @@ impl Rooms {
         self.custom.history = HistoryState::default();
     }
 
-    fn history_scope(&self, export: Export) -> Option<Scope> {
+    fn history_scope(&self) -> Option<Scope> {
         let owner = self.definition_owner()?;
         if !self.room_controls_visible()
             || self.identity.recovery.is_some()
@@ -87,7 +82,7 @@ impl Rooms {
                 reviewing: false,
                 ..
             } => {
-                let h = export(&self.service)?;
+                let h = self.service.studio_history()?;
                 if self.service.interrupted_binding() != Some(h.binding())
                     || self.binding != Some(copies::binding(h.binding()))
                 {
@@ -99,7 +94,7 @@ impl Rooms {
             Stage::Chat(_)
                 if self.studio_open && !self.studio_pending && self.studio_pair_current() =>
             {
-                let h = export(&self.service)?;
+                let h = self.service.studio_history()?;
                 if self.service.session_binding() != Some(h.binding())
                     || h.local_pin != owner
                     || !matches_live(&h, self.studio.as_ref()?)
@@ -119,9 +114,8 @@ impl Rooms {
 
     fn prepare_studio_retry(
         &mut self,
+        reviewed: Option<&History>,
         h: History,
-        export: Export,
-        stage: StageRetry,
     ) -> Result<(), String> {
         if !matches!(self.stage, Stage::Home)
             || self.binding.is_some()
@@ -131,9 +125,10 @@ impl Rooms {
         }
         h.review(h.local_pin)?;
         let binding = h.binding();
-        stage(&mut self.service, h.clone())?;
+        let reviewed = reviewed.ok_or("Review the saved Studio history again.")?;
+        self.service.stage_studio_history(reviewed, h)?;
         if self.service.interrupted_binding() != Some(binding)
-            || export(&self.service).as_ref() != Some(&h)
+            || self.service.studio_history().as_ref() != Some(reviewed)
             || self.service.session_binding().is_some()
             || self.service.retry_attempts_left() == 0
         {
@@ -152,14 +147,9 @@ impl Rooms {
 }
 
 impl Iarsee {
-    pub(in crate::ui::rooms) fn studio_history_panel(
-        &self,
-        cx: &Context<Self>,
-        export: Export,
-        stage: StageRetry,
-    ) -> Div {
+    pub(in crate::ui::rooms) fn studio_history_panel(&self, cx: &Context<Self>) -> Div {
         let panel = col().flex_none().gap_1();
-        let Some(scope) = self.rooms.history_scope(export) else {
+        let Some(scope) = self.rooms.history_scope() else {
             return panel;
         };
         let state = &self.rooms.custom.history;
@@ -186,11 +176,11 @@ impl Iarsee {
             self.inline_button(button, (label, 0), instance, cx, move |this, window, cx| {
                 if !this.room_visible()
                     || !Arc::ptr_eq(&token, &this.rooms.custom.history.token)
-                    || this.rooms.history_scope(export).as_ref() != Some(&scope)
+                    || this.rooms.history_scope().as_ref() != Some(&scope)
                 {
                     return;
                 }
-                if let Err(e) = this.history_action(scope.clone(), op, export, stage, window, cx) {
+                if let Err(e) = this.history_action(scope.clone(), op, window, cx) {
                     this.rooms.status = Some(e);
                 }
                 cx.notify();
@@ -278,8 +268,6 @@ impl Iarsee {
         &mut self,
         scope: Scope,
         op: Op,
-        export: Export,
-        stage: StageRetry,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
@@ -297,6 +285,10 @@ impl Iarsee {
             return Ok(());
         }
         let owner = scope.owner;
+        let pairing = review
+            .as_ref()
+            .filter(|_| op == Op::Pair)
+            .and_then(|r| r.saved.clone());
         let candidate = scope.candidate.clone();
         let (start, gate) = tokio::sync::oneshot::channel::<()>();
         let worker = self.runtime.spawn_blocking(move || {
@@ -340,8 +332,7 @@ impl Iarsee {
                     return;
                 }
                 this.rooms.forget_studio_review();
-                if !this.room_visible() || this.rooms.history_scope(export).as_ref() != Some(&scope)
-                {
+                if !this.room_visible() || this.rooms.history_scope().as_ref() != Some(&scope) {
                     this.rooms.status = Some(
                         "Studio context changed. Read the protected copy again to check it.".into(),
                     );
@@ -367,7 +358,7 @@ impl Iarsee {
                             Some("Deleted this device’s history. Other copies remain.".into())
                     }
                     Ok((_, Some(h))) if op == Op::Pair => {
-                        if let Err(e) = this.rooms.prepare_studio_retry(h, export, stage) {
+                        if let Err(e) = this.rooms.prepare_studio_retry(pairing.as_ref(), h) {
                             this.rooms.status = Some(e);
                         }
                     }

@@ -104,6 +104,8 @@ struct Session {
     displayed: [Option<[u8; 16]>; 2],
     studio: Option<([u8; 16], studio::Phase)>,
     studio_pending: u8,
+    studio_edits: usize,
+    studio_history: Option<Box<studio::History>>,
     checkpoint: Arc<OnceLock<studio::Recovery>>,
     retired: Option<[u8; 16]>,
     next: u64,
@@ -319,6 +321,8 @@ impl Service {
             displayed: [None; 2],
             studio: None,
             studio_pending: 0,
+            studio_edits: 0,
+            studio_history: None,
             retired: None,
             next: 1,
             connected: false,
@@ -379,6 +383,7 @@ impl Service {
                 let permit = s.controls.try_reserve().map_err(|_| BUSY)?;
                 s.retired = Some(id);
                 s.studio = None;
+                s.studio_history = None;
                 s.studio_pending += 1;
                 permit.send(Command::Studio(expected, Box::new(request)));
                 return Ok(());
@@ -389,6 +394,9 @@ impl Service {
             .try_send(Command::Studio(expected, Box::new(request)))
             .map_err(|_| BUSY)?;
         s.studio_pending += u8::from(decision);
+        if !decision {
+            s.studio_edits += 1;
+        }
         Ok(())
     }
 
@@ -426,15 +434,23 @@ impl Service {
     }
     pub fn poll(&mut self) -> Option<Event> {
         let s = self.session.as_mut()?;
-        let mut event = match s.events.try_recv() {
-            Ok((event, completion)) => {
-                if matches!(completion, Completion::Decision) {
-                    s.studio_pending -= 1;
-                }
-                event
-            }
+        let (mut event, completion) = match s.events.try_recv() {
+            Ok(update) => update,
             Err(mpsc::error::TryRecvError::Empty) => return None,
-            Err(mpsc::error::TryRecvError::Disconnected) => Event::Ended(EndReason::Interrupted),
+            Err(mpsc::error::TryRecvError::Disconnected) => {
+                (Event::Ended(EndReason::Interrupted), Completion::None)
+            }
+        };
+        let logs = match completion {
+            Completion::None => None,
+            Completion::Studio(origin, logs) => {
+                match origin {
+                    StudioOrigin::Decision => s.studio_pending -= 1,
+                    StudioOrigin::Edit => s.studio_edits -= 1,
+                    StudioOrigin::Peer => {}
+                }
+                logs
+            }
         };
         match event {
             Event::Studio(ref mut next) => {
@@ -445,6 +461,10 @@ impl Service {
                     *next = None;
                 }
                 s.studio = next.as_ref().map(|state| (state.instance, state.phase));
+                s.studio_history = logs.and_then(|logs| {
+                    logs.attach(*s.binding.get()?, next.as_deref()?)
+                        .map(Box::new)
+                });
             }
             Event::Apps(ref mut snapshot) => {
                 snapshot.reconcile(&s.gate, &mut s.requested);
@@ -502,7 +522,13 @@ impl Commands {
 // A peer snapshot or a stale edit error must never release a decision.
 enum Completion {
     None,
+    Studio(StudioOrigin, Option<Box<studio::Logs>>),
+}
+
+enum StudioOrigin {
     Decision,
+    Edit,
+    Peer,
 }
 
 struct Events(mpsc::Sender<(Event, Completion)>);
@@ -750,9 +776,9 @@ async fn run(
                             write(&mut writer, &bytes).await?;
                         }
                         Some(Command::Studio(expected, request))=>{
-                            let completion = match &*request {
-                                studio::Request::Edit(_) => Completion::None,
-                                _ => Completion::Decision,
+                            let origin = match &*request {
+                                studio::Request::Edit(_) => StudioOrigin::Edit,
+                                _ => StudioOrigin::Decision,
                             };
                             let result = match apps.studio.local(*request, expected) {
                                 Ok(op) => {
@@ -762,7 +788,8 @@ async fn run(
                                 }
                                 Err(error) => Event::StudioError(error),
                             };
-                            events.0.try_send((result, completion)).map_err(|_|Limit)?;
+                            let logs = apps.studio.active_logs();
+                            events.0.try_send((result, Completion::Studio(origin, logs))).map_err(|_|Limit)?;
                         }
                         Some(cmd)=>{
                             if let Some(op)=apps.local(cmd).map_err(|_|Protocol)? {
@@ -844,6 +871,10 @@ async fn run(
 
 fn publish_studio(state: &studio::Studio, events: &Events) -> Result<(), EndReason> {
     events
-        .try_send(Event::Studio(state.snapshot().map(Box::new)))
+        .0
+        .try_send((
+            Event::Studio(state.snapshot().map(Box::new)),
+            Completion::Studio(StudioOrigin::Peer, state.active_logs()),
+        ))
         .map_err(|_| EndReason::Limit)
 }
