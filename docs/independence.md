@@ -60,7 +60,7 @@ advance an integration gate. Each worker owns its listed paths only.
 | C5 platform | `e011e1f`, `team-c5-vault`, outbox tests and operator guide | simulated failure tests, opt-in [vault probe](outbox-verification.md) | INTEGRATED `83ad639` | C6 physical LAN evidence collection; require actual devices |
 | C5 Studio | `e011e1f`, `team-c5-studio`, `crates/studio/` | offline inspection, editing and remix | INTEGRATED `82f33c2` | C6 terminal builder with undo `b555a9b`; no code execution |
 | C5 integration | `e011e1f`, coordinator, shared UI outside Rooms, CI, acceptance harness, docs and PR #5 | manual onboarding and three-member journey | INTEGRATED `58c95a4`, `ff2e4de`, `4bf1ae4` | review grant continuity and verify combined builds; HOLD distribution |
-| C5 desktop evidence | `83ad639`, isolated `team-pair` | paired debug clients and simulated vault | ACTIVE | keep instrumentation out of published sources and archives |
+| C5 desktop evidence | `83ad639`, isolated `team-pair` | paired debug clients and simulated vault | VERIFIED `59214af` | repeat after keyboard and consent changes; keep instrumentation isolated |
 
 Checkpoint order: **A** two encrypted headless clients, **B** two LAN
 desktops, **C** protected restart and catch-up, **D** group without
@@ -71,6 +71,20 @@ See [roadmap](../PLAN.md) and [existing platform procedure](../PORTING.md).
 ## Evidence and handoff · 2027-01-01
 
 ### C5 and C6 integration
+
+- `d5798c4`: 191 standard standalone tests passed. The public SDK poll
+  runs over the three-member fixture with delayed delivery and revocation.
+  `67d1fa8` binds a deferred snapshot to the recipient's exact grant.
+  The subsequent combined run passed 207 Windows desktop tests (vault
+  excluded) and 16 group tests. Each fixture participant now saves its own
+  sealed launcher, checks every restored pixel against authenticated history
+  and repeats local app review. A different current chat partner forces a
+  fresh outbox comparison. The preview identifies both devices and the ID.
+- Paired fixture `59214af` on top of `83ad639`: four Windows loopback
+  scenarios passed after moving to private desktops, with 91 nonblank
+  screenshots. The first restart had brought a window forward and the
+  guard stopped that attempt. The successful runs used a simulated vault
+  and an empty-outbox preview. A subsequent test-only import was unbuilt.
 
 - `3d90af1`: 202 Windows desktop tests passed; the disposable OS-vault
   probe was excluded. Across eleven standalone manifests 187 standard

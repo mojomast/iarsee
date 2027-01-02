@@ -506,11 +506,16 @@ impl Rooms {
             return Ok(());
         }
         if self.outbox.is_some() || matches!(action, Action::Outbox(_)) {
-            let result = self.outbox_action(action, window, cx);
-            if result.is_err() && !matches!(action, Action::Outbox(outbox::Op::QueueText)) {
-                self.identity.offline_review.forget();
-            }
-            return result;
+            let remembered = self.identity.offline_review.remembered().is_some();
+            return self.outbox_action(action, window, cx).map_err(|error| {
+                if !matches!(action, Action::Outbox(outbox::Op::QueueText)) {
+                    self.identity.offline_review.forget();
+                    if remembered {
+                        return format!("{error} Comparison forgotten. Check the outbox details on the next open.");
+                    }
+                }
+                error
+            });
         }
         match (action, &self.stage) {
             (

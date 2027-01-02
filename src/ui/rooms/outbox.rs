@@ -80,6 +80,21 @@ impl OfflineReview {
         }
     }
 
+    // A live session digest differs from the stable outbox ID. Check both
+    // endpoints here; the leased store independently checks the whole ID.
+    fn for_open(&self, stage: &Stage, session: Option<Binding>) -> Option<Binding> {
+        let saved = self.remembered()?;
+        if matches!(stage, Stage::Home)
+            || session.is_some_and(|live| {
+                live.local_pin == saved.local_pin && live.peer_pin == saved.peer_pin
+            })
+        {
+            Some(saved)
+        } else {
+            None
+        }
+    }
+
     fn check(&mut self, actual: Binding, pin: Option<[u8; 32]>) -> bool {
         let valid = matches!(self, Self::Compared(b) | Self::Remembered(b) if *b == actual)
             && pin == Some(actual.local_pin);
@@ -532,7 +547,10 @@ impl Rooms {
             }
             (Open, None) => {
                 self.clear_setup(window, cx);
-                if let Some(expected) = self.identity.offline_review.remembered()
+                if let Some(expected) = self
+                    .identity
+                    .offline_review
+                    .for_open(&self.stage, self.binding)
                     && self.identity.offline_review.check(expected, Some(pin))
                 {
                     self.open_checked(pin, expected);
@@ -766,8 +784,8 @@ impl Rooms {
 #[cfg(test)]
 mod tests {
     use super::{
-        Action, Binding, OfflineReview, Op, PREFIX, Reply, Screen, State, Target, Work, generate,
-        history_order, import,
+        Action, Binding, OfflineReview, Op, PREFIX, Reply, Screen, Stage, State, Target, Work,
+        generate, history_order, import,
     };
 
     const OUTBOX: Binding = Binding {
@@ -775,6 +793,31 @@ mod tests {
         local_pin: [2; 32],
         peer_pin: [3; 32],
     };
+
+    #[test]
+    fn remembered_preview_requires_the_same_pair_in_a_chat() {
+        let review = OfflineReview::Remembered(OUTBOX);
+        let stage = Stage::Chat("display label".into());
+        let live = Binding {
+            room: [5; 32],
+            ..OUTBOX
+        };
+        assert_eq!(review.for_open(&Stage::Home, None), Some(OUTBOX));
+        assert_eq!(review.for_open(&stage, Some(live)), Some(OUTBOX));
+        assert_eq!(review.for_open(&stage, None), None);
+        for other in [
+            Binding {
+                peer_pin: [7; 32],
+                ..live
+            },
+            Binding {
+                local_pin: [8; 32],
+                ..live
+            },
+        ] {
+            assert_eq!(review.for_open(&stage, Some(other)), None);
+        }
+    }
 
     #[test]
     fn manual_open_needs_a_separate_opt_in_and_forget_requires_a_new_comparison() {

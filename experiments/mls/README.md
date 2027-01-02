@@ -47,10 +47,13 @@ and the full board registers. A fresh launcher imports Alice's template with
 blank data, new identity, default preferences and independent reviews.
 
 Each clean exit consumes the device and writes a single encrypted snapshot
-including TLS identity, MLS state and a bounded history of accepted chat and
-edits. History is replayed locally with fresh fixture permissions. Missing
-approval fails the combined restore. The operator holds the verified pins,
-actor mapping, scope, test key and one-use witness outside the snapshot.
+including TLS identity, MLS state, a separately sealed launcher and a bounded
+history of accepted chat and edits. Every live edit projects the winning
+pixel into that participant's launcher. Restoration checks a fresh local
+app review, replays history under current fixture permissions and compares
+all 256 pixels. Divergence or missing approval for historical edits fails
+the combined restore. The operator holds the verified pins, actor mapping,
+scope, test keys and one-use witness outside the snapshot.
 The test supplies missed ciphertext in order; there is no automatic gap
 repair, production group UI, crash recovery or separate OS profile. It uses
 no account, IRC, discovery or external service. The contention test separately

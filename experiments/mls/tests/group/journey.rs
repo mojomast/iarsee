@@ -15,6 +15,7 @@ use std::{net::Ipv4Addr, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const LIMIT: usize = 16 * 1024;
+const TOOL: Panel = Panel::Application(Application::PixelBoard);
 
 #[path = "poll.rs"]
 mod poll;
@@ -55,6 +56,7 @@ struct Participant {
     endpoint: Endpoint,
     group: MlsGroup,
     board: RoomApp,
+    workspace: Launcher,
     grants: [Grant; 3],
     roster: Roster,
     me: usize,
@@ -80,6 +82,7 @@ enum Source {
 // offline. No app permissions are saved. A reload must explicitly reauthorize.
 struct Offline {
     checkpoint: Checkpoint,
+    workspace_key: zeroize::Zeroizing<Id>,
     id: GroupId,
     fingerprint: Id,
     me: usize,
@@ -91,6 +94,7 @@ struct Offline {
 #[serde(deny_unknown_fields)]
 struct Local {
     identity: Vec<u8>,
+    workspace: Vec<u8>,
     minimum_generation: [u64; 3],
     history: Vec<(usize, Vec<u8>)>,
 }
@@ -110,6 +114,7 @@ impl Offline {
         mut self,
         pins: &[CredentialWithKey; 3],
         approved: [Option<u64>; 3],
+        local_review: AppReview,
     ) -> Result<Participant, &'static str> {
         if pins != &self.roster.pins {
             return Err("roster changed");
@@ -124,6 +129,16 @@ impl Offline {
         }
         let mut client =
             Participant::new(device, group, self.me, self.scope, self.roster, endpoint);
+        client.workspace = Launcher::open(&self.workspace_key, &saved.workspace)
+            .map_err(|_| "invalid workspace")?;
+        assert!(matches!(
+            client.workspace.launch(TOOL),
+            Err(LaunchError::ReviewRequired)
+        ));
+        client
+            .workspace
+            .review(Application::PixelBoard, local_review)
+            .map_err(|_| "missing board")?;
         for ((grant, decision), minimum) in client
             .grants
             .iter_mut()
@@ -138,6 +153,20 @@ impl Offline {
         }
         for (sender, bytes) in &saved.history {
             client.accept(*sender, bytes, Source::Checkpoint)?;
+        }
+        // The sealed pixels and reconstructed registers must agree before
+        // local access or further edits are allowed.
+        if local_review == AppReview::Enabled {
+            let Ok(Surface::PixelBoard(view)) = client.workspace.launch(TOOL) else {
+                return Err("board unavailable");
+            };
+            for y in 0..16 {
+                for x in 0..16 {
+                    if view.pixel(x, y) != client.board.pixel(x as u8, y as u8) {
+                        return Err("inconsistent board");
+                    }
+                }
+            }
         }
         client.history = std::mem::take(&mut saved.history);
         Ok(client)
@@ -158,6 +187,7 @@ impl Participant {
             endpoint,
             group,
             board: RoomApp::new(scope),
+            workspace: Launcher::new(&BundledTemplate::CreativeStudio.template()).unwrap(),
             grants: roster.actors.map(|actor| Grant {
                 scope,
                 actor,
@@ -177,8 +207,10 @@ impl Participant {
     fn suspend(self) -> Offline {
         let mut checkpoint = Checkpoint::new();
         let id = self.group.group_id().clone();
+        let workspace_key = zeroize::Zeroizing::new(random_id());
         let local = Local {
             identity: std::mem::take(&mut *self.endpoint.export()),
+            workspace: self.workspace.seal(&workspace_key).unwrap(),
             minimum_generation: self
                 .grants
                 .map(|g| g.generation.checked_add(u64::from(!g.active)).unwrap()),
@@ -189,6 +221,7 @@ impl Participant {
             .unwrap();
         Offline {
             checkpoint,
+            workspace_key,
             id,
             fingerprint: self.endpoint.fingerprint(),
             me: self.me,
@@ -317,9 +350,19 @@ impl Participant {
         if source == Source::Checkpoint && (1..=grant.generation).contains(&event.generation) {
             grant.generation = event.generation;
         }
+        let Ok(Surface::PixelBoard(view)) = self.workspace.launch(TOOL) else {
+            return Err("local review required");
+        };
         self.board
             .apply(&event, actor, &grant)
             .map_err(|_| "permission or edit")?;
+        if source == Source::Live
+            && let Action::Pixel { x, y, .. } = event.action
+        {
+            // Project the winning value, which may differ from this edit.
+            view.paint(x.into(), y.into(), self.board.pixel(x, y).unwrap())
+                .unwrap();
+        }
         self.clock = self.clock.max(counter);
         Ok(())
     }
@@ -328,6 +371,13 @@ impl Participant {
         let incoming = ship(&via.endpoint, &self.endpoint, wire).await;
         self.apply(pins, &incoming).unwrap()
     }
+}
+
+fn random_id() -> Id {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut bytes = [0; 32];
+    SystemRandom::new().fill(&mut bytes).unwrap();
+    bytes
 }
 
 fn group() -> ([Participant; 3], [CredentialWithKey; 3]) {
@@ -340,20 +390,14 @@ fn group() -> ([Participant; 3], [CredentialWithKey; 3]) {
     let (ga, gb, gc) = three_member_group(&a, &b, &c);
     // Per-instance random pseudonyms assigned by the test host. No MLS
     // credential or device name is exposed to the app.
-    let random = || {
-        use ring::rand::{SecureRandom, SystemRandom};
-        let mut bytes = [0; 32];
-        SystemRandom::new().fill(&mut bytes).unwrap();
-        bytes
-    };
-    let actors = [random(), random(), random()];
+    let actors = [random_id(), random_id(), random_id()];
     let scope = Scope {
-        room: random(),
-        instance: random(),
+        room: random_id(),
+        instance: random_id(),
         package: Package::PixelBoard,
     };
     let members = [(0, a, ga), (1, b, gb), (2, c, gc)].map(|(i, device, group)| {
-        Participant::new(
+        let mut client = Participant::new(
             device,
             group,
             i,
@@ -363,20 +407,22 @@ fn group() -> ([Participant; 3], [CredentialWithKey; 3]) {
                 actors,
             },
             Endpoint::generate().unwrap(),
-        )
+        );
+        // Synthetic initial local review is independent of write grants.
+        client
+            .workspace
+            .review(Application::PixelBoard, AppReview::Enabled)
+            .unwrap();
+        client
     });
     (members, pins)
 }
 
 #[tokio::test]
 async fn workspace_survives_alternating_disconnects_and_exports_only_the_layout() {
-    let mut workspace = Launcher::new(&BundledTemplate::CreativeStudio.template()).unwrap();
-    let tool = Panel::Application(Application::PixelBoard);
-    workspace
-        .review(Application::PixelBoard, AppReview::Enabled)
-        .unwrap();
-    workspace.preferences_mut().compact = true;
     let ([mut alice, mut bob, mut charlie], pins) = group();
+    alice.workspace.preferences_mut().compact = true;
+    let original = alice.workspace.manifest().id();
     for client in [&mut alice, &mut bob, &mut charlie] {
         for grant in &mut client.grants {
             grant.active = true;
@@ -409,7 +455,9 @@ async fn workspace_survives_alternating_disconnects_and_exports_only_the_layout(
     alice.deliver(&charlie, &pins, &delayed_c).await;
     let saved_alice = alice.suspend();
     let solo = charlie.paint(4, 6);
-    let mut bob = saved_bob.resume(&pins, [Some(1); 3]).unwrap();
+    let mut bob = saved_bob
+        .resume(&pins, [Some(1); 3], AppReview::Enabled)
+        .unwrap();
     // Bob can obtain Alice's original ciphertext from Charlie while she is
     // absent, and still authenticate Alice as the sender.
     assert_eq!(bob.deliver(&charlie, &pins, &while_away).await, 0);
@@ -422,7 +470,11 @@ async fn workspace_survives_alternating_disconnects_and_exports_only_the_layout(
     charlie.deliver(&bob, &pins, &late_chat).await;
     let late_c = charlie.paint(6, 8);
     bob.deliver(&charlie, &pins, &late_c).await;
-    let mut alice = saved_alice.resume(&pins, [Some(1); 3]).unwrap();
+    let mut alice = saved_alice
+        .resume(&pins, [Some(1); 3], AppReview::Enabled)
+        .unwrap();
+    assert_eq!(alice.workspace.manifest().id(), original);
+    assert!(alice.workspace.preferences().compact);
     alice.deliver(&charlie, &pins, &solo).await;
     assert_eq!(alice.deliver(&charlie, &pins, &late_b).await, 1);
     assert_eq!(alice.deliver(&charlie, &pins, &late_chat).await, 1);
@@ -441,18 +493,14 @@ async fn workspace_survives_alternating_disconnects_and_exports_only_the_layout(
     assert_eq!(alice.board.pixel(3, 2), Some(winner));
     assert_eq!(alice.board.pixel(6, 2), Some(8));
 
-    let Surface::PixelBoard(board) = workspace.launch(tool).unwrap() else {
-        unreachable!()
-    };
-    for y in 0..16 {
-        for x in 0..16 {
-            board
-                .paint(x, y, alice.board.pixel(x as u8, y as u8).unwrap())
-                .unwrap();
-        }
+    for client in [&mut alice, &mut bob, &mut charlie] {
+        let Surface::PixelBoard(board) = client.workspace.launch(TOOL).unwrap() else {
+            unreachable!()
+        };
+        assert_eq!(board.pixel(3, 2), Some(winner));
+        assert_eq!(board.pixel(6, 2), Some(8));
     }
-    assert_eq!(board.pixel(6, 2), Some(8));
-    let portable = workspace.export_json().unwrap();
+    let portable = alice.workspace.export_json().unwrap();
     assert_eq!(
         portable,
         BundledTemplate::CreativeStudio
@@ -461,16 +509,16 @@ async fn workspace_survives_alternating_disconnects_and_exports_only_the_layout(
             .unwrap()
     );
     let mut fresh = Launcher::import_json(&portable).unwrap();
-    assert_ne!(workspace.manifest().id(), fresh.manifest().id());
+    assert_ne!(original, fresh.manifest().id());
     assert!(!fresh.preferences().compact);
     assert!(matches!(
-        fresh.launch(tool),
+        fresh.launch(TOOL),
         Err(LaunchError::ReviewRequired)
     ));
     fresh
         .review(Application::PixelBoard, AppReview::Enabled)
         .unwrap();
-    let Surface::PixelBoard(blank) = fresh.launch(tool).unwrap() else {
+    let Surface::PixelBoard(blank) = fresh.launch(TOOL).unwrap() else {
         unreachable!()
     };
     assert_eq!(blank.pixel(6, 2), Some(0));
@@ -486,7 +534,7 @@ fn restart_never_restores_app_grants() {
     alice.grants[0].active = true;
     alice.paint(1, 3);
     assert!(matches!(
-        alice.suspend().resume(&pins, [None; 3]),
+        alice.suspend().resume(&pins, [None; 3], AppReview::Enabled),
         Err("permission or edit")
     ));
 }
@@ -501,7 +549,10 @@ fn deferred_edits_require_current_consent_even_after_reapproval() {
     let first = alice.paint(1, 2);
     let second = alice.paint(1, 3);
     assert_eq!(bob.apply(&pins, &first), Err("permission or edit"));
-    let mut bob = bob.suspend().resume(&pins, [Some(2), None, None]).unwrap();
+    let mut bob = bob
+        .suspend()
+        .resume(&pins, [Some(2), None, None], AppReview::Enabled)
+        .unwrap();
     assert_eq!(bob.board.pixel(0, 2), Some(1));
     assert_eq!(bob.apply(&pins, &second), Err("permission or edit"));
     assert_eq!(bob.board.pixel(1, 2), Some(0));
@@ -515,15 +566,45 @@ fn reject_reordered_roster_and_regressed_authority() {
     let ([alice, mut bob, _], mut pins) = group();
     pins.swap(1, 2);
     assert!(matches!(
-        alice.suspend().resume(&pins, [Some(1); 3]),
+        alice
+            .suspend()
+            .resume(&pins, [Some(1); 3], AppReview::Enabled),
         Err("roster changed")
     ));
     pins.swap(1, 2);
     bob.grants[0].generation = 2;
     assert!(matches!(
-        bob.suspend().resume(&pins, [Some(1); 3]),
+        bob.suspend()
+            .resume(&pins, [Some(1); 3], AppReview::Enabled),
         Err("stale approval")
     ));
+}
+
+#[test]
+fn restore_rejects_divergent_pixels_or_missing_local_review() {
+    let ([mut alice, mut bob, _], pins) = group();
+    alice.grants[0].active = true;
+    bob.grants[0].active = true;
+    bob.apply(&pins, &alice.paint(0, 1)).unwrap();
+    let Surface::PixelBoard(board) = alice.workspace.launch(TOOL).unwrap() else {
+        unreachable!()
+    };
+    board.paint(0, 2, 5).unwrap();
+    // Only Alice was granted write access before suspension.
+    let approvals = [Some(1), None, None];
+    assert_eq!(
+        alice
+            .suspend()
+            .resume(&pins, approvals, AppReview::Enabled)
+            .err(),
+        Some("inconsistent board")
+    );
+    assert_eq!(
+        bob.suspend()
+            .resume(&pins, approvals, AppReview::Declined)
+            .err(),
+        Some("local review required")
+    );
 }
 
 #[test]

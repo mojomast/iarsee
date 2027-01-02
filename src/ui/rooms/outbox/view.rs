@@ -120,6 +120,10 @@ impl Iarsee {
                 .child(button("Details match · Open offline", Reveal, true)),
             State::Preview(state, page) => panel
                 .child(tag("OFFLINE REVIEW · READ ONLY", t.secondary))
+                .child(devices(&state.binding))
+                .when(!rooms.binding.is_some_and(|live| live.peer_pin == state.binding.peer_pin), |p| {
+                    p.child(note("These saved messages belong to a different peer.").text_color(rgb(t.warning)))
+                })
                 .child(history(state, *page, false)),
             State::RetryWrite(write) => panel
                 .child(note("Retry the same save to avoid a duplicate. Closing discards this unsaved view. Check the queue before entering the text again."))
