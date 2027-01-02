@@ -5,6 +5,7 @@ mod apps;
 mod bundled;
 #[cfg(not(target_family = "wasm"))]
 mod launcher;
+mod personal;
 
 pub use apps::{Checklist, PixelBoard};
 pub use bundled::BundledTemplate;
@@ -12,6 +13,7 @@ pub use bundled::BundledTemplate;
 pub use launcher::{
     AppReview, Entry, LaunchError, Launcher, Placement, Surface, WindowBounds, SEALED_BYTES,
 };
+pub use personal::{PersonalLayout, WindowRect};
 
 use serde::{Deserialize, Deserializer, Serialize};
 use std::{collections::HashSet, fmt, num::NonZeroU32};
