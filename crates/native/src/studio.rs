@@ -195,7 +195,7 @@ impl Drop for Studio {
             project,
             digest,
             instance,
-            state: State::Live(live, Step::Active),
+            state: State::Live(live, _),
         }) = self.current.take()
         {
             let _ = slot.set(Recovery {
@@ -622,7 +622,7 @@ mod tests {
     }
 
     #[test]
-    fn only_active_checkpoints_survive_and_stop_retires_retry() {
+    fn interrupted_recovery_retains_history_but_never_consent_or_stopped_instances() {
         let (mut a, mut b) = pair();
         b.remote(share(&mut a)).unwrap();
         assert!(checkpoint(a).is_none());
@@ -635,7 +635,13 @@ mod tests {
         peer.restore(&right).unwrap();
         let id = Some(fresh.snapshot().unwrap().instance);
         let consent = peer.local(Request::Approve, id).unwrap();
-        assert!(checkpoint(peer).is_none());
+        let again = checkpoint(peer).unwrap();
+        let mut next = Studio::new(RoomId([9; 16]), true);
+        next.restore(&again).unwrap();
+        let review = next.snapshot().unwrap();
+        assert_ne!(Some(review.instance), id);
+        assert_eq!(review.phase, Phase::Recovery);
+        assert!(next.local(Request::Sync, Some(review.instance)).is_err());
         fresh.local(Request::Stop, id).unwrap();
         fresh.remote(consent).unwrap();
         assert!(fresh.restore(&left).is_err());

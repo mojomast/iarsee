@@ -86,8 +86,14 @@ One project fits per room. A compact definition can use 2,031 bytes plus
 17 bytes of offer metadata. Larger projects remain usable offline. Editing
 a draft leaves the live definition unchanged. **Stop sharing** invalidates
 queued controls; writes already in progress and copies cannot be recalled.
-Leaving or losing the connection ends live state. A new room needs a new
-offer and approvals; votes and counters start over.
+Leaving or closing the client ends live state. After a connection loss,
+keep both clients open and [reconnect](../GUIDE.md#reconnect-after-an-interruption).
+If both devices retained the same instance, open **Live Studio** on each,
+review the definition and choose **Renew sharing**. After both approve,
+each person chooses **Sync my earlier edits**. This sends their own history,
+including superseded votes and edits that may have missed confirmation.
+Controls return after both histories validate. Another interruption requires
+fresh approvals. Discard recovery to start over with a new offer.
 
 ## Keep or share a project
 

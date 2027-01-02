@@ -103,6 +103,7 @@ struct Session {
     checklist: apps::ChecklistSlots,
     displayed: [Option<[u8; 16]>; 2],
     studio: Option<([u8; 16], studio::Phase)>,
+    studio_deciding: bool,
     checkpoint: Arc<OnceLock<studio::Recovery>>,
     retired: Option<[u8; 16]>,
     next: u64,
@@ -316,6 +317,7 @@ impl Service {
             checklist,
             displayed: [None; 2],
             studio: None,
+            studio_deciding: false,
             retired: None,
             next: 1,
             connected: false,
@@ -353,6 +355,13 @@ impl Service {
         if expected != s.studio.map(|(id, _)| id) {
             return Err("The Studio instance changed. Review it again.".into());
         }
+        let decision = matches!(
+            request,
+            Request::Share(_) | Request::Approve | Request::Sync
+        );
+        if decision && s.studio_deciding {
+            return Err(BUSY.into());
+        }
         match (&request, s.studio) {
             (Request::Share(project), None) => {
                 iarsee_studio::export(project)?;
@@ -372,7 +381,9 @@ impl Service {
         }
         s.commands
             .try_send(Command::Studio(expected, Box::new(request)))
-            .map_err(|_| BUSY.into())
+            .map_err(|_| BUSY)?;
+        s.studio_deciding |= decision;
+        Ok(())
     }
 
     pub fn send(&mut self, text: &str) -> Result<u64, String> {
@@ -422,8 +433,13 @@ impl Service {
                 {
                     *next = None;
                 }
-                s.studio = next.as_ref().map(|state| (state.instance, state.phase));
+                let displayed = next.as_ref().map(|state| (state.instance, state.phase));
+                if displayed != s.studio || displayed.is_none() {
+                    s.studio_deciding = false;
+                }
+                s.studio = displayed;
             }
+            Event::StudioError(_) => s.studio_deciding = false,
             Event::Apps(ref mut snapshot) => {
                 snapshot.reconcile(&s.gate, &mut s.requested);
                 s.checklist.observe(snapshot);
@@ -443,7 +459,10 @@ impl Service {
                     if let Some(prior) = &mut self.interrupted
                         && let Some(saved) = s.checkpoint.get()
                         && Some(saved.instance) != s.retired
-                        && s.studio == Some((saved.instance, studio::Phase::Active))
+                        && s.studio.is_some_and(|(id, phase)| {
+                            id == saved.instance
+                                && !matches!(phase, studio::Phase::Offered | studio::Phase::Review)
+                        })
                     {
                         prior.studio = Some(s.checkpoint.clone());
                     }
@@ -536,14 +555,33 @@ async fn handshake(
         attempt.extend_hello(&mut hello);
     }
     let prefix_len = hello.len();
+    let prior = retry
+        .as_ref()
+        .and_then(|a| a.studio.as_ref())
+        .and_then(|s| s.get());
+    if let Some(saved) = prior {
+        hello.push(0);
+        hello.extend_from_slice(&saved.instance);
+    }
     hello.extend_from_slice(name.as_bytes());
     write(&mut channel, &hello).await?;
     let peer = timeout(IO_LIMIT, read(&mut channel))
         .await
         .map_err(|_| EndReason::Interrupted)??;
-    let name = peer
+    let suffix = peer
         .strip_prefix(&hello[..prefix_len])
-        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        .ok_or(EndReason::Protocol)?;
+    // A NUL cannot start a display name. Advertise only the previous
+    // instance inside the authenticated retry, never its edits or grants.
+    let (remote_copy, bytes) = match (retry.is_some(), suffix) {
+        (true, [0, rest @ ..]) => {
+            let (id, bytes) = rest.split_at_checked(16).ok_or(EndReason::Protocol)?;
+            (Some(id), bytes)
+        }
+        _ => (None, suffix),
+    };
+    let name = std::str::from_utf8(bytes)
+        .ok()
         .filter(|s| printable(s, 64))
         .ok_or(EndReason::Protocol)?;
     if let Some(attempt) = &retry {
@@ -558,11 +596,8 @@ async fn handshake(
         .map_err(|_| EndReason::Protocol)?;
     let mut apps = Apps::new(id, local_pin, remote, creator, gate);
     apps.studio.checkpoint_on_drop(checkpoint);
-    if let Some(prior) = retry
-        .as_ref()
-        .and_then(|a| a.studio.as_ref())
-        .and_then(|s| s.get())
-    {
+    let mismatch = prior.map(|saved| saved.instance.as_slice()) != remote_copy;
+    if let Some(prior) = prior.filter(|_| !mismatch) {
         apps.studio
             .restore(prior)
             .map_err(|_| EndReason::Protocol)?;
@@ -570,7 +605,13 @@ async fn handshake(
     events
         .try_send(Event::Connected(name.to_owned()))
         .map_err(|_| EndReason::Limit)?;
-    if apps.studio.snapshot().is_some() {
+    if mismatch {
+        events
+            .try_send(Event::StudioError(
+                "Studio recovery copies did not match. Share a fresh project to start over.".into(),
+            ))
+            .map_err(|_| EndReason::Limit)?;
+    } else if apps.studio.snapshot().is_some() {
         publish_studio(&apps.studio, events)?;
     }
     Ok((channel, room, apps))
