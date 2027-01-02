@@ -62,8 +62,9 @@ def main():
         windows_names.add(name.lower())
     required = {
         *(f"sdk/{leaf}" for leaf in (
-            "Cargo.toml", "Cargo.lock", "README.md", "src/lib.rs", "src/shared.rs",
+            "Cargo.toml", "Cargo.lock", "README.md", "QUICKSTART.md", "src/lib.rs", "src/shared.rs",
             "src/lifecycle.rs", "src/transfer.rs", "examples/shared_boards.rs",
+            "examples/shared_decisions.rs",
             "src/shared/poll.rs", "src/shared/pixel_board.rs", "src/shared/checklist.rs",
             "src/shared/sequencer.rs", "examples/shared_poll.rs", "examples/shared_sequencer.rs",
             "examples/shared_dashboard.rs", "tests/shared.rs", "tests/checkpoints.rs")),

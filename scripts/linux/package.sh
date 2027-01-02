@@ -91,7 +91,7 @@ install -m 0755 sdk/beacon/target/release/beacon "$RESOURCES/plugins/beacon/beac
 stage_native_manifest sdk/beacon/plugin.toml "$RESOURCES/plugins/beacon/plugin.toml" beacon
 
 cp -r sdk/{src,examples,spark} "$RESOURCES/sdk/"
-install -m 0644 sdk/{Cargo.toml,Cargo.lock,README.md} "$RESOURCES/sdk/"
+install -m 0644 sdk/{Cargo.toml,Cargo.lock,README.md,QUICKSTART.md} "$RESOURCES/sdk/"
 cp -r sdk/beacon/src "$RESOURCES/sdk/beacon/"
 install -m 0644 sdk/beacon/{Cargo.toml,Cargo.lock,LICENSE,README.md,THIRD_PARTY_NOTICES.md,DEPENDENCY_LICENSES.txt} \
   "$RESOURCES/sdk/beacon/"

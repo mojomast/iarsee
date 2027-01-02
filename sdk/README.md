@@ -1,4 +1,8 @@
-# Native plugin SDK for iarsee 0.2.0
+# Native plugin SDK for iarsee 0.2.1-alpha.1
+
+Start with the [offline collaborative poll](QUICKSTART.md). This development
+build keeps the existing plugin protocol. The lifecycle and transfer modules
+are experimental host models; neither grants access to a live room.
 
 `iarsee-sdk` is a standalone Rust crate for native iarsee plugins. From a
 neighboring crate, add `iarsee-sdk = { path = "../sdk" }` to `[dependencies]`.

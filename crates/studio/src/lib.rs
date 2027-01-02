@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 pub mod assistant;
+pub mod compare;
 pub mod explorer;
 pub mod live;
 pub mod review;

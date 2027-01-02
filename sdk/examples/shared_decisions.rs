@@ -58,17 +58,18 @@ impl SharedApp for Decisions {
         if usize::from(edit.slot) >= MAX_PROPOSALS {
             return Err(Error::InvalidOperation);
         }
-        if let Action::Propose(title) = &edit.action {
-            if title.len() > TITLE_BYTES
-                || title.trim().is_empty()
-                || title.chars().any(|c| {
-                    c.is_control()
-                        || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}'
+        let Action::Propose(title) = &edit.action else {
+            return Ok(());
+        };
+        if title.len() > TITLE_BYTES
+            || title.trim().is_empty()
+            || title.chars().any(|c| {
+                c.is_control()
+                    || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}'
                             | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{206f}')
-                })
-            {
-                return Err(Error::InvalidOperation);
-            }
+            })
+        {
+            return Err(Error::InvalidOperation);
         }
         Ok(())
     }

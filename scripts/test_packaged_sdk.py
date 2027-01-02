@@ -17,10 +17,11 @@ stage = checker["stage"]
 
 # Independent of the checker's allowlist so dropping a shipped file fails the test.
 INVENTORY = {
-    "Cargo.toml", "Cargo.lock", "README.md", "poll.toml", "spark.toml",
+    "Cargo.toml", "Cargo.lock", "README.md", "QUICKSTART.md", "poll.toml", "spark.toml",
     "src/lib.rs", "src/shared.rs", "src/shared/checklist.rs", "src/shared/pixel_board.rs",
     "src/shared/poll.rs", "src/shared/sequencer.rs",
     "src/lifecycle.rs", "src/transfer.rs", "examples/shared_boards.rs",
+    "examples/shared_decisions.rs",
     "examples/poll.rs", "examples/spark.rs", "examples/shared_poll.rs",
     "examples/shared_sequencer.rs", "examples/shared_dashboard.rs",
     "tests/shared.rs", "tests/checkpoints.rs",
@@ -125,13 +126,14 @@ class PackagedSdkTests(unittest.TestCase):
         checker["check"](self.destination, self.target)
         commands = [call.args[0] for call in self.run_process.call_args_list]
         self.assertEqual([cmd[1] for cmd in commands],
-                         ["test", "run", "run", "run", "run", "new", "generate-lockfile", "test", "run"])
+                         ["test", "run", "run", "run", "run", "run", "new", "generate-lockfile", "test", "run"])
         self.assertIn("--all-targets", commands[0])
-        self.assertEqual([cmd[-2:] for cmd in commands[1:5]], [
+        self.assertEqual([cmd[-2:] for cmd in commands[1:6]], [
             ["--example", "shared_poll"],
             ["--example", "shared_sequencer"],
             ["--example", "shared_dashboard"],
             ["--example", "shared_boards"],
+            ["--example", "shared_decisions"],
         ])
         self.assertIn(b'iarsee-sdk = { path = "../sdk" }', (self.starter / "Cargo.toml").read_bytes())
         self.assertEqual((self.starter / "src/main.rs").read_text(encoding="utf-8"),
