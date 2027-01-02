@@ -329,6 +329,54 @@ fn conflicting_wire_or_another_route_cannot_authorize_retry() {
 }
 
 #[test]
+fn unavailable_inbox_before_mls_open_retries_after_queue_restart() {
+    let (_queue_dir, queue_path) = database();
+    let (_inbox_dir, inbox_path) = database();
+    let (queue_key, inbox_key) = (secret(), secret());
+    let a = Device::new("alice");
+    let b = Device::new("bob");
+    let (sender, recipient) = (a.pin(), b.pin());
+    let mut queue = Mailbox::new(sender.clone(), recipient.clone());
+    let item = a.seal(&recipient, &b.publish().unwrap(), 7, TEXT).unwrap();
+    queue.put(a.caller(), &item).unwrap();
+    drop(a);
+    drop(initialize(&inbox_path, &inbox_key, &queue));
+    Writer::create(&queue_path, &queue_key, queue)
+        .unwrap()
+        .commit()
+        .unwrap();
+
+    let reopen = |now| Writer::reopen(&queue_path, &queue_key, &sender, &recipient, now).unwrap();
+    let deliver = |writer: &mut Writer| {
+        let mut store =
+            Store::open_existing(&inbox_path, *inbox_key).map_err(|_| Failure::Storage)?;
+        let seen = Inbox::accept(&mut store, &writer.mailbox, &b)?;
+        stage_ack(writer, &b.session(), &sender, &seen)
+    };
+
+    // Move the closed database out of reach before touching the one-time Welcome.
+    let offline = inbox_path.with_extension("offline");
+    std::fs::rename(&inbox_path, &offline).unwrap();
+    let mut first = reopen(10);
+    assert_eq!(deliver(&mut first), Err(Failure::Storage));
+    assert!(!inbox_path.exists());
+    assert!(first.mailbox.peek(b.caller()).unwrap() == Some(&item));
+    drop(first);
+
+    std::fs::rename(&offline, &inbox_path).unwrap();
+    let mut retry = reopen(20);
+    assert_eq!(retry.revision, 1);
+    assert!(retry.mailbox.peek(b.caller()).unwrap() == Some(&item));
+    deliver(&mut retry).unwrap();
+    let store = Store::open_existing(&inbox_path, *inbox_key).unwrap();
+    let (revision, inbox) = Inbox::read(&store, &sender, &recipient).unwrap();
+    assert_eq!((revision, inbox.records.len()), (2, 1));
+    assert!(inbox.records[0].wire == item && inbox.records[0].body == TEXT);
+    assert_eq!(retry.commit().unwrap(), 2);
+    assert!(reopen(30).mailbox.peek(b.caller()).unwrap().is_none());
+}
+
+#[test]
 fn crash_after_open_before_inbox_commit_leaves_no_ack_authority() {
     let (_dir, path) = database();
     let key = secret();

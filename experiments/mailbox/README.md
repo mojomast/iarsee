@@ -80,7 +80,14 @@ the encrypted inbox without opening the Welcome again.
 | The queue committed the ACK but its reply was lost. ID 9 is now first. | Leave ID 9 alone. An empty queue also needs no ACK. Absence alone cannot distinguish deletion from expiry. |
 | Same ID with changed bytes, an earlier head, mismatched pins, unreadable store or missing record | Withhold the retry. Never substitute a new head for the observed one. |
 
-**Crash before inbox commit:** The test discards the opened body and volatile
+**Storage unavailable before MLS open:** The test moves the closed inbox file
+aside. Opening the existing store fails, leaving the exact queue head intact
+with no ACK. It restores the file and reopens the queue, then verifies one
+committed inbox record and persisted removal. This restarts storage handles
+only: Bob retains his original provider and unused private KeyPackage state.
+Restoring file access cannot replace those keys or undo a consumed Welcome.
+
+**Crash after MLS open but before inbox commit:** The test discards the opened body and volatile
 device state before saving. Reopening the empty inbox supplies no evidence
 of acceptance, so the message stays unacknowledged. A replacement device
 cannot decrypt it. The head can block delivery until expiry and the body can
