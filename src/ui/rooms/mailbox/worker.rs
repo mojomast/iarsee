@@ -1,6 +1,6 @@
 //! One bounded, blocking worker per exclusively leased profile. No desktop
 //! credentials, invitations or private endpoint state are stored in actions.
-use super::{Panel, adapter::*};
+use super::{Panel, adapter::*, handoff};
 use irc_mailbox::{
     client::Failure,
     persistent::{Binding, Delivery, Endpoint as Store, Error, State},
@@ -51,7 +51,7 @@ pub trait Host: Send + 'static {
     fn save_package(&mut self, package: Vec<u8>) -> bool;
 }
 
-fn hash(bytes: &[u8]) -> Pin {
+pub(super) fn hash(bytes: &[u8]) -> Pin {
     digest::digest(&digest::SHA256, bytes)
         .as_ref()
         .try_into()
@@ -60,37 +60,9 @@ fn hash(bytes: &[u8]) -> Pin {
 
 impl Profile {
     fn valid(&self) -> bool {
-        let r = self.route;
-        if !self.directory.is_absolute()
-            || !r.valid(r.desktop)
-            || self.local.role != r.local
-            || self.local.role == self.peer.role
-        {
-            return false;
-        }
-        let (sender, recipient) = match r.local {
-            Role::Sender => (&self.local, &self.peer),
-            Role::Recipient => (&self.peer, &self.local),
-        };
-        let card = |value: &str, expected| {
-            crate::native::inspect_card(value)
-                .is_ok_and(|s| s == crate::native::display_pin(expected))
-        };
-        let mls = |b: &Binding, expected| {
-            serde_json::to_vec(&b.pin).is_ok_and(|bytes| hash(&bytes) == expected)
-        };
-        card(&self.service, r.service)
-            && card(&sender.card, r.sender_tls)
-            && card(&recipient.card, r.recipient_tls)
-            && mls(sender, r.sender_mls)
-            && mls(recipient, r.recipient_mls)
-            && irc_mailbox::registration(
-                &sender.card,
-                sender.pin.clone(),
-                &recipient.card,
-                recipient.pin.clone(),
-            )
-            .is_ok()
+        self.directory.is_absolute()
+            && handoff::route(self.route.desktop, &self.local, &self.peer, &self.service)
+                == Some(self.route)
     }
 
     fn matches(&self, (local, peer, service): (&Binding, &Binding, &str)) -> bool {
@@ -105,7 +77,7 @@ struct Job {
 }
 
 enum Message {
-    Work(Job),
+    Work(Box<Job>),
     Reset,
 }
 struct Bridge(SyncSender<Message>);
@@ -114,11 +86,11 @@ impl Endpoint for Bridge {
     fn start(&mut self, intent: Intent, reply: SyncSender<Event>, cancel: Receiver<()>) {
         if self
             .0
-            .try_send(Message::Work(Job {
+            .try_send(Message::Work(Box::new(Job {
                 intent,
                 reply: reply.clone(),
                 cancel,
-            }))
+            })))
             .is_err()
         {
             let _ = reply.try_send(Event::Unavailable);
@@ -153,7 +125,7 @@ impl Panel {
         let worker = Worker {
             profile,
             keys,
-            host,
+            host: panel.slot.wrap(host),
             revision: None,
             current: None,
             blocked: false,
@@ -293,6 +265,10 @@ impl Worker {
         if ep.binding() != &p.local || ep.revision() != rev {
             return Err(Event::Changed);
         }
+        if rev != 1 {
+            ep.verify_route(&p.local, &p.peer, &p.service)
+                .map_err(local)?;
+        }
         self.revision = Some(rev);
         Ok(ep)
     }
@@ -301,6 +277,14 @@ impl Worker {
         let rev = self.revision.ok_or(Event::Reconcile)?;
         let next = ep.revision();
         ep.state().map_err(|_| Event::Reconcile)?;
+        if next != 1 {
+            ep.verify_route(
+                &self.profile.local,
+                &self.profile.peer,
+                &self.profile.service,
+            )
+            .map_err(|_| Event::Reconcile)?;
+        }
         if next < rev
             || (next > rev && !self.host.advance(&self.profile, rev, next))
             || self.host.retained(&self.profile) != Some(next)
@@ -372,7 +356,7 @@ impl Worker {
                 }
                 let scope = self.scope()?;
                 self.current = Some(Grant::Compare(scope, *setup));
-                return Ok(Some(Event::Candidate(scope)));
+                return Ok(Some(Event::Candidate(Box::new(scope))));
             }
             Intent::Reopen(s)
             | Intent::Provision(s)
@@ -405,7 +389,7 @@ impl Worker {
                 .map(|(id, b)| record(id, b))
                 .collect::<ResultOf<_>>()?;
             self.current = Some(Grant::Prune(scope, count));
-            return Ok(Some(Event::Reviewed(Review { scope, selected })));
+            return Ok(Some(Event::Reviewed(Box::new(Review { scope, selected }))));
         }
         if let Intent::Once(_, Call::RecoverHead(id)) = job.intent {
             return self.ack(rt, rx, job, deferred, &mut ep, id);
@@ -434,7 +418,7 @@ impl Worker {
         }
         let snapshot = self.snapshot(&mut ep, outgoing, status)?;
         self.current = Some(Grant::Manage(snapshot.scope));
-        Ok(Some(Event::Loaded(snapshot)))
+        Ok(Some(Event::Loaded(Box::new(snapshot))))
     }
 
     fn apply(&mut self, rt: &Runtime, ep: &mut Store, job: &Job) -> ResultOf<Outcome> {
@@ -572,16 +556,20 @@ impl Worker {
         let invite = self.invitation(Call::RecoverHead(id), &job.cancel)?;
         let Some(authority) = once(rt, &job.cancel, ep.prepare_ack(&invite))? else {
             self.current = Some(Grant::Manage(scope));
-            return Ok(Some(Event::Loaded(Snapshot {
+            return Ok(Some(Event::Loaded(Box::new(Snapshot {
                 contents: match preview.contents {
                     Contents::Inbox(rows, _) => Contents::Inbox(rows, Receive::NoHead),
                     _ => return Err(Event::Changed),
                 },
                 ..preview
-            })));
+            }))));
         };
         active(&job.cancel)?;
-        if job.reply.try_send(Event::Loaded(preview)).is_err() {
+        if job
+            .reply
+            .try_send(Event::Loaded(Box::new(preview)))
+            .is_err()
+        {
             return Ok(None);
         }
         let Ok(next) = rx.recv_timeout(Duration::from_secs(90)) else {
@@ -602,6 +590,12 @@ impl Worker {
             if self.host.retained(&self.profile) != self.revision {
                 return Err(Event::Reconcile);
             }
+            ep.verify_route(
+                &self.profile.local,
+                &self.profile.peer,
+                &self.profile.service,
+            )
+            .map_err(local)?;
             let invite = self.invitation(Call::SendAck(id), &send.cancel)?;
             once(rt, &send.cancel, authority.send(&invite))
         })()
@@ -609,7 +603,7 @@ impl Worker {
             self.reconcile(ep)?;
             let snapshot = self.snapshot(ep, Outgoing::Uncertain, Some(Receive::Acknowledged))?;
             self.current = Some(Grant::Manage(snapshot.scope));
-            Ok(Event::Loaded(snapshot))
+            Ok(Event::Loaded(Box::new(snapshot)))
         });
         if matches!(result, Err(Event::Reconcile)) {
             self.blocked = true;
@@ -639,7 +633,6 @@ mod tests {
 
     struct Local {
         revision: u64,
-        package: Option<Vec<u8>>,
     }
 
     impl Host for Local {
@@ -655,7 +648,7 @@ mod tests {
             panic!("unexpected network intent")
         }
         fn take_package(&mut self) -> Option<(u64, Vec<u8>)> {
-            self.package.take().map(|p| (17, p))
+            panic!("custody must never provide a package")
         }
         fn save_package(&mut self, _: Vec<u8>) -> bool {
             panic!("wrong role")
@@ -686,6 +679,24 @@ mod tests {
     }
 
     #[test]
+    fn handoff_is_one_shot_and_cannot_fall_back_to_custody() {
+        let slot = handoff::Slot::default();
+        let mut host = slot.wrap(Box::new(Local { revision: 1 }));
+        let input = || handoff::Decision::Contact(Call::RecoverHead(8), Text::new("test".into()));
+        assert!(slot.put(input()));
+        assert!(!slot.put(input()));
+        assert!(host.take_invitation(Call::SendAck(8)).is_none());
+        assert!(host.take_invitation(Call::RecoverHead(8)).is_none());
+        assert!(slot.put(input()));
+        assert!(host.take_invitation(Call::RecoverHead(8)).is_some());
+        assert!(host.take_invitation(Call::RecoverHead(8)).is_none());
+        assert!(host.take_package().is_none());
+        assert!(host.save_package(vec![1, 2]));
+        assert!(!host.save_package(vec![3]));
+        assert!(matches!(slot.take(),Some(handoff::Decision::Export(v)) if v==[1,2]));
+    }
+
+    #[test]
     fn real_local_store_seals_reopens_and_rejects_stale_or_unverified_changes() {
         let root = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
         let dir = || tempfile::tempdir_in(root.path()).unwrap();
@@ -712,12 +723,21 @@ mod tests {
             .card
             .clone();
         let peer = recipient.binding().clone();
+        let code = handoff::endpoint(&peer).unwrap();
+        assert!(handoff::parse_endpoint(&code) == Some(peer.clone()));
+        assert!(handoff::parse_endpoint(&(code + "!")).is_none());
+        assert!(handoff::registration(&peer, &peer).is_none());
+        assert!(handoff::registration(&local, &peer) == handoff::registration(&peer, &local));
         recipient
             .review(local.clone(), &service)
             .unwrap()
             .confirm()
             .unwrap();
         let package = recipient.publish().unwrap();
+        assert!(recipient.verify_route(&peer, &local, &service).is_ok());
+        let mut different = local.clone();
+        different.pin = peer.pin.clone();
+        assert!(recipient.verify_route(&peer, &different, &service).is_err());
         let owner = key();
         let route = Route {
             desktop: owner,
@@ -737,14 +757,7 @@ mod tests {
         };
         assert!(profile.valid());
         assert!(!route.valid(route.sender_tls));
-        let mut panel = Panel::persistent(
-            profile,
-            Some(keys),
-            Box::new(Local {
-                revision: 1,
-                package: Some(package),
-            }),
-        );
+        let mut panel = Panel::persistent(profile, Some(keys), Box::new(Local { revision: 1 }));
         let mut request = |intent| {
             let (reply, events) = mpsc::sync_channel(1);
             let (_cancel, stop) = mpsc::sync_channel(1);
@@ -754,9 +767,44 @@ mod tests {
         let Event::Candidate(setup) = request(Intent::Inspect { owner, setup: true }) else {
             panic!()
         };
-        let Event::Loaded(ready) = request(Intent::Provision(setup)) else {
+        let Event::Loaded(ready) = request(Intent::Provision(*setup)) else {
             panic!()
         };
+        let public = handoff::Package {
+            id: 17,
+            bytes: package,
+        }
+        .encode(Route {
+            local: Role::Recipient,
+            ..route
+        })
+        .unwrap();
+        let imported = handoff::Package::parse(&public, &ready).unwrap();
+        let mut wrong = ready.scope.route;
+        wrong.service = key();
+        let stale = Snapshot {
+            scope: Scope {
+                route: wrong,
+                ..ready.scope
+            },
+            contents: Contents::Send(None),
+            floor: 0,
+            published: false,
+            transition: None,
+        };
+        assert!(handoff::Package::parse(&public, &stale).is_none());
+        assert!(
+            handoff::Package::parse(
+                &public,
+                &Snapshot {
+                    scope: ready.scope,
+                    floor: 17,
+                    ..stale
+                }
+            )
+            .is_none()
+        );
+        assert!(panel.slot.put(handoff::Decision::Seal(imported)));
         let Event::Loaded(sealed) = request(Intent::SealLocally(
             ready.scope,
             Text::new("fixture".into()),
@@ -777,7 +825,7 @@ mod tests {
         }) else {
             panic!()
         };
-        let Event::Loaded(reopened) = request(Intent::Reopen(open)) else {
+        let Event::Loaded(reopened) = request(Intent::Reopen(*open)) else {
             panic!()
         };
         assert!(matches!(
@@ -796,7 +844,7 @@ mod tests {
         }) else {
             panic!()
         };
-        let Event::Loaded(again) = request(Intent::Reopen(open)) else {
+        let Event::Loaded(again) = request(Intent::Reopen(*open)) else {
             panic!()
         };
         assert!(again.transition == reopened.transition);
