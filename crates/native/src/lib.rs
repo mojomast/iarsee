@@ -22,7 +22,7 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     runtime::Handle,
-    sync::mpsc,
+    sync::{mpsc, watch},
     task::JoinHandle,
     time::{Instant, timeout},
 };
@@ -88,6 +88,7 @@ pub struct SessionBinding {
 struct Session {
     task: JoinHandle<()>,
     events: mpsc::Receiver<Event>,
+    writing: watch::Receiver<Option<u64>>,
     commands: mpsc::Sender<Command>,
     controls: mpsc::Sender<Command>,
     gate: Gate,
@@ -265,7 +266,13 @@ impl Service {
         let (commands, edits) = mpsc::channel(32);
         // One outstanding approval and one cancellation per built-in app.
         let (controls, priority) = mpsc::channel(4);
-        let rx = Commands { edits, priority };
+        // A transient write must never compete with receipts for event slots.
+        let (progress, writing) = watch::channel(None);
+        let rx = Commands {
+            edits,
+            priority,
+            progress,
+        };
         let checklist = apps::ChecklistSlots::new(matches!(start, Start::Create(..)));
         let (tx, events) = mpsc::channel(128);
         let gate = Gate::default();
@@ -287,6 +294,7 @@ impl Service {
         self.session = Some(Session {
             task,
             events,
+            writing,
             commands,
             controls,
             gate,
@@ -312,6 +320,12 @@ impl Service {
             .map_err(|_| BUSY)?;
         s.next += 1;
         Ok(id)
+    }
+    /// Best-effort local progress only. A fast write may finish between polls.
+    /// Only Submitted and Acknowledged confirm later delivery stages.
+    pub fn sending(&self) -> Option<u64> {
+        let session = self.session.as_ref().filter(|s| s.connected)?;
+        *session.writing.borrow()
     }
     pub fn leave(&mut self) {
         self.interrupted = None;
@@ -365,6 +379,7 @@ impl Service {
 struct Commands {
     priority: mpsc::Receiver<Command>,
     edits: mpsc::Receiver<Command>,
+    progress: watch::Sender<Option<u64>>,
 }
 
 impl Commands {
@@ -476,6 +491,48 @@ async fn write(w: &mut (impl AsyncWrite + Unpin), frame: &[u8]) -> Result<(), En
     .map_err(|_| EndReason::Interrupted)
 }
 
+async fn write_text(
+    writer: &mut (impl AsyncWrite + Unpin),
+    frame: &[u8],
+    id: u64,
+    progress: &watch::Sender<Option<u64>>,
+) -> Result<(), EndReason> {
+    progress.send_replace(Some(id));
+    let result = write(writer, frame).await;
+    progress.send_replace(None);
+    result
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn sending_only_identifies_the_active_text_write_until_success_or_failure() {
+    let (progress, writing) = watch::channel(None);
+    for interrupt in [false, true] {
+        let (mut writer, mut reader) = tokio::io::duplex(1);
+        let send = write_text(&mut writer, b"chat", 17, &progress);
+        let observe = async {
+            assert_eq!(reader.read_u8().await.unwrap(), 0);
+            assert_eq!(*writing.borrow(), Some(17));
+            if !interrupt {
+                let mut rest = [0; 7];
+                reader.read_exact(&mut rest).await.unwrap();
+                assert_eq!(&rest, b"\0\0\x04chat");
+            }
+            drop(reader);
+        };
+        let (result, ()) = tokio::join!(send, observe);
+        assert_eq!(
+            result,
+            if interrupt {
+                Err(EndReason::Interrupted)
+            } else {
+                Ok(())
+            }
+        );
+        assert_eq!(*writing.borrow(), None);
+    }
+}
+
 async fn read(r: &mut (impl AsyncRead + Unpin)) -> Result<Vec<u8>, EndReason> {
     let n = r.read_u32().await.map_err(|_| EndReason::Interrupted)? as usize;
     if n > MAX_FRAME {
@@ -528,7 +585,7 @@ async fn run(
                         None=>return Ok(()),
                         Some(Command::Text(id,text))=>{
                             let (sent,bytes)=room.local(Action::Message(text)).map_err(|_|Limit)?;
-                            write(&mut writer,&bytes).await?;
+                            write_text(&mut writer,&bytes,id,&commands.progress).await?;
                             pending.insert(sent.1,id);
                             events.try_send(Event::Submitted(id)).map_err(|_|Limit)?;
                         }

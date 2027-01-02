@@ -32,9 +32,12 @@ Wi-Fi isolation can prevent pairing. For two profiles on one machine, use `127.0
 4. Chat uses direct mutually authenticated TLS 1.3. Network observers see
    endpoints, timing and traffic sizes. Both members can copy what they
    receive. Names allow 64 UTF-8 bytes and messages 4,096, without control
-   characters. Slash commands in this composer are literal messages. Queued
-   means local, sent means submitted to the stream, and delivered means
-   acknowledged by the peer's client. There are no human read receipts.
+   characters. Slash commands in this composer are literal messages.
+   **Queued** means local. **Sending** appears during a stream write, which
+   can finish between screen updates. **Sent** means the write completed.
+   **Delivered** means the peer's client acknowledged it. There are no human
+   read receipts. A snapshot taken before the write completes records the
+   submission as unconfirmed.
 5. **Creative Studio** starts on Pixel Board. **Friends** starts in
    Chat with a suggestion to try Checklist. These choices are local.
    Open Pixel Board or Checklist. Both people must allow the same app.

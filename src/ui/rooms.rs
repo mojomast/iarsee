@@ -169,6 +169,7 @@ impl Stage {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Delivery {
     Queued,
+    Sending,
     Sent,
     Delivered,
 }
@@ -177,9 +178,10 @@ impl Delivery {
     fn label(self, disconnected: bool) -> &'static str {
         match (self, disconnected) {
             (Self::Delivered, _) => "Delivered to device",
-            (Self::Queued, true) => "Submission unconfirmed",
+            (Self::Queued | Self::Sending, true) => "Submission unconfirmed",
             (Self::Sent, true) => "Sent · Delivery unconfirmed",
             (Self::Queued, false) => "Queued · Waiting to send",
+            (Self::Sending, false) => "Sending · Write in progress",
             (Self::Sent, false) => "Sent · Awaiting device receipt",
         }
     }
@@ -204,7 +206,7 @@ impl RoomLine {
                 ..
             } => Source::LocalDelivered,
             LineSource::Local {
-                delivery: Delivery::Queued,
+                delivery: Delivery::Queued | Delivery::Sending,
                 ..
             } => Source::LocalQueued,
             LineSource::Local {
@@ -247,7 +249,7 @@ fn retain_line(lines: &mut VecDeque<RoomLine>, source: LineSource, text: String)
     lines.push_back(RoomLine { source, text });
 }
 
-fn record_delivery(lines: &mut VecDeque<RoomLine>, id: u64, next: Delivery) {
+fn record_delivery(lines: &mut VecDeque<RoomLine>, id: u64, next: Delivery) -> bool {
     for line in lines.iter_mut().rev() {
         if let LineSource::Local {
             id: line_id,
@@ -255,10 +257,14 @@ fn record_delivery(lines: &mut VecDeque<RoomLine>, id: u64, next: Delivery) {
         } = &mut line.source
             && *line_id == id
         {
-            *delivery = (*delivery).max(next);
-            break;
+            if next <= *delivery {
+                return false;
+            }
+            *delivery = next;
+            return true;
         }
     }
+    false
 }
 
 // Keep page boundaries stable while live text and receipts continue to arrive.
@@ -984,7 +990,7 @@ impl Iarsee {
                     rooms.unread = true;
                 }
                 (Event::Submitted(id), Stage::Chat(_)) => {
-                    record_delivery(&mut rooms.lines, id, Delivery::Sent)
+                    record_delivery(&mut rooms.lines, id, Delivery::Sent);
                 }
                 (Event::Acknowledged(id), Stage::Chat(_)) => {
                     record_delivery(&mut rooms.lines, id, Delivery::Delivered);
@@ -1043,6 +1049,11 @@ impl Iarsee {
                 _ => continue,
             }
             changed = true;
+        }
+        if matches!(rooms.stage, Stage::Chat(_))
+            && let Some(id) = rooms.service.sending()
+        {
+            changed |= record_delivery(&mut rooms.lines, id, Delivery::Sending);
         }
         if visible && initial_stage != std::mem::discriminant(&rooms.stage) {
             self.dialog_scroll = ScrollHandle::default();
@@ -1123,8 +1134,32 @@ mod tests {
     }
 
     #[test]
+    fn progress_cannot_downgrade_a_submission_or_receipt() {
+        let mut lines = std::collections::VecDeque::from([RoomLine {
+            source: LineSource::Local {
+                id: 7,
+                delivery: Delivery::Queued,
+            },
+            text: "in progress".into(),
+        }]);
+        assert!(!record_delivery(&mut lines, 6, Delivery::Sending));
+        assert!(record_delivery(&mut lines, 7, Delivery::Sending));
+        assert!(!record_delivery(&mut lines, 7, Delivery::Sending));
+        assert!(lines[0].snapshot().source == Source::LocalQueued);
+        assert!(record_delivery(&mut lines, 7, Delivery::Sent));
+        assert!(!record_delivery(&mut lines, 7, Delivery::Sending));
+        assert!(record_delivery(&mut lines, 7, Delivery::Delivered));
+        assert!(!record_delivery(&mut lines, 7, Delivery::Sent));
+        assert!(lines[0].snapshot().source == Source::LocalDelivered);
+    }
+
+    #[test]
     fn live_delivery_requires_a_device_receipt() {
         assert_eq!(Delivery::Queued.label(false), "Queued · Waiting to send");
+        assert_eq!(
+            Delivery::Sending.label(false),
+            "Sending · Write in progress"
+        );
         assert_eq!(
             Delivery::Sent.label(false),
             "Sent · Awaiting device receipt"
@@ -1137,6 +1172,11 @@ mod tests {
         for (delivery, label, historical) in [
             (
                 Delivery::Queued,
+                "Submission unconfirmed",
+                Source::LocalQueued,
+            ),
+            (
+                Delivery::Sending,
                 "Submission unconfirmed",
                 Source::LocalQueued,
             ),

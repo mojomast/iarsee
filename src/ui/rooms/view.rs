@@ -366,7 +366,7 @@ impl Iarsee {
                     Source::Peer => "Peer",
                     Source::LocalDelivered => "You · Delivered to device",
                     Source::LocalUnconfirmed if matches!(kind, ChatCopy::Live) => "You · Sent · Awaiting device receipt",
-                    Source::LocalQueued if matches!(kind, ChatCopy::Live) => "You · Queued · Waiting to send",
+                    Source::LocalQueued if matches!(kind, ChatCopy::Live) => "You · Queued or sending · Submission unconfirmed",
                     Source::LocalUnconfirmed => "You · Sent · Delivery unconfirmed",
                     Source::LocalQueued => "You · Submission unconfirmed",
                 };
