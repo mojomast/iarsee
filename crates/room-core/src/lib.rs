@@ -3,7 +3,9 @@
 #![forbid(unsafe_code)]
 
 pub mod catch_up;
+pub mod community;
 pub mod group_status;
+pub mod voice;
 
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;

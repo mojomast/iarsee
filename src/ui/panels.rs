@@ -106,7 +106,7 @@ impl Iarsee {
             ),
             (
                 "About iarsee",
-                "/about Independence version credits changelog",
+                "/about Renaissance version credits changelog",
                 Overlay::About,
             ),
         ]

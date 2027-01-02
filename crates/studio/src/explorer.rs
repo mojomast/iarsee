@@ -1,5 +1,5 @@
 //! Read-only navigation and authoring advice for a validated Studio snapshot.
-use crate::{Attribution, Control, MAX_CONTROLS, MAX_TEXT, Project};
+use crate::{Attribution, Control, Project, MAX_CONTROLS, MAX_TEXT};
 use std::collections::BTreeSet;
 
 #[derive(Debug)]
@@ -128,12 +128,10 @@ mod tests {
         assert_eq!(assets.accent, project.accent);
         assert_eq!(assets.lineage, project.lineage.as_slice());
         assert!(explorer.diagnostics().is_empty());
-        assert!(
-            explorer
-                .search("  ")
-                .map(|e| e.control)
-                .eq(&project.controls)
-        );
+        assert!(explorer
+            .search("  ")
+            .map(|e| e.control)
+            .eq(&project.controls));
         for query in [" TOPIC ", "été", "CAFÉ", "☕", "京"] {
             assert!(explorer.search(query).eq([Entry {
                 position: 3,
