@@ -12,6 +12,7 @@ pub(crate) mod copies;
 pub(crate) mod definitions;
 pub(crate) mod group_custody;
 pub(crate) mod mailbox;
+pub(crate) mod mailbox_preferences;
 pub(crate) mod outbox;
 pub(crate) mod room_layout;
 

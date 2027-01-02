@@ -31,6 +31,8 @@ fn operation(call: Call) -> String {
 fn label(choice: Choice) -> &'static str {
     use Choice::*;
     match choice {
+        LoadPreferences => "Load saved mode and pause",
+        SavePreferences => "Save current mode and pause",
         SetMode(mode) => mode.label(),
         PageTo(Page::Settings) => "Mailbox settings",
         PageTo(Page::Route) => "Inspect route",
@@ -102,6 +104,9 @@ impl Iarsee {
         } else {
             let prefs = m.settings.prefs;
             let page = m.settings.page;
+            if prefs.mode == Mode::Off || page == Page::Settings || prefs.paused {
+                panel = panel.child(note("Settings stay in this session until saved. Load before saving. Loading replaces your choices and closes the profile. The last-slot reminder stays local to this session."));
+            }
             panel = panel.child(self.panel_note(format!(
                 "Mode: {} · {}",
                 prefs.mode.label(),

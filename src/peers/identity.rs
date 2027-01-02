@@ -14,7 +14,8 @@ mod rooms;
 mod vault;
 
 pub(crate) use rooms::{
-    copies, definitions, group_custody, mailbox, native_store, outbox, room_layout,
+    copies, definitions, group_custody, mailbox, mailbox_preferences, native_store, outbox,
+    room_layout,
 };
 
 const ENTRY_LEN: usize = 64;
