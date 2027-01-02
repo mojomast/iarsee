@@ -45,7 +45,15 @@ pub enum Phase {
 pub struct Facts {
     pub conditions: GroupConditions,
     pub mailbox: Mailbox,
+    /// Current authority to hand off either a new or a previously sealed send.
     pub writable: bool,
+}
+
+fn permitted_mailbox(mut mailbox: Mailbox, writable: bool) -> Mailbox {
+    if !writable {
+        mailbox.retry = None;
+    }
+    mailbox
 }
 
 /// Host-owned authenticated transport and durable journal. Serialize through
@@ -62,6 +70,8 @@ pub trait Service {
 
     /// Reserve a positive, strictly increasing ID durably. Retain the exact
     /// pending ID/wire or receive cursor across crashes; never auto-replay.
+    /// After registration, facts.mailbox.retry must identify this reservation
+    /// until the outgoing handoff has been durably recorded.
     fn reserve_send(&mut self, current: &Anchor, body: &str) -> Result<u64, Refusal>;
     fn next_wire(&mut self, current: &Anchor) -> Result<Option<Zeroizing<Vec<u8>>>, Refusal>;
     /// Idempotent durable handoffs keyed by group, policy, full author and ID.
@@ -333,7 +343,7 @@ impl Session {
                     body: body.as_bytes(),
                 }
             }
-            Intent::Retry(id) if *id != 0 && facts.mailbox.retry == Some(*id) => {
+            Intent::Retry(id) if facts.writable && *id != 0 && facts.mailbox.retry == Some(*id) => {
                 Command::Retry(*id)
             }
             Intent::Receive if facts.mailbox.queued && !facts.mailbox.inbox => {
@@ -358,6 +368,7 @@ impl Session {
             .facts(&registered)
             .map_err(|_| Refusal::UnknownOutcome)?;
         if !current.conditions.status().can_send()
+            || !delivery.permitted(current.writable, current.mailbox.retry)
             || self.host.custody.load().as_ref() != Ok(&registered)
             || !valid()
         {
@@ -471,7 +482,7 @@ impl Session {
             invite: false,
             leave: false,
             write: facts.writable && facts.mailbox.retry.is_none(),
-            mailbox: Some(facts.mailbox),
+            mailbox: Some(permitted_mailbox(facts.mailbox, facts.writable)),
             recent,
             truncated: self.history.truncated,
         };
@@ -483,6 +494,15 @@ impl Session {
 enum Delivery {
     Send(u64, Zeroizing<Vec<u8>>),
     Receive(Line),
+}
+
+impl Delivery {
+    fn permitted(&self, writable: bool, pending: Option<u64>) -> bool {
+        match self {
+            Self::Send(id, _) => writable && pending == Some(*id),
+            Self::Receive(_) => true,
+        }
+    }
 }
 
 fn verify(
@@ -522,6 +542,24 @@ mod tests {
 
     fn member(n: u8) -> membership::Pin {
         membership::Pin::new(&[n], &[n; 32]).unwrap()
+    }
+
+    #[test]
+    fn revoked_write_blocks_retry_and_registered_handoff_but_keeps_inbox() {
+        let pending = Mailbox {
+            retry: Some(12),
+            queued: true,
+            inbox: true,
+        };
+        let revoked = permitted_mailbox(pending, false);
+        assert!(revoked.retry.is_none() && revoked.inbox && revoked.queued);
+        assert!(permitted_mailbox(pending, true) == pending);
+        let send = Delivery::Send(12, Zeroizing::new(vec![1]));
+        assert!(!send.permitted(false, Some(12)));
+        assert!(!send.permitted(false, None));
+        assert!(!send.permitted(true, Some(13)));
+        assert!(send.permitted(true, Some(12)));
+        assert!(!send.permitted(true, None));
     }
 
     fn view() -> ordering::View {
