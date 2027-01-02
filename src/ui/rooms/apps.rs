@@ -250,7 +250,14 @@ impl Iarsee {
     pub(super) fn room_tabs(&self, cx: &Context<Self>) -> Div {
         row().flex_wrap().gap_2().children(
             [
-                ("Chat", None),
+                (
+                    if self.rooms.unread {
+                        "Chat · Unread"
+                    } else {
+                        "Chat"
+                    },
+                    None,
+                ),
                 ("Pixel board", Some(Panel::Board)),
                 ("Checklist", Some(Panel::List)),
             ]

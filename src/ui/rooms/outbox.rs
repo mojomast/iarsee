@@ -129,10 +129,21 @@ impl Loaded {
         }
         Ok(state)
     }
+}
 
-    fn pages(&self) -> usize {
-        (self.state.pending.len() + self.state.inbound_replay.len()).div_ceil(CHAT_PAGE)
+fn pages(state: &Checkpoint) -> usize {
+    (state.pending.len() + state.inbound_replay.len()).div_ceil(CHAT_PAGE)
+}
+
+fn history_order(page: usize, pages: usize) -> Vec<Target> {
+    let mut order = Vec::new();
+    if page > 0 {
+        order.push(Target::Button(Action::Outbox(Op::Page(page - 1))));
     }
+    if page + 1 < pages {
+        order.push(Target::Button(Action::Outbox(Op::Page(page + 1))));
+    }
+    order
 }
 
 // Retain the exact request and the lease until an ambiguous write can be
@@ -157,7 +168,7 @@ impl LocalWrite {
         {
             loaded.state = state;
             loaded.send = false;
-            Reply::Loaded(self.loaded)
+            Reply::Queued(self.loaded)
         } else {
             Reply::RetryWrite(self)
         }
@@ -167,10 +178,33 @@ impl LocalWrite {
 enum Reply {
     Created,
     Inspect(Binding),
+    Preview(Box<Checkpoint>),
     Loaded(Box<Loaded>),
+    Queued(Box<Loaded>),
     RetryWrite(LocalWrite),
     Deleted,
     Exchanged(Report),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Work {
+    Storage,
+    ReceiveOnly,
+    SendFirst,
+}
+
+impl Work {
+    fn stopped(self) -> &'static str {
+        match self {
+            Self::Storage => "Stopped waiting. A storage operation may still finish.",
+            Self::ReceiveOnly => {
+                "Stopped receiving. Check the outbox for incoming text. No outgoing text was selected."
+            }
+            Self::SendFirst => {
+                "Stopped waiting. A message may have arrived. Review the protected outbox before retrying."
+            }
+        }
+    }
 }
 
 struct Job {
@@ -178,7 +212,7 @@ struct Job {
     result: oneshot::Receiver<Result<Reply, String>>,
     invitation: Option<oneshot::Receiver<String>>,
     code: Option<String>,
-    network: bool,
+    work: Work,
 }
 
 impl Drop for Job {
@@ -206,6 +240,8 @@ enum State {
     Setup(Binding),
     Create(Binding, Option<String>),
     Review(Binding),
+    // In a room retain only the offline snapshot, never a writable queue or lease.
+    Preview(Box<Checkpoint>, usize),
     Ready(Box<Loaded>),
     RetryWrite(LocalWrite),
     Link(Box<Link>),
@@ -216,11 +252,11 @@ enum State {
 pub(super) struct Screen(State);
 
 impl Screen {
-    pub(super) fn cancel_label(&self) -> &'static str {
+    pub(super) fn cancel_label(&self, in_room: bool) -> &'static str {
         match &self.0 {
-            State::Job(job) if job.network => "Cancel exchange",
+            State::Job(job) if job.work != Work::Storage => "Cancel exchange",
             State::Job(_) => "Stop waiting",
-            State::Setup(_) | State::Create(..) => "Back to chat",
+            _ if in_room => "Back to current chat",
             _ => "Close outbox",
         }
     }
@@ -234,24 +270,20 @@ impl Screen {
             State::Create(_, Some(_)) => vec![b(CopyCode), b(Create)],
             State::Create(_, None) => vec![b(Create)],
             State::Review(_) => vec![b(Reveal)],
+            State::Preview(state, page) => history_order(*page, pages(state)),
             State::RetryWrite(_) => vec![b(RetryWrite)],
             State::Ready(loaded) => {
                 let mut order = Vec::new();
                 if let Some(page) = loaded.page {
                     order.push(b(History));
-                    if page > 0 {
-                        order.push(b(Page(page - 1)));
-                    }
-                    if page + 1 < loaded.pages() {
-                        order.push(b(Page(page + 1)));
-                    }
+                    order.extend(history_order(page, pages(&loaded.state)));
                 } else {
                     order.extend([Input(Field::Name), b(QueueText)]);
                     if !loaded.state.pending.is_empty() {
                         order.push(b(Toggle));
                     }
                     order.extend([b(Host), b(Join)]);
-                    if loaded.pages() > 0 {
+                    if pages(&loaded.state) > 0 {
                         order.push(b(History));
                     }
                     order.push(b(Delete));
@@ -285,11 +317,11 @@ impl Rooms {
             result,
             invitation: None,
             code: None,
-            network: false,
+            work: Work::Storage,
         }));
     }
 
-    fn exchange(&mut self, exchange: Exchange, endpoint: Endpoint) {
+    fn exchange(&mut self, exchange: Exchange, endpoint: Endpoint, send: bool) {
         let (tx, result) = oneshot::channel();
         let (sender, invitation) = oneshot::channel();
         let task = self.runtime.spawn(async move {
@@ -304,22 +336,22 @@ impl Rooms {
             result,
             invitation: Some(invitation),
             code: None,
-            network: true,
+            work: if send {
+                Work::SendFirst
+            } else {
+                Work::ReceiveOnly
+            },
         }));
     }
 
     pub(super) fn close_outbox(&mut self, window: &mut Window, cx: &mut Context<Iarsee>) {
         if let Some(screen) = self.outbox.take() {
             if let State::Job(job) = &screen.0 {
-                if !job.network {
+                if job.work == Work::Storage {
                     self.identity
                         .track_cancelled_outbox(job.task.abort_handle());
                 }
-                self.status = Some(if job.network {
-                    "Stopped waiting. A message may have arrived. Review the protected outbox before retrying."
-                } else {
-                    "Stopped waiting. A storage operation may still finish."
-                }.into());
+                self.status = Some(job.work.stopped().into());
             }
             self.clear_setup(window, cx);
             self.keyboard = None;
@@ -394,12 +426,19 @@ impl Rooms {
             }
             (Reveal, Some(State::Review(binding))) => {
                 let binding = *binding;
+                let preview = !matches!(self.stage, Stage::Home);
                 self.outbox_work(move || {
                     let (queue, lease) = store::open(pin, binding, false)?;
+                    if preview {
+                        return Loaded::snapshot(&queue).map(Box::new).map(Reply::Preview);
+                    }
                     Loaded::read(queue, lease).map(Reply::Loaded)
                 });
             }
-            (Page(page), Some(State::Ready(loaded))) if page < loaded.pages() => {
+            (Page(page), Some(State::Preview(state, current))) if page < pages(state) => {
+                *current = page
+            }
+            (Page(page), Some(State::Ready(loaded))) if page < pages(&loaded.state) => {
                 loaded.page = Some(page)
             }
             (History, Some(State::Ready(loaded))) => {
@@ -510,7 +549,7 @@ impl Rooms {
                     return Err(INVALID.into());
                 };
                 let (endpoint, _) = link.endpoint.ok_or(INVALID)?;
-                self.exchange(link.exchange, endpoint);
+                self.exchange(link.exchange, endpoint, link.send);
             }
             (CopyInvitation, Some(State::Job(job))) => {
                 self.status = copy(job.code.clone().ok_or(INVALID)?, cx)
@@ -550,29 +589,38 @@ impl Rooms {
                 return false;
             }
         };
-        let network = job.network;
+        let work = job.work;
         self.outbox = None;
         self.status = Some(match result {
             Ok(Reply::Created) => {
-                "Protected outbox created. Leave the live chat to open it in LAN Rooms.".into()
+                "Protected outbox created. Review it here or leave chat to queue and exchange messages in LAN Rooms.".into()
             }
             Ok(Reply::Deleted) => "Local outbox and vault key deleted.".into(),
             Ok(Reply::Inspect(binding)) => {
                 self.show_outbox(State::Review(binding));
                 "Check both fingerprints before opening your outbox.".into()
             }
+            Ok(Reply::Preview(state)) => {
+                self.show_outbox(State::Preview(state, 0));
+                "Open the outbox outside a room to queue or exchange messages.".into()
+            }
             Ok(Reply::Loaded(loaded)) => {
                 self.clear_setup(window, cx);
                 self.show_outbox(State::Ready(loaded));
                 "Offline · Opening the outbox sends nothing.".into()
             }
+            Ok(Reply::Queued(loaded)) => {
+                self.clear_setup(window, cx);
+                self.show_outbox(State::Ready(loaded));
+                "Queued locally · Nothing sent. The next exchange starts in receive-only mode.".into()
+            }
             Ok(Reply::RetryWrite(write)) => {
                 self.show_outbox(State::RetryWrite(write));
-                "Could not confirm the local save. No text was sent.".into()
+                "Needs attention · Could not confirm the local save. No text was sent.".into()
             }
             Ok(Reply::Exchanged(report)) => {
                 let sent = if report.sent {
-                    "Peer acknowledged one message."
+                    "Delivered to device · One message acknowledged. No read receipt."
                 } else {
                     "No outgoing text."
                 };
@@ -585,7 +633,8 @@ impl Rooms {
                 };
                 format!("{sent} {received} Open the protected outbox to review.")
             }
-            Err(error) if network => format!("{error} Delivery may be unconfirmed. {UNCERTAIN}"),
+            Err(error) if work == Work::SendFirst => format!("Needs attention · {error} Delivery may be unconfirmed. {UNCERTAIN}"),
+            Err(error) if work == Work::ReceiveOnly => format!("Receive-only exchange failed. {error} {UNCERTAIN}"),
             Err(error) => error,
         });
         true
@@ -594,7 +643,26 @@ impl Rooms {
 
 #[cfg(test)]
 mod tests {
-    use super::{Action, Binding, Op, PREFIX, Screen, State, Target, generate, import};
+    use super::{
+        Action, Binding, Op, PREFIX, Screen, State, Target, Work, generate, history_order, import,
+    };
+
+    #[test]
+    fn offline_preview_only_navigates_retained_pages() {
+        let page = |n| Target::Button(Action::Outbox(Op::Page(n)));
+        assert!(history_order(0, 0).is_empty());
+        assert!(history_order(0, 1).is_empty());
+        assert!(history_order(0, 3) == [page(1)]);
+        assert!(history_order(1, 3) == [page(0), page(2)]);
+        assert!(history_order(2, 3) == [page(1)]);
+    }
+
+    #[test]
+    fn stopping_an_exchange_preserves_direction_and_uncertainty() {
+        assert!(Work::ReceiveOnly.stopped().contains("No outgoing text"));
+        assert!(Work::SendFirst.stopped().contains("may have arrived"));
+        assert!(Work::Storage.stopped().contains("may still finish"));
+    }
 
     #[test]
     fn only_the_other_device_in_the_same_live_chat_can_import_the_code() {

@@ -5,9 +5,9 @@ fn body_text(body: &iarsee_delivery::Body) -> String {
     String::from_utf8_lossy(body.as_bytes()).into_owned()
 }
 
-fn pending_label(state: &Checkpoint, sequence: u64) -> String {
-    if sequence <= state.submitted_through {
-        format!("Outgoing #{sequence} · Delivery unconfirmed · May have arrived")
+fn pending_label(submitted_through: u64, sequence: u64) -> String {
+    if sequence <= submitted_through {
+        format!("Outgoing #{sequence} · Needs attention · Delivery unconfirmed · May have arrived")
     } else {
         format!("Outgoing #{sequence} · Queued locally")
     }
@@ -26,7 +26,8 @@ impl Iarsee {
         let note = |text: &'static str| self.panel_note(text);
         let button = |text, op, primary| self.room_button(text, Action::Outbox(op), primary, cx);
         let panel = panel.child(tag("PROTECTED OUTBOX · TWO DEVICES", t.accent))
-            .when(matches!(rooms.stage, Stage::Chat(_)), |p| p.child(note("Live chat and any app sharing are still active. Outbox setup does not save live messages.")));
+            .when(matches!(rooms.stage, Stage::Chat(_)), |p| p.child(note("Live chat and any app sharing stay active. Live messages stay separate from the outbox.")))
+            .when(rooms.unread, |p| p.child(tag("UNREAD IN CURRENT CHAT", t.warning)));
         let devices = |b: &Binding| {
             self.original_devices(b)
                 .child(tag("OUTBOX ID", t.secondary))
@@ -40,9 +41,45 @@ impl Iarsee {
                     .gap_1()
                     .p_2()
                     .bg(rgb(t.bg))
-                    .child(self.panel_note(pending_label(state, item.sequence)))
+                    .child(self.panel_note(pending_label(state.submitted_through, item.sequence)))
                     .child(Label::new(body_text(&item.body)).selectable(true))
             })
+        };
+        let summary = |state: &Checkpoint| {
+            self.panel_note(format!(
+                "{} pending · {} delivered to device · {} received (last 64 kept)",
+                state.pending.len(),
+                state.acknowledged_through,
+                state.inbound_through
+            ))
+        };
+        let history = |state: &Checkpoint, page: usize, queue: bool| {
+            let items = state
+                .pending
+                .iter()
+                .map(|m| (pending_label(state.submitted_through, m.sequence), &m.body))
+                .chain(
+                    state
+                        .inbound_replay
+                        .iter()
+                        .rev()
+                        .map(|m| (format!("Received #{}", m.sequence), &m.body)),
+                );
+            let count = pages(state);
+            col().flex_none().gap_2()
+                .child(summary(state))
+                .child(note("Delivered means the peer device acknowledged the message. Its text leaves the queue. There are no read receipts."))
+                .when(count == 0, |p| p.child(note("No pending or received messages.")))
+                .when(count > 0, |p| p.child(self.panel_note(format!("Pending first, then newest received · Page {} of {count}", page+1))))
+                .child(row().flex_wrap().gap_2()
+                    .when(queue, |r| r.child(button("Back to queue", History, false)))
+                    .when(page > 0, |r| r.child(button("Previous page", Page(page-1), false)))
+                    .when(page+1 < count, |r| r.child(button("Next page", Page(page+1), false))))
+                .children(items.enumerate().skip(page*CHAT_PAGE).take(CHAT_PAGE).map(|(i,(label,body))| {
+                    col().id(("outbox-entry",i)).gap_1().p_2().flex_none().bg(rgb(t.bg))
+                        .child(self.panel_note(label))
+                        .child(Label::new(body_text(body)).selectable(true))
+                }))
         };
         match &screen.0 {
             State::Setup(_) => panel
@@ -59,8 +96,11 @@ impl Iarsee {
                 .child(button("All match · Create local outbox", Create, true)),
             State::Review(binding) => panel
                 .child(devices(binding))
-                .child(note("Verify both devices and the outbox ID. Opening shows local text without contacting the other device."))
+                .child(note("Check both fingerprints and the outbox ID against your records. The saved peer may differ from your current chat. Opening reads local text only."))
                 .child(button("Details match · Open offline", Reveal, true)),
+            State::Preview(state, page) => panel
+                .child(tag("OFFLINE REVIEW · READ ONLY", t.secondary))
+                .child(history(state, *page, false)),
             State::RetryWrite(write) => panel
                 .child(note("Retry the same save to avoid a duplicate. Closing discards this unsaved view. Check the queue before entering the text again."))
                 .child(Label::new(write.text.to_string()).selectable(true))
@@ -68,35 +108,22 @@ impl Iarsee {
             State::Ready(loaded) => {
                 let state = &loaded.state;
                 if let Some(page) = loaded.page {
-                    let items = state.pending.iter()
-                        .map(|m| (pending_label(state, m.sequence), &m.body))
-                        .chain(state.inbound_replay.iter().rev().map(|m| (format!("Received #{}",m.sequence), &m.body)));
-                    return panel
-                        .child(self.panel_note(format!("Pending first, then newest received · Page {} of {}", page+1, loaded.pages())))
-                        .child(row().gap_2()
-                            .child(button("Back to queue", History, false))
-                            .when(page > 0, |r| r.child(button("Previous page", Page(page-1), false)))
-                            .when(page+1 < loaded.pages(), |r| r.child(button("Next page", Page(page+1), false))))
-                        .children(items.enumerate().skip(page*CHAT_PAGE).take(CHAT_PAGE).map(|(i,(label,body))| {
-                            col().id(("outbox-entry",i)).gap_1().p_2().flex_none().bg(rgb(t.bg))
-                                .child(self.panel_note(label))
-                                .child(Label::new(body_text(body)).selectable(true))
-                        }));
+                    return panel.child(history(state, page, true));
                 }
                 panel
-                    .child(self.panel_note(format!("{} pending · {} acknowledged by peer device · {} received (last 64 kept)",
-                        state.pending.len(), state.acknowledged_through, state.inbound_through)))
-                    .child(self.panel_field("New outgoing message", Some("Unqueued text is lost on close"), &rooms.name))
+                    .child(summary(state))
+                    .child(self.panel_field("Draft", Some("Queue locally to keep it after closing"), &rooms.name))
                     .child(button("Queue locally", QueueText, false))
                     .children(first(state))
+                    .when(state.submitted_through > state.acknowledged_through, |p| p.child(note("Check with your peer before retrying. Include the original pending message to retry it; typing it again creates a new message.").text_color(rgb(t.warning))))
+                    .child(tag(if loaded.send { "NEXT EXCHANGE · SEND FIRST AND RECEIVE" } else { "NEXT EXCHANGE · RECEIVE ONLY" }, if loaded.send { t.warning } else { t.accent }))
                     .when(!state.pending.is_empty(), |p| p
-                        .child(note(if loaded.send { "Next exchange: send the first message and receive." } else { "Next exchange: receive only." }))
                         .child(button(if loaded.send { "Switch to receive only" } else { "Include first message" }, Toggle, false)))
                     .child(note("Both devices must be online. One hosts and one joins. Review the address, device and outgoing text before connecting."))
                     .child(row().gap_2().flex_wrap()
                         .child(button("Host exchange", Host, true))
                         .child(button("Join exchange", Join, false))
-                        .when(loaded.pages()>0, |r| r.child(button("Review messages", History, false))))
+                        .when(pages(state)>0, |r| r.child(button("Review messages", History, false))))
                     .child(button("Delete local outbox…", Delete, false))
             }
             State::Link(link) => {
@@ -122,10 +149,14 @@ impl Iarsee {
                         .child(button("Review host and exchange", Review, true))
                 }
             }
-            State::Job(job) if !job.network => panel
+            State::Job(job) if job.work == Work::Storage => panel
                 .child(note("Working with protected storage… Stopping the wait ignores the result. A write or deletion may still finish.")),
             State::Job(job) => panel
-                .child(note("Exchanging over direct TLS… Cancelling cannot recall a message or undo a committed change."))
+                .child(note(if job.work == Work::SendFirst {
+                    "Connecting to send one message and receive over direct TLS. Delivery requires a device receipt. Cancelling cannot recall a message."
+                } else {
+                    "Receive only · Connecting over direct TLS. Cancelling cannot undo a saved message."
+                }))
                 .when(job.code.is_some(), |p| p
                     .child(self.panel_note(rooms.service.fingerprint()))
                     .child(note("Share this one-use invitation privately. It reveals your LAN address and expires in 120 seconds. Clipboard history may keep a copy."))
@@ -135,5 +166,18 @@ impl Iarsee {
                 .child(note("Permanently delete this outbox, its key and all local pending and received messages? Your peer and backups may retain copies. To start again, both people need a new setup code in a live room.").text_color(rgb(t.warning)))
                 .child(button("Permanently delete local outbox", ConfirmDelete, false)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pending_label;
+
+    #[test]
+    fn a_submission_attempt_is_never_a_receipt() {
+        assert_eq!(pending_label(4, 5), "Outgoing #5 · Queued locally");
+        let attempted = pending_label(5, 5);
+        assert!(attempted.contains("May have arrived"));
+        assert!(!attempted.contains("Delivered"));
     }
 }

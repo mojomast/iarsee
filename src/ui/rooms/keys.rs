@@ -208,6 +208,7 @@ impl Rooms {
                     if self.identity.saved(&self.service) {
                         order.extend([Button(SaveDraft), Button(SaveChat)]);
                         order.push(Button(Outbox(outbox::Op::Setup)));
+                        order.push(Button(Outbox(outbox::Op::Open)));
                     }
                 }
                 order.push(Button(Leave));
@@ -229,6 +230,7 @@ impl Rooms {
                 }
                 if self.identity.saved(&self.service) {
                     order.extend([Button(SaveDraft), Button(SaveChat)]);
+                    order.push(Button(Outbox(outbox::Op::Open)));
                 }
                 order.push(Button(Discard));
                 order

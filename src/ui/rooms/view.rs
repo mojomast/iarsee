@@ -35,6 +35,7 @@ impl Iarsee {
         if let Some((previous, page)) = rooms.previous_view() {
             return panel
                 .child(tag("PREVIOUS CHAT · READ ONLY", t.accent))
+                .when(rooms.unread, |panel| panel.child(tag("UNREAD IN CURRENT CHAT", t.warning)))
                 .when(matches!(rooms.sharing, Sharing::Active | Sharing::Pending), |panel| {
                     panel.child(note("App sharing in the current chat is still active or awaiting approval.").text_color(rgb(t.warning)))
                 })
@@ -97,19 +98,25 @@ impl Iarsee {
                         .child(tag("CURRENT DEVICE FINGERPRINT", t.accent))
                         .child(div().child(rooms.service.fingerprint()))
                         .child(note("Save stores this device key locally. Restore it manually after restarting. You can use a temporary device if storage is unavailable."))
-                        .child(note("Room identity is separate from Contacts. Save or restore it for encrypted draft and chat copies. Set up a protected outbox in a live chat to queue text for later. Apps stay in memory."))
+                        .child(note("Room identity is separate from Contacts. Save or restore it to use encrypted copies and a protected outbox. Apps stay in memory."))
                         .when(rooms.identity.busy().is_none() && rooms.identity.background_notice().is_none(), |device| device.child(
                             row()
                                 .flex_wrap()
                                 .gap_2()
                                 .child(button("Save identity", Action::SaveIdentity, false))
-                                .child(button("Restore identity", Action::RestoreIdentity, false))
-                                .when(rooms.identity.saved(&rooms.service), |row| row
-                                    .child(button("Recover draft", Action::Recover(Slot::Draft), false))
-                                    .child(button("Review saved chat", Action::Recover(Slot::Chat), false))
-                                    .child(button("Open protected outbox", Action::Outbox(outbox::Op::Open), false))),
+                                .child(button("Restore identity", Action::RestoreIdentity, false)),
                         )),
-                ),
+                )
+                .when(rooms.identity.saved(&rooms.service) && rooms.identity.busy().is_none() && rooms.identity.background_notice().is_none(), |panel| panel.child(
+                    callout()
+                        .child(tag("OFFLINE REVIEW · THIS DEVICE", t.accent))
+                        .child(note("Check the original devices before opening a saved draft or chat. Each is a separate, read-only copy."))
+                        .child(row().flex_wrap().gap_2()
+                            .child(button("Recover draft", Action::Recover(Slot::Draft), false))
+                            .child(button("Review saved chat", Action::Recover(Slot::Chat), false)))
+                        .child(note("One protected outbox per profile. Set it up in live chat, then open it here to review, queue or exchange text. Exchanges start in receive-only mode."))
+                        .child(button("Open protected outbox", Action::Outbox(outbox::Op::Open), false))
+                )),
             Stage::Create => panel
                 .when(!retry, |panel| panel.child(templates())
                     .child(note("Ask your guest to share their public device card from Join room. You’ll review their fingerprint before opening a listener."))
@@ -209,7 +216,9 @@ impl Iarsee {
                     .when(matches!(reason, EndReason::Interrupted) && !rooms.can_retry(), |panel| panel
                         .child(note("Reconnect is no longer available. Save any copies you need before discarding this chat and pairing again.")))
                     .child(self.room_messages(peer, true))
-                    .when(rooms.identity.saved(&rooms.service), |panel| panel.child(self.copy_buttons(cx)))
+                    .when(rooms.identity.saved(&rooms.service), |panel| panel
+                        .child(self.copy_buttons(cx))
+                        .child(self.review_outbox_button(cx)))
                     .when(!draft.is_empty(), |panel| {
                         panel.child(
                             col()
@@ -278,19 +287,33 @@ impl Iarsee {
             })
             .child(self.room_messages(peer, false))
             .child(self.panel_field(
-                "Message",
-                Some("Newest first · Enter to send"),
+                "Live draft",
+                Some("Newest first · Enter sends to this chat"),
                 &self.rooms.message,
             ))
-            .child(self.room_button("Send", Action::Send, true, cx))
+            .child(row().gap_2()
+                .child(self.room_button("Send", Action::Send, true, cx).flex_none())
+                .child(self.panel_note("Sending uses the live connection. Delivered means the other device acknowledged the message. No read receipts.").flex_1().min_w_0()))
             .when(self.rooms.identity.saved(&self.rooms.service), |panel| {
-                panel.child(self.copy_buttons(cx)).child(self.room_button(
-                    "Set up protected outbox",
-                    Action::Outbox(outbox::Op::Setup),
-                    false,
-                    cx,
-                ))
+                panel.child(self.copy_buttons(cx))
+                    .child(row().flex_wrap().gap_2()
+                        .child(self.room_button(
+                            "Set up protected outbox",
+                            Action::Outbox(outbox::Op::Setup),
+                            false,
+                            cx,
+                        ))
+                        .child(self.review_outbox_button(cx)))
             })
+    }
+
+    fn review_outbox_button(&self, cx: &Context<Self>) -> Stateful<Div> {
+        self.room_button(
+            "Review outbox offline",
+            Action::Outbox(outbox::Op::Open),
+            false,
+            cx,
+        )
     }
 
     fn copy_buttons(&self, cx: &Context<Self>) -> Div {
@@ -306,7 +329,7 @@ impl Iarsee {
             "Save encrypted chat copy"
         };
         col().flex_none().gap_1()
-            .child(self.panel_note("Chat copy includes both sides of the last 128 messages. Drafts are saved separately."))
+            .child(self.panel_note("Save up to 128 chat lines from both sides. Drafts are saved separately. Neither copy enters the protected outbox."))
             .child(row().flex_wrap().gap_2()
                 .child(self.room_button(draft, Action::SaveDraft, false, cx))
                 .child(self.room_button(chat, Action::SaveChat, false, cx)))
@@ -350,7 +373,12 @@ impl Iarsee {
     pub(in crate::ui) fn room_footer(&self, cx: &Context<Self>) -> AnyElement {
         if let Some(screen) = &self.rooms.outbox {
             return self
-                .room_button(screen.cancel_label(), Action::Cancel, false, cx)
+                .room_button(
+                    screen.cancel_label(!matches!(self.rooms.stage, Stage::Home)),
+                    Action::Cancel,
+                    false,
+                    cx,
+                )
                 .into_any_element();
         }
         if self.rooms.previous_view().is_some() {
@@ -385,7 +413,10 @@ impl Iarsee {
 
     pub(in crate::ui) fn room_close_label(&self) -> &'static str {
         if self.rooms.outbox.is_some() {
-            return if matches!(self.rooms.stage, Stage::Chat(_)) {
+            return if matches!(
+                self.rooms.stage,
+                Stage::Chat(_) | Stage::Disconnected { .. }
+            ) {
                 "Hide room"
             } else {
                 "Close outbox"

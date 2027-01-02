@@ -127,16 +127,36 @@ impl Sharing {
 
 impl Stage {
     // Only static, content-free labels may leave the Rooms panel.
-    fn shell_status(&self, sharing: Sharing) -> Option<&'static str> {
+    fn shell_status(&self, sharing: Sharing, unread: bool) -> Option<&'static str> {
         match self {
+            Self::Chat(_) if unread => Some(match sharing {
+                Sharing::Off => "Unread · Connected · Chat only",
+                Sharing::Pending => "Unread · Connected · App sharing pending",
+                Sharing::Active => "Unread · Connected · Sharing apps",
+            }),
             Self::Chat(_) => Some(match sharing {
                 Sharing::Off => "Connected · Chat only",
                 Sharing::Pending => "Connected · App sharing pending",
                 Sharing::Active => "Connected · Sharing apps",
             }),
+            Self::Disconnected { .. } if unread => Some("Unread · Disconnected"),
             Self::Disconnected { .. } => Some("Disconnected"),
             _ => None,
         }
+    }
+
+    fn shows_transcript(&self, visible: bool, tab: Option<Panel>, reviewing_copy: bool) -> bool {
+        visible
+            && tab.is_none()
+            && !reviewing_copy
+            && matches!(
+                self,
+                Self::Chat(_)
+                    | Self::Disconnected {
+                        reviewing: false,
+                        ..
+                    }
+            )
     }
 
     fn active(&self) -> bool {
@@ -160,8 +180,8 @@ impl Delivery {
             (Self::Delivered, _) => "Delivered to device",
             (Self::Queued, true) => "Submission unconfirmed",
             (Self::Sent, true) => "Sent · Delivery unconfirmed",
-            (Self::Queued, false) => "Queued",
-            (Self::Sent, false) => "Sent",
+            (Self::Queued, false) => "Queued · Waiting to send",
+            (Self::Sent, false) => "Sent · Awaiting device receipt",
         }
     }
 }
@@ -244,6 +264,7 @@ pub(super) struct Rooms {
     message: Entity<InputState>,
     apps: apps::Apps,
     sharing: Sharing,
+    unread: bool,
     lines: VecDeque<RoomLine>,
     status: Option<String>,
     keyboard: Option<keys::Target>,
@@ -314,6 +335,7 @@ impl Rooms {
             message,
             apps: apps::Apps::new(window, cx),
             sharing: Sharing::Off,
+            unread: false,
             lines: VecDeque::new(),
             status: None,
             keyboard: None,
@@ -386,6 +408,7 @@ impl Rooms {
         self.previous = None;
         self.preset = BundledTemplate::Classic;
         self.stage = Stage::Home;
+        self.unread = false;
         self.lines.clear();
         self.status = None;
         self.keyboard = None;
@@ -639,7 +662,9 @@ impl Rooms {
             (Action::Send, Stage::Chat(_)) if self.apps.tab.is_none() => {
                 let text = self.message.read(cx).value().trim().to_owned();
                 if !text.is_empty() {
-                    let id = self.service.send(&text)?;
+                    let id = self.service.send(&text).map_err(|error| {
+                        format!("Send failed. Your draft is still here. {error}")
+                    })?;
                     self.line(
                         LineSource::Local {
                             id,
@@ -700,7 +725,9 @@ impl Iarsee {
         if self.room_visible() {
             return None;
         }
-        self.rooms.stage.shell_status(self.rooms.sharing)
+        self.rooms
+            .stage
+            .shell_status(self.rooms.sharing, self.rooms.unread)
     }
 
     pub(super) fn room_action(
@@ -799,6 +826,7 @@ impl Iarsee {
                         rooms.clear_composer(window, cx);
                     }
                     rooms.binding = rooms.service.session_binding().map(copies::binding);
+                    rooms.unread = false;
                     rooms.stage = Stage::Chat(name);
                     rooms.apps.tab = first_tool(rooms.preset);
                     rooms.status = retried.then(|| {
@@ -811,7 +839,10 @@ impl Iarsee {
                             .update(cx, |state, cx| state.focus(window, cx));
                     }
                 }
-                (Event::Text(text), Stage::Chat(_)) => rooms.line(LineSource::Peer, text),
+                (Event::Text(text), Stage::Chat(_)) => {
+                    rooms.line(LineSource::Peer, text);
+                    rooms.unread = true;
+                }
                 (Event::Submitted(id), Stage::Chat(_)) => rooms.delivery(id, Delivery::Sent),
                 (Event::Acknowledged(id), Stage::Chat(_)) => {
                     rooms.delivery(id, Delivery::Delivered)
@@ -866,6 +897,18 @@ impl Iarsee {
             }
             changed = true;
         }
+        // A local navigation hint only. Keep it across a hidden disconnect;
+        // showing an app, the previous chat or the outbox does not clear it.
+        if rooms.unread
+            && rooms.stage.shows_transcript(
+                visible,
+                rooms.apps.tab,
+                rooms.previous_view().is_some() || rooms.outbox.is_some(),
+            )
+        {
+            rooms.unread = false;
+            changed = true;
+        }
         if visible && initial_stage != std::mem::discriminant(&rooms.stage) {
             self.dialog_scroll = ScrollHandle::default();
         }
@@ -904,6 +947,16 @@ mod tests {
         assert!(old.lines[1].source == Source::Peer);
         assert!(old.draft.as_str() == " draft ");
         assert!(lines[0].snapshot().source == Source::LocalDelivered);
+    }
+
+    #[test]
+    fn live_delivery_requires_a_device_receipt() {
+        assert_eq!(Delivery::Queued.label(false), "Queued · Waiting to send");
+        assert_eq!(
+            Delivery::Sent.label(false),
+            "Sent · Awaiting device receipt"
+        );
+        assert_eq!(Delivery::Delivered.label(false), "Delivered to device");
     }
 
     #[test]
@@ -956,10 +1009,40 @@ mod tests {
     }
 
     #[test]
-    fn shell_reports_only_connection_and_sharing_state() {
+    fn only_the_visible_current_transcript_clears_unread() {
+        let chat = Stage::Chat("private name".into());
+        assert!(!chat.shows_transcript(false, None, false));
+        assert!(!chat.shows_transcript(true, Some(Panel::Board), false));
+        assert!(!chat.shows_transcript(true, None, true));
+        assert!(chat.shows_transcript(true, None, false));
+        for reviewing in [true, false] {
+            let ended = Stage::Disconnected {
+                peer: "private name".into(),
+                reason: EndReason::Interrupted,
+                reviewing,
+            };
+            assert!(!ended.shows_transcript(false, None, false));
+            assert_eq!(ended.shows_transcript(true, None, false), !reviewing);
+            assert_eq!(
+                ended.shell_status(Sharing::Off, true),
+                Some("Unread · Disconnected")
+            );
+        }
+    }
+
+    #[test]
+    fn shell_reports_only_connection_sharing_and_unread_state() {
         let chat = Stage::Chat("private name".into());
         let mut snapshot = Snapshot::default();
-        let status = |snapshot: &Snapshot| chat.shell_status(Sharing::from_snapshot(snapshot));
+        let status =
+            |snapshot: &Snapshot| chat.shell_status(Sharing::from_snapshot(snapshot), false);
+        for sharing in [Sharing::Off, Sharing::Pending, Sharing::Active] {
+            let plain = chat.shell_status(sharing, false).unwrap();
+            assert_eq!(
+                chat.shell_status(sharing, true).unwrap(),
+                format!("Unread · {plain}")
+            );
+        }
         assert_eq!(status(&snapshot), Some("Connected · Chat only"));
         snapshot.board_allowed = true;
         assert_eq!(status(&snapshot), Some("Connected · App sharing pending"));
@@ -975,10 +1058,13 @@ mod tests {
             reason: EndReason::Interrupted,
             reviewing: false,
         };
-        assert_eq!(ended.shell_status(Sharing::Active), Some("Disconnected"));
-        assert_eq!(Stage::Home.shell_status(Sharing::Off), None);
         assert_eq!(
-            Stage::Waiting("invite".into()).shell_status(Sharing::Off),
+            ended.shell_status(Sharing::Active, false),
+            Some("Disconnected")
+        );
+        assert_eq!(Stage::Home.shell_status(Sharing::Off, true), None);
+        assert_eq!(
+            Stage::Waiting("invite".into()).shell_status(Sharing::Off, true),
             None
         );
     }
