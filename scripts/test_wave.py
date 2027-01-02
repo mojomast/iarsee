@@ -151,8 +151,10 @@ class Execution(unittest.TestCase):
             self.assertNotIn("sdk-examples", gates)
             self.assertEqual(gates["standalone"][-1], item["target"])
             for label in ("desktop-test", "desktop-clippy"):
-                self.assertEqual(gates[label].count("--config"), 4)
-                for package in ("iarsee-studio", "iarsee-native", "iarsee-room-core", "iarsee-sdk"):
+                expected = ("iarsee-studio", "iarsee-native", "iarsee-room-core",
+                            "iarsee-sdk", "iarsee-workspaces")
+                self.assertEqual(gates[label].count("--config"), len(expected))
+                for package in expected:
                     self.assertIn(f"profile.dev.package.{package}.codegen-units={units}", gates[label])
             self.assertNotIn("--config", gates["studio-build"])
 

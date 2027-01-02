@@ -39,7 +39,7 @@ CACHE_LAYOUT = {
     "independence": ("ci-1101-mailbox", "sdk/release/examples", 17),
     "renaissance": ("rn-only-1101", "rn-check/debug/examples", 19),
 }
-PACKAGES = ("iarsee-studio", "iarsee-native", "iarsee-room-core", "iarsee-sdk")
+PACKAGES = ("iarsee-studio", "iarsee-native", "iarsee-room-core", "iarsee-sdk", "iarsee-workspaces")
 TOOLCHAIN = "1.101.0-x86_64-pc-windows-msvc"
 
 # Individual component observations only; never infer integrated step completion.
