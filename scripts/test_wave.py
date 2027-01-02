@@ -58,14 +58,32 @@ class Planning(unittest.TestCase):
             self.assertTrue({"desktop-fmt", "desktop-clippy", "desktop-test", "beacon",
                              "timeouts", "studio-return"}.issubset(names))
             for gate in item["gates"]:
-                self.assertNotIn("--include-ignored", gate["argv"])
+                if gate["gate"] == "desktop-test":
+                    self.assertEqual(gate["argv"][-4:],
+                                     ["--", "--include-ignored", "--skip", "native_vault::disposable_outbox"])
+                else:
+                    self.assertNotIn("--include-ignored", gate["argv"])
                 if "--ignored" in gate["argv"]:
-                    self.assertIn(gate["gate"], ("timeouts", "appcontainer"))
+                    self.assertEqual(gate["gate"], "timeouts")
         self.assertIn("--offline", next(g["argv"] for g in full["gates"] if g["gate"] == "standalone"))
 
     def test_only_exact_ok_lines(self):
         self.assertEqual(wave.observations(
             "test a::b ... ok\r\ntest c ... ignored\ntest d ... FAILED\ntext test e ... ok\n"), {"b"})
+
+    def test_desktop_requires_sandbox_and_skips_vault(self):
+        def missing(log):
+            return wave.validate_gate("desktop-test", log, wave.observations(log), True)
+        passed = "".join(f"test fixtures::{name} ... ok\n" for name in wave.DESKTOP_TESTS)
+        summary = "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out\n"
+        self.assertEqual(missing(passed + summary), [wave.SANDBOX])
+        complete = passed + f"test fixtures::{wave.SANDBOX} ... ok\n" + summary
+        self.assertEqual(missing(complete), [])
+        self.assertTrue(missing(complete.replace("0 ignored", "1 ignored")))
+        self.assertTrue(missing(complete.replace("1 filtered", "2 filtered")))
+        self.assertTrue(missing(complete + f"test fixtures::{wave.VAULT} ... ok\n"))
+        self.assertTrue(wave.validate_gate("rust", "rustc 1.100.0 (fixture)", set(), True))
+        self.assertFalse(wave.validate_gate("cargo", "cargo 1.101.0 (fixture)", set(), True))
 
     def test_maps_all_steps(self):
         for name, count in zip(wave.BRANCHES, (27, 21)):
@@ -101,6 +119,64 @@ class Execution(unittest.TestCase):
         self.assertEqual(report["status"], "failed")
         self.assertEqual(report["gates"][0]["exit"], 9)
         self.assertEqual(report["gates"][1]["status"], "blocked")
+
+    def test_cache_layout_and_branch_configs(self):
+        shared = self.tmp / "target"
+        tools = shared / "rustup-ci-1.101.0" / "toolchains" / wave.TOOLCHAIN / "bin"
+        tools.mkdir(parents=True)
+        for tool in ("rustc", "cargo", "cargo-fmt", "cargo-clippy", "rustfmt"):
+            (tools / f"{tool}.exe").touch()
+        (shared / "debug").mkdir()
+        for name, cache, examples, units in (
+            ("independence", "ci-1101-mailbox", "sdk/release/examples", 17),
+            ("renaissance", "rn-only-1101", "rn-check/debug/examples", 19),
+        ):
+            (shared / cache / "debug").mkdir(parents=True)
+            (shared / examples).mkdir(parents=True)
+            with self.assertRaisesRegex(ValueError, "cached example"):
+                wave.local_layout(shared, name)
+            for exe in ("poll.exe", "spark.exe"):
+                (shared / examples / exe).write_bytes(b"fixture")
+            with patch.object(wave, "git", return_value=str(self.tmp / ".git")), \
+                    patch.object(wave, "binding", return_value={"sha": SHA}):
+                item = wave.plan(ROOT, name, SHA, None, True)
+            self.assertEqual(item["target"], str(shared / cache))
+            self.assertEqual(item["desktop_target"], str(shared))
+            env = item["env"]
+            self.assertEqual(env["TEMP"], str(shared))
+            self.assertEqual(env["TMP"], str(shared))
+            self.assertEqual(env["RUSTUP_HOME"], str(shared / "rustup-ci-1.101.0"))
+            self.assertEqual(env["IARSEE_NATIVE_TEST_DIR"], str(shared / examples))
+            gates = {gate["gate"]: gate["argv"] for gate in item["gates"]}
+            self.assertNotIn("sdk-examples", gates)
+            self.assertEqual(gates["standalone"][-1], item["target"])
+            for label in ("desktop-test", "desktop-clippy"):
+                self.assertEqual(gates[label].count("--config"), 4)
+                for package in ("iarsee-studio", "iarsee-native", "iarsee-room-core", "iarsee-sdk"):
+                    self.assertIn(f"profile.dev.package.{package}.codegen-units={units}", gates[label])
+            self.assertNotIn("--config", gates["studio-build"])
+
+        output = io.StringIO()
+        args = ["check_wave.py", "--local-cache", "--independence", str(ROOT), SHA,
+                "--renaissance", str(ROOT), "b" * 40]
+        with patch.object(sys, "argv", args), contextlib.redirect_stdout(output), \
+                patch.object(wave, "git", return_value=str(self.tmp / ".git")), \
+                patch.object(wave, "binding", return_value={"dirty": False}), \
+                patch.object(wave, "run") as execute:
+            self.assertEqual(wave.main(), 0)
+            execute.assert_not_called()
+        report = json.loads(output.getvalue())
+        self.assertTrue(report["dry_run"])
+        self.assertEqual([item["codegen_units"] for item in report["local"]], [17, 19])
+
+    def test_target_switch_is_scoped_to_desktop(self):
+        self.item["desktop_target"] = str(self.tmp / "shared")
+        for label in ("standalone", "desktop-clippy", "studio-build"):
+            self.gate(label, "import os; print(os.environ['CARGO_TARGET_DIR'])")
+        report = self.execute()
+        self.assertEqual(report["status"], "passed")
+        self.assertEqual([Path(g["log"]).read_text().strip() for g in report["gates"]],
+                         [str(self.tmp), str(self.tmp / "shared"), str(self.tmp)])
 
     def test_empty_selection_is_not_success(self):
         self.gate("timeouts", "print('running 0 tests')")

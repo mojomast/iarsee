@@ -4,6 +4,8 @@ Pass --independence PATH FULL_SHA and/or --renaissance PATH FULL_SHA.
 An optional --independence-base or --renaissance-base (full ancestor SHA)
 focuses standalone checks on changed crates and their transitive consumers.
 All other gates remain mandatory. Only clean integration worktrees qualify.
+--local-cache selects this workspace's existing Windows 1.101.0 caches,
+prebuilt SDK examples and shared desktop target (17/19 codegen units).
 Evidence goes under the first checkout's target/wave-evidence. No CI dispatch,
 desktop input, capture, OS vault test or physical qualification.
 """
@@ -30,6 +32,15 @@ RN_TESTS = ("candidate_evidence", "renaissance_themes", "renaissance_roadmap")
 TIMEOUTS = ("stalled_partial_frame_preserves_the_interrupted_pair",
             "missing_receipt_times_out_even_with_peer_heartbeats")
 SANDBOX = "portable_examples_run_in_appcontainer_and_stop_on_drop"
+VAULT = "native_vault::disposable_outbox"
+DESKTOP_TESTS = ("explicitly_saved_profiles_survive_restart_without_connecting",
+                 "exported_options_round_trip_without_grants_and_revert_to_imported_values")
+CACHE_LAYOUT = {
+    "independence": ("ci-1101-mailbox", "sdk/release/examples", 17),
+    "renaissance": ("rn-only-1101", "rn-check/debug/examples", 19),
+}
+PACKAGES = ("iarsee-studio", "iarsee-native", "iarsee-room-core", "iarsee-sdk")
+TOOLCHAIN = "1.101.0-x86_64-pc-windows-msvc"
 
 # Individual component observations only; never infer integrated step completion.
 JOURNEYS = {
@@ -125,7 +136,34 @@ def affected(graph, changes):
         selected = expanded
 
 
-def plan(root, name, sha, base):
+def example_hashes(folder):
+    result = {}
+    for name in ("poll.exe", "spark.exe"):
+        file = folder / name
+        if not file.is_file() or not file.stat().st_size:
+            raise ValueError(f"missing or empty cached example: {file}")
+        result[name] = hashlib.sha256(file.read_bytes()).hexdigest()
+    return result
+
+
+def local_layout(shared, name):
+    standalone, examples, units = CACHE_LAYOUT[name]
+    home = shared / "rustup-ci-1.101.0"
+    tools = home / "toolchains" / TOOLCHAIN / "bin"
+    for path in (shared / "debug", shared / standalone / "debug"):
+        if not path.is_dir():
+            raise ValueError(f"missing build cache: {path}")
+    for tool in ("rustc.exe", "cargo.exe", "cargo-clippy.exe", "cargo-fmt.exe", "rustfmt.exe"):
+        if not (tools / tool).is_file():
+            raise ValueError(f"missing tool: {tools / tool}")
+    env = dict(RUSTUP_HOME=str(home), RUSTUP_TOOLCHAIN=TOOLCHAIN, RUSTUP_AUTO_INSTALL="0",
+               TEMP=str(shared), TMP=str(shared), TMPDIR=str(shared),
+               IARSEE_NATIVE_TEST_DIR=str(shared / examples))
+    return dict(target=str(shared / standalone), desktop_target=str(shared), env=env,
+                codegen_units=units, cached_examples_sha256=example_hashes(shared / examples))
+
+
+def plan(root, name, sha, base, local_cache=False):
     state = binding(root, name, sha)
     selected = None
     if base:
@@ -134,7 +172,14 @@ def plan(root, name, sha, base):
         git(root, "merge-base", "--is-ancestor", base, sha)
         paths = git(root, "diff", "--no-renames", "--name-only", "-z", base, sha)
         selected = affected(dependencies(root), filter(None, paths.split("\0")))
-    target = root / "target" / "wave-build" / name
+    if local_cache:
+        common = Path(git(root, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+        layout = local_layout(common.resolve().parent / "target", name)
+    else:
+        isolated = root / "target" / "wave-build" / name
+        layout = dict(target=str(isolated), desktop_target=str(isolated),
+                      env={"IARSEE_NATIVE_TEST_DIR": str(isolated / "release/examples")})
+    target = Path(layout["target"])
     gates = []
 
     def add(label, *args):
@@ -168,18 +213,22 @@ def plan(root, name, sha, base):
                 "--example", example)
         add("transfer", "cargo", "test", *locked, "--manifest-path", "sdk/Cargo.toml",
             "--lib", "transfer::tests")
+    config = []
+    if local_cache:
+        for package in PACKAGES:
+            config.extend(["--config", f"profile.dev.package.{package}.codegen-units={layout['codegen_units']}"])
     add("desktop-fmt", "cargo", "fmt", "--check")
-    add("desktop-clippy", "cargo", "clippy", *locked, "--all-targets", "--", "-D", "warnings")
-    add("desktop-test", "cargo", "test", *locked)
-    if os.name == "nt":
+    add("desktop-clippy", "cargo", "clippy", *config, *locked, "--all-targets", "--", "-D", "warnings")
+    if os.name == "nt" and not local_cache:
         add("sdk-examples", "cargo", "build", *locked, "--release", "--examples",
             "--manifest-path", "sdk/Cargo.toml")
-        add("appcontainer", "cargo", "test", *locked, SANDBOX, "--", "--ignored")
+    add("desktop-test", "cargo", "test", *config, *locked,
+        "--", "--include-ignored", "--skip", VAULT)
     add("studio-build", "cargo", "build", *locked, "--manifest-path", "crates/studio/Cargo.toml",
         "--bin", "iarsee-studio")
     add("studio-return", *PY, Path(__file__).resolve(), "--studio-return",
         target / "debug" / ("iarsee-studio.exe" if os.name == "nt" else "iarsee-studio"))
-    return dict(name=name, root=str(root), before=state, base=base, target=str(target),
+    return dict(name=name, root=str(root), before=state, base=base, local_cache=local_cache, **layout,
                 standalone="all" if selected is None else selected, gates=gates,
                 status="planned", hosted_ci="unverified", physical="unverified",
                 continuous_journey="unverified")
@@ -227,6 +276,31 @@ def observations(log):
             if (match := re.fullmatch(r"test (?:\w+::)*(\w+) \.\.\. ok", line))}
 
 
+def validate_gate(label, text, passed, cached):
+    required = {"timeouts": TIMEOUTS,
+                "transfer": JOURNEYS["renaissance"]["15"] + JOURNEYS["renaissance"]["16"],
+                "studio-return": ["studio_return"]}.get(label, ())
+    missing = set(required) - passed
+    if label == "desktop-test":
+        expected = set(DESKTOP_TESTS)
+        if os.name == "nt" or cached:
+            expected.add(SANDBOX)
+        missing.update(expected - passed)
+        if re.search(r"^test \S*native_vault::disposable_outbox \.\.\.", text, re.M):
+            missing.add("vault exclusion")
+        summaries = re.findall(r"^test result: ok\. (\d+) passed; 0 failed; (\d+) ignored; "
+                               r"\d+ measured; (\d+) filtered out", text, re.M)
+        if not any(int(count) for count, _, _ in summaries) or any(int(n) for _, n, _ in summaries):
+            missing.add("nonempty desktop test summary with zero ignored")
+        if (os.name == "nt" or cached) and sum(int(n) for _, _, n in summaries) != 1:
+            missing.add("exactly one filtered desktop test")
+    if cached and label in ("rust", "cargo"):
+        tool = "rustc" if label == "rust" else "cargo"
+        if not re.search(rf"^{tool} 1\.101\.0\s", text, re.M):
+            missing.add(f"{tool} 1.101.0")
+    return sorted(missing)
+
+
 def save(path, report):
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
@@ -240,8 +314,9 @@ def run(item, directory, persist):
     folder.mkdir()
     env = dict(os.environ, CARGO_TARGET_DIR=str(target), CARGO_BUILD_JOBS="1",
                CARGO_NET_OFFLINE="true", CARGO_PROFILE_DEV_DEBUG="0", CARGO_PROFILE_TEST_DEBUG="0",
-               CARGO_TERM_COLOR="never", IARSEE_NATIVE_TEST_DIR=str(target / "release/examples"),
+               CARGO_TERM_COLOR="never",
                IARSEE_DATA_DIR=str(folder / "data"))
+    env.update(item.get("env", {}))
     for key in ("CARGO_BUILD_TARGET_DIR", "CARGO_BUILD_BUILD_DIR", "RUST_TEST_FORMAT",
                 "RUST_TEST_NOCAPTURE", "IARSEE_TEST_OUTBOX_VAULT", "IARSEE_OUTBOX_CHILD"):
         env.pop(key, None)
@@ -250,6 +325,14 @@ def run(item, directory, persist):
     try:
         for index, gate in enumerate(item["gates"]):
             binding(root, name, sha)
+            desktop = gate["gate"].startswith("desktop-")
+            env["CARGO_TARGET_DIR"] = item["desktop_target"] if desktop else str(target)
+            cached = item.get("local_cache", False)
+            check_examples = cached and gate["gate"] == "desktop-test"
+            if check_examples:
+                examples = Path(env["IARSEE_NATIVE_TEST_DIR"])
+                if example_hashes(examples) != item["cached_examples_sha256"]:
+                    raise ValueError("cached SDK examples changed before desktop tests")
             path = folder / f"{index:02}.log"
             gate.update(status="running", log=str(path), started=now())
             persist()
@@ -260,11 +343,11 @@ def run(item, directory, persist):
             data = path.read_bytes()
             gate.update(seconds=round(time.monotonic() - start, 3), exit=result.returncode,
                         sha256=hashlib.sha256(data).hexdigest())
-            passed = observations(data.decode("utf-8", "replace"))
-            required = {"timeouts": TIMEOUTS, "appcontainer": [SANDBOX],
-                        "transfer": JOURNEYS["renaissance"]["15"] + JOURNEYS["renaissance"]["16"],
-                        "studio-return": ["studio_return"]}.get(gate["gate"], ())
-            missing = sorted(set(required) - passed)
+            text = data.decode("utf-8", "replace")
+            passed = observations(text)
+            missing = validate_gate(gate["gate"], text, passed, cached)
+            if check_examples and example_hashes(examples) != item["cached_examples_sha256"]:
+                missing.append("unchanged cached SDK examples")
             if result.returncode or missing:
                 gate.update(status="failed", missing=missing)
                 raise ValueError(f"{gate['gate']} failed; see {path}")
@@ -315,6 +398,8 @@ def main():
         parser.add_argument("--" + name, nargs=2, metavar=("PATH", "SHA"))
         parser.add_argument("--" + name + "-base")
     parser.add_argument("--run", action="store_true")
+    parser.add_argument("--local-cache", action="store_true",
+                        help="reuse existing dedicated Windows caches and shared desktop target")
     parser.add_argument("--studio-return", type=Path, help=argparse.SUPPRESS)
     args = vars(parser.parse_args())
     if args["studio_return"]:
@@ -325,7 +410,7 @@ def main():
         base = args[name + "_base"]
         if args[name]:
             root, sha = args[name]
-            items.append(plan(Path(root).resolve(), name, sha, base))
+            items.append(plan(Path(root).resolve(), name, sha, base, args["local_cache"]))
         elif base:
             parser.error(f"--{name}-base requires --{name}")
     if not items:
