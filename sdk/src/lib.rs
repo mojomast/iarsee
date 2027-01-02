@@ -4,6 +4,7 @@ use std::io::{self, BufRead, Read, Write};
 
 use serde::{Deserialize, Serialize};
 
+pub mod host;
 pub mod lifecycle;
 pub mod shared;
 pub mod transfer;

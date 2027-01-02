@@ -21,6 +21,7 @@ FILES = {
     "Cargo.toml", "Cargo.lock", "README.md", "QUICKSTART.md", "poll.toml", "spark.toml",
     "src/lib.rs", "src/shared.rs", "src/shared/poll.rs", "src/shared/checklist.rs",
     "src/shared/pixel_board.rs", "src/shared/sequencer.rs",
+    "src/host.rs", "src/host/tests.rs",
     "src/lifecycle.rs", "src/transfer.rs", "examples/shared_boards.rs",
     "examples/shared_decisions.rs", "examples/lifecycle_review.rs",
     "examples/poll.rs", "examples/spark.rs", "examples/shared_poll.rs",
