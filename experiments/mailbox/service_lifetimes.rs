@@ -1,4 +1,4 @@
-//! Four sequential clients. The supervisor registers public bindings and starts
+//! Sequential clients. The supervisor registers public bindings and starts
 //! a separate one-shot service for every operation. Only services open queues.
 use super::*;
 use crate::transport::{Reply, Request, call};
@@ -10,6 +10,7 @@ use tempfile::TempDir;
 const CLIENT: &str = "queue::checkpoint::inbox::lifetimes::service_lifetimes::registered_client";
 const SERVICE: &str = "service_tests::service_child";
 const ROLE: &str = "IARSEE_MAILBOX_REGISTERED_CLIENT";
+const RECOVER_REPLY: u8 = 52;
 const LIMIT: u64 = 16 * 1024;
 
 #[derive(Serialize, Deserialize)]
@@ -79,6 +80,21 @@ struct Client {
     input: BufReader<io::Stdin>,
 }
 
+fn verify_receipt(
+    dir: &Path,
+    history: &Key,
+    sender: &Binding,
+    recipient: &Binding,
+    head: &Envelope,
+    body: &[u8],
+) {
+    let store = Store::open_existing(&dir.join("inbox.sqlite"), *history).unwrap();
+    let (revision, saved) = Inbox::read(&store, &sender.pin, &recipient.pin).unwrap();
+    assert_eq!((revision, saved.records.len()), (4, 1));
+    assert!(matches!(saved.receive, Receive::Ready));
+    assert!(&saved.records[0].wire == head && saved.records[0].body == body);
+}
+
 impl Client {
     async fn request(&mut self, service: &str, request: Request) -> Reply {
         let invite = service_line(&mut self.input);
@@ -106,7 +122,7 @@ impl Client {
         ));
     }
 
-    async fn receive(
+    async fn accept(
         &mut self,
         service: &str,
         dir: &Path,
@@ -114,7 +130,7 @@ impl Client {
         sender: &Binding,
         recipient: &Binding,
         body: &[u8],
-    ) -> Device {
+    ) -> (Device, AckRequest) {
         let Reply::Head(Some(head)) = self.request(service, Request::Peek).await else {
             panic!("missing service head");
         };
@@ -135,14 +151,11 @@ impl Client {
             .confirm(&path, history)
             .unwrap();
         assert!(ack.0 == head);
-        let verify = || {
-            let store = Store::open_existing(&path, *history).unwrap();
-            let (revision, saved) = Inbox::read(&store, &sender.pin, &recipient.pin).unwrap();
-            assert_eq!((revision, saved.records.len()), (4, 1));
-            assert!(matches!(saved.receive, Receive::Ready));
-            assert!(saved.records[0].wire == head && saved.records[0].body == body);
-        };
-        verify();
+        verify_receipt(dir, history, sender, recipient, &head, body);
+        (device, ack)
+    }
+
+    async fn acknowledge(&mut self, service: &str, ack: &AckRequest) {
         assert!(matches!(
             self.request(service, Request::Ack(ack.0.id)).await,
             Reply::Acknowledged
@@ -151,8 +164,34 @@ impl Client {
             self.request(service, Request::Peek).await,
             Reply::Head(None)
         ));
-        verify();
-        device
+    }
+
+    // This phase has no publication key or MLS device. Only a matching,
+    // already accepted receipt can authorize the explicitly requested ACK.
+    async fn recover_reply(&mut self, dir: &Path, history: &Key, route: &Registration) {
+        let Reply::Head(Some(head)) = self.request(&route.inbound, Request::Peek).await else {
+            panic!("lost ACK must leave the reply pending");
+        };
+        assert_eq!(head.id, 1);
+        let path = dir.join("inbox.sqlite");
+        let from = &route.bob;
+        let to = &route.alice;
+        verify_receipt(dir, history, from, to, &head, REPLY);
+        assert_eq!(
+            Inbox::reconcile(&path, history, &to.pin, &from.pin, Some(&head)),
+            Err(Failure::Route)
+        );
+        assert_eq!(
+            Inbox::reconcile(&path, history, &from.pin, &to.pin, Some(&head)),
+            Ok(Decision::RetryAck)
+        );
+        let ack = AckRequest(head);
+        self.acknowledge(&route.inbound, &ack).await;
+        verify_receipt(dir, history, from, to, &ack.0, REPLY);
+        assert_eq!(
+            Inbox::reconcile(&path, history, &from.pin, &to.pin, None),
+            Ok(Decision::Gone)
+        );
     }
 }
 
@@ -179,7 +218,8 @@ async fn registered_client() {
     let bob = root.join("bob");
     let role = role.parse::<u8>().unwrap();
     let count = match role {
-        PUBLISH | READ_REPLY => 3,
+        RECOVER_REPLY => 2,
+        PUBLISH | READ_REPLY | LOSE_ACK => 3,
         REQUEST | ANSWER => 4,
         _ => panic!("unexpected client phase"),
     };
@@ -216,8 +256,8 @@ async fn registered_client() {
             let route: Registration = read_json(&mut input);
             let tls = reload_tls(&bob, tls, &route.bob);
             let mut client = Client { tls, input };
-            let device = client
-                .receive(
+            let (device, ack) = client
+                .accept(
                     &route.outbound,
                     &bob,
                     (private, history),
@@ -226,17 +266,19 @@ async fn registered_client() {
                     TEXT,
                 )
                 .await;
+            client.acknowledge(&route.outbound, &ack).await;
+            verify_receipt(&bob, history, &route.alice, &route.bob, &ack.0, TEXT);
             client
                 .send(&route.inbound, &device, &route.alice, (&alice, peer), REPLY)
                 .await;
             input = client.input;
         }
-        (READ_REPLY, [tls, private, history]) => {
+        (READ_REPLY | LOSE_ACK, [tls, private, history]) => {
             let route: Registration = read_json(&mut input);
             let tls = reload_tls(&alice, tls, &route.alice);
             let mut client = Client { tls, input };
-            client
-                .receive(
+            let (_, ack) = client
+                .accept(
                     &route.inbound,
                     &alice,
                     (private, history),
@@ -245,6 +287,18 @@ async fn registered_client() {
                     REPLY,
                 )
                 .await;
+            if role == READ_REPLY {
+                client.acknowledge(&route.inbound, &ack).await;
+                verify_receipt(&alice, history, &route.bob, &route.alice, &ack.0, REPLY);
+            }
+            // LOSE_ACK discards the confirmed request before submission.
+            input = client.input;
+        }
+        (RECOVER_REPLY, [tls, history]) => {
+            let route: Registration = read_json(&mut input);
+            let tls = reload_tls(&alice, tls, &route.alice);
+            let mut client = Client { tls, input };
+            client.recover_reply(&alice, history, &route).await;
             input = client.input;
         }
         _ => unreachable!(),
@@ -428,6 +482,15 @@ impl ClientKeys {
 
 #[test]
 fn nonoverlapping_clients_exchange_through_registered_services() {
+    exchange_through_services(READ_REPLY);
+}
+
+#[test]
+fn nonoverlapping_clients_recover_lost_reply_ack_through_registered_service() {
+    exchange_through_services(LOSE_ACK);
+}
+
+fn exchange_through_services(reply_phase: u8) {
     let (root, _) = database();
     let dir = root.path();
     let a = ClientKeys::new();
@@ -460,8 +523,19 @@ fn nonoverlapping_clients_exchange_through_registered_services() {
     answer.serve(&reverse, "sender");
     answer.finish();
 
-    let read = Phase::start(dir, READ_REPLY, &[&a.tls, &a.publication, &a.inbox]);
+    let read = Phase::start(dir, reply_phase, &[&a.tls, &a.publication, &a.inbox]);
     read.route(&registration);
-    read.deliver(&reverse);
+    if reply_phase == READ_REPLY {
+        read.deliver(&reverse);
+        read.finish();
+        return;
+    }
+    // Only Peek is available before exit. Reap Alice before the new process
+    // gets a fresh invitation, with neither a publication nor an offer key.
+    read.serve(&reverse, "recipient");
     read.finish();
+    let recovery = Phase::start(dir, RECOVER_REPLY, &[&a.tls, &a.inbox]);
+    recovery.route(&registration);
+    recovery.deliver(&reverse);
+    recovery.finish();
 }
