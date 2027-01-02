@@ -59,6 +59,34 @@ production group UI, crash recovery or separate OS profile. It uses
 no account, IRC, discovery or external service. The contention test separately
 exercises a losing invitation and a winning removal with a trusted sequencer.
 
+### Native child process regression
+
+```sh
+cargo test --offline --locked -j1 --manifest-path experiments/mls/Cargo.toml --test group journey::process::child_reopens_checkpoint -- --exact
+```
+
+Alice, Bob and Charlie each send one chat line. The parent consumes Bob in a
+clean suspension before launching a second copy of the native test binary.
+The child opens the existing encrypted database through the same restore path,
+checks all three roster pins and the transcript, then encrypts Bob's next line.
+Both peers must authenticate Bob and display all four lines in order.
+
+The parent transfers its one-use revision and digest, fixture metadata and
+random store and launcher keys through private stdin. Only the encrypted
+checkpoint goes on disk. The command line selects the test and an environment
+flag selects the child role. The parent keeps the temporary directory alive
+for cleanup and accepts one MLS ciphertext through a second pipe only after
+successful child exit. A failed or ambiguous transfer ends the test without
+retrying or resuming Bob in the parent. The child drops Bob after sending.
+
+This regression uses no sockets. Both processes trust each other and share
+one OS profile and filesystem. The parent remains alive throughout; separate
+profiles, restart after parent loss, durable rollback protection and recovery
+after the child's send remain open. The original single-process loopback and
+restart tests still run independently.
+
+### Transcript and application checks
+
 `journey::transcript` tests concurrent chat under one fixed, verified
 three-member roster. Each line records the author's observed message counts.
 Only lines with complete dependencies appear. Concurrent ties use the roster

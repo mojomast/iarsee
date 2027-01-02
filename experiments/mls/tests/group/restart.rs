@@ -4,11 +4,11 @@
 use super::*;
 use iarsee_private_store::Store;
 use ring::{
-    digest::{self, Digest, SHA256},
+    digest::{self, SHA256},
     rand::{SecureRandom, SystemRandom},
 };
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::{io::Write, path::PathBuf, process::ChildStdin};
 use zeroize::Zeroizing;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -39,16 +39,32 @@ struct Snapshot<T, S = ()> {
 
 type Records = Vec<(Vec<u8>, Vec<u8>)>;
 
-pub(super) struct Checkpoint {
-    directory: tempfile::TempDir,
+pub(super) struct Checkpoint<D = tempfile::TempDir> {
+    directory: D,
     key: Zeroizing<[u8; 32]>,
     revision: u64,
-    witness: Option<Digest>,
+    witness: Option<[u8; 32]>,
+}
+
+fn fingerprint(bytes: &[u8]) -> [u8; 32] {
+    digest::digest(&SHA256, bytes).as_ref().try_into().unwrap()
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Handoff {
+    directory: PathBuf,
+    revision: u64,
+    digest: [u8; 32],
+}
+
+fn scratch() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target")
 }
 
 impl Checkpoint {
     pub(super) fn new() -> Self {
-        let scratch = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target");
+        let scratch = scratch();
         std::fs::create_dir_all(&scratch).unwrap();
         let directory = tempfile::tempdir_in(scratch).unwrap();
         let mut key = Zeroizing::new([0; 32]);
@@ -61,8 +77,19 @@ impl Checkpoint {
         }
     }
 
-    fn path(&self) -> PathBuf {
-        self.directory.path().join("device.sqlite")
+    // Move the only restore authority out of the parent before the first
+    // write. A failed transfer drops it too. Only the cleanup guard stays.
+    pub(super) fn handoff(
+        mut self,
+        pipe: &mut ChildStdin,
+    ) -> Result<(tempfile::TempDir, Handoff), RecoveryError> {
+        let handoff = Handoff {
+            directory: self.directory.path().to_owned(),
+            revision: self.revision,
+            digest: self.witness.take().ok_or(MissingWitness)?,
+        };
+        pipe.write_all(self.key.as_ref()).map_err(|_| StoreFailed)?;
+        Ok((self.directory, handoff))
     }
 
     pub(super) fn save(&mut self, device: Device, group: MlsGroup) -> Result<(), RecoveryError> {
@@ -102,7 +129,7 @@ impl Checkpoint {
         self.revision = store
             .commit(self.revision, &bytes)
             .map_err(|_| StoreFailed)?;
-        self.witness = Some(digest::digest(&SHA256, &bytes));
+        self.witness = Some(fingerprint(&bytes));
         Ok(())
     }
 
@@ -114,6 +141,34 @@ impl Checkpoint {
     ) -> Result<(Device, MlsGroup), RecoveryError> {
         self.restore_with(expected_group, own, pins)
             .map(|(device, group, ())| (device, group))
+    }
+}
+
+// The child can only reopen the parent's temporary database. It cannot
+// create a checkpoint or save another revision through this handle.
+impl Checkpoint<PathBuf> {
+    pub(super) fn from_parent(
+        handoff: Handoff,
+        key: Zeroizing<[u8; 32]>,
+    ) -> Result<Self, RecoveryError> {
+        if handoff.directory.parent() != Some(scratch().as_path())
+            || handoff.directory.file_name().is_none()
+            || handoff.revision == 0
+        {
+            return Err(InvalidSnapshot);
+        }
+        Ok(Self {
+            directory: handoff.directory,
+            key,
+            revision: handoff.revision,
+            witness: Some(handoff.digest),
+        })
+    }
+}
+
+impl<D: AsRef<std::path::Path>> Checkpoint<D> {
+    fn path(&self) -> PathBuf {
+        self.directory.as_ref().join("device.sqlite")
     }
 
     pub(super) fn restore_with<S: serde::de::DeserializeOwned>(
@@ -129,8 +184,7 @@ impl Checkpoint {
             .map_err(|_| StoreFailed)?
             .ok_or(InvalidSnapshot)?;
         let bytes = Zeroizing::new(bytes);
-        if revision != self.revision || digest::digest(&SHA256, &bytes).as_ref() != witness.as_ref()
-        {
+        if revision != self.revision || fingerprint(&bytes) != witness {
             return Err(FreshnessMismatch);
         }
         let snapshot: Snapshot<Records, S> =
@@ -291,7 +345,7 @@ fn missing_database_wrong_key_or_divergent_witness_stops_recovery() {
     ));
 
     let (mut checkpoint, id, [a, b, c]) = saved_creator();
-    checkpoint.witness = Some(digest::digest(&SHA256, b"different checkpoint"));
+    checkpoint.witness = Some(fingerprint(b"different checkpoint"));
     assert!(matches!(
         checkpoint.restore(&id, &a, &[&a, &b, &c]),
         Err(FreshnessMismatch)
@@ -309,7 +363,7 @@ fn even_an_authenticated_checkpoint_must_match_the_loaded_epoch() {
     snapshot.cursor += 1;
     let inconsistent = Zeroizing::new(serde_json::to_vec(&snapshot).unwrap());
     checkpoint.revision = store.commit(revision, &inconsistent).unwrap();
-    checkpoint.witness = Some(digest::digest(&SHA256, &inconsistent));
+    checkpoint.witness = Some(fingerprint(&inconsistent));
     drop(store);
     assert!(matches!(
         checkpoint.restore(&id, &a, &[&a, &b, &c]),

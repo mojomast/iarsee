@@ -21,6 +21,9 @@ const TOOL: Panel = Panel::Application(Application::PixelBoard);
 #[path = "poll.rs"]
 mod poll;
 
+#[path = "process.rs"]
+mod process;
+
 #[path = "transcript.rs"]
 mod transcript;
 
@@ -79,7 +82,8 @@ struct Participant {
     history: Vec<(usize, Vec<u8>)>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Roster {
     pins: [CredentialWithKey; 3],
     actors: [Id; 3],
@@ -93,8 +97,8 @@ enum Source {
 
 // Trusted fixture metadata kept by the test operator while the member is
 // offline. No app permissions are saved. A reload must explicitly reauthorize.
-struct Offline {
-    checkpoint: Checkpoint,
+struct Offline<D = tempfile::TempDir> {
+    checkpoint: Checkpoint<D>,
     workspace_key: zeroize::Zeroizing<Id>,
     id: GroupId,
     fingerprint: Id,
@@ -123,7 +127,7 @@ impl Drop for Local {
     }
 }
 
-impl Offline {
+impl<D: AsRef<std::path::Path>> Offline<D> {
     fn resume(
         mut self,
         pins: &[CredentialWithKey; 3],
@@ -419,6 +423,19 @@ fn random_id() -> Id {
     bytes
 }
 
+fn assert_roster(group: &MlsGroup, pins: &[CredentialWithKey; 3]) {
+    assert_eq!(group.members().count(), pins.len());
+    for pin in pins {
+        assert_eq!(
+            group
+                .members()
+                .filter(|m| super::is_pinned(&[pin], &m.credential, &m.signature_key))
+                .count(),
+            1
+        );
+    }
+}
+
 fn group() -> ([Participant; 3], [CredentialWithKey; 3]) {
     let [a, b, c] = ["Alice", "Bob", "Charlie"].map(Device::new);
     let pins = [
@@ -431,16 +448,7 @@ fn group() -> ([Participant; 3], [CredentialWithKey; 3]) {
         assert_eq!(group.group_id(), ga.group_id());
         assert_eq!(group.epoch(), ga.epoch());
         assert!(group.epoch_authenticator().as_slice() == ga.epoch_authenticator().as_slice());
-        assert_eq!(group.members().count(), pins.len());
-        for pin in &pins {
-            assert_eq!(
-                group
-                    .members()
-                    .filter(|m| super::is_pinned(&[pin], &m.credential, &m.signature_key))
-                    .count(),
-                1
-            );
-        }
+        assert_roster(group, &pins);
     }
     // Per-instance random pseudonyms assigned by the test host. No MLS
     // credential or device name is exposed to the app.
