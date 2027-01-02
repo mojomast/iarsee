@@ -172,6 +172,8 @@ impl Iarsee {
         };
         let button = |label: &'static str, op: Op| {
             let token = state.token.clone();
+            let workspace = self.workspace_manager.generation();
+            let studio = self.app_studio.click_token.clone();
             let t = &self.ws.theme;
             row()
                 .id(label)
@@ -182,12 +184,17 @@ impl Iarsee {
                 .py_1()
                 .child(label)
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    if !Arc::ptr_eq(&token, &this.creator_storage.token) {
+                    if this.file_pending()
+                        || !Arc::ptr_eq(&token, &this.creator_storage.token)
+                        || !Arc::ptr_eq(&workspace, &this.workspace_manager.generation())
+                        || !std::rc::Rc::ptr_eq(&studio, &this.app_studio.click_token)
+                    {
                         return;
                     }
                     this.creator_storage.token = Arc::new(());
                     if op == Op::Read {
                         this.workspace_manager.invalidate();
+                        this.app_studio.click_token = std::rc::Rc::new(());
                         window.focus(&this.panel_focus, cx);
                     }
                     if let Err(error) = this.definition_action(op, window, cx) {

@@ -661,6 +661,11 @@ impl Iarsee {
     }
 
     fn leave_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overlay == Some(Overlay::AppStudio) {
+            self.app_studio.click_token = std::rc::Rc::new(());
+        } else if self.overlay == Some(Overlay::Workspaces) {
+            self.workspace_manager.invalidate();
+        }
         self.creator_files = Default::default();
         self.creator_storage = Default::default();
         self.dialog_scroll = ScrollHandle::default();

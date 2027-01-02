@@ -159,6 +159,10 @@ pub(super) struct Files {
 }
 
 impl Iarsee {
+    pub(super) fn file_pending(&self) -> bool {
+        self.creator_files.request.is_some()
+    }
+
     fn file_view(&self) -> Option<(Format, Option<Document>)> {
         match self.overlay? {
             Overlay::AppStudio if self.app_studio.on_canvas() => Some((
@@ -199,6 +203,9 @@ impl Iarsee {
         };
         col()
             .gap_2()
+            .when_some(self.creator_storage.notice(), |p, s| {
+                p.child(self.panel_note(s.to_string()))
+            })
             .when_some(self.creator_files.status, |p, s| {
                 p.child(self.panel_note(s))
             })
@@ -265,6 +272,8 @@ impl Iarsee {
             return;
         }
         let token = std::sync::Arc::new(());
+        let generation = self.workspace_manager.generation();
+        let studio = self.app_studio.click_token.clone();
         self.creator_files.request = Some(token.clone());
         self.creator_files.status = None;
         let export = saving.then(|| snapshot.clone()).flatten();
@@ -301,12 +310,22 @@ impl Iarsee {
                     .as_ref()
                     .is_some_and(|request| std::sync::Arc::ptr_eq(request, &token))
             };
+            let selection_changed = |this: &Self| match format {
+                Format::Workspace => {
+                    !std::sync::Arc::ptr_eq(&generation, &this.workspace_manager.generation())
+                }
+                Format::App => !std::rc::Rc::ptr_eq(&studio, &this.app_studio.click_token),
+                Format::Sprite => false,
+            };
             let mut approved = false;
             Self::update_host(&weak, cx, |this, _, cx| {
                 if !active(this) {
                     return;
                 }
-                if path.is_none() || this.file_view() != Some((format, snapshot.clone())) {
+                if path.is_none()
+                    || selection_changed(this)
+                    || this.file_view() != Some((format, snapshot.clone()))
+                {
                     this.creator_files = Files::default();
                     cx.notify();
                 } else {
@@ -333,12 +352,19 @@ impl Iarsee {
                 this.creator_files.status = Some(match result {
                     Err(message) => message,
                     Ok(None) => "Exported the selected snapshot as unencrypted JSON.",
-                    Ok(Some(_)) if this.file_view() != Some((format, snapshot)) => {
+                    Ok(Some(_))
+                        if selection_changed(this)
+                            || this.file_view() != Some((format, snapshot)) =>
+                    {
                         "Selection changed. Open the file again to review it."
                     }
                     Ok(Some(Document::App(project))) => {
-                        this.app_studio.review_file(project);
-                        "File loaded for review. No permissions granted."
+                        match this.app_studio.review_file(project) {
+                            Ok(()) => "File loaded for review. No permissions granted.",
+                            Err(_) => {
+                                "Cannot review this project. Formatted JSON must fit in 32 KiB."
+                            }
+                        }
                     }
                     Ok(Some(Document::Workspace(template))) => {
                         this.workspace_manager.review_file(template);

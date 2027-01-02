@@ -113,46 +113,52 @@ impl Iarsee {
         }
         let panel = state.get_or_insert_with(|| Panel::new(project));
         let t = &self.ws.theme;
-        let button =
-            |id: (&'static str, usize), label: String, command: Command, selected: bool| {
-                let token = panel.token.clone();
-                let accent = t.accent;
-                row()
-                    .id(id)
-                    .cursor_pointer()
-                    .max_w_full()
-                    .h(px(26.))
-                    .px_2()
-                    .rounded(px(t.radius.min(5.)))
-                    .border_1()
-                    .border_color(rgb(if selected { accent } else { t.border }))
-                    .bg(if selected {
-                        dim(accent, 28)
-                    } else {
-                        rgb(t.raised)
-                    })
-                    .text_color(rgb(if selected { accent } else { t.text }))
-                    .hover(move |s| s.bg(dim(accent, 44)))
-                    .child(div().min_w_0().truncate().child(label))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let state = this.simulation_lab.0.get_mut();
-                        let Some(panel) = state.as_mut() else { return };
-                        if !Rc::ptr_eq(&panel.token, &token) {
-                            return;
-                        }
-                        if this.overlay != Some(Overlay::AppStudio)
-                            || this.app_studio.current_project() != Some(&panel.project)
-                        {
-                            *state = None;
-                            return;
-                        }
-                        // A click consumes its entire set of sibling listeners.
-                        // Stale clicks cannot follow an actor, grant or run change.
-                        panel.token = Rc::new(());
-                        panel.error = panel.apply(command).err();
-                        cx.notify();
-                    }))
-            };
+        let button = |id: (&'static str, usize),
+                      label: String,
+                      command: Command,
+                      selected: bool| {
+            let token = panel.token.clone();
+            let studio = self.app_studio.click_token.clone();
+            let accent = t.accent;
+            row()
+                .id(id)
+                .cursor_pointer()
+                .max_w_full()
+                .h(px(26.))
+                .px_2()
+                .rounded(px(t.radius.min(5.)))
+                .border_1()
+                .border_color(rgb(if selected { accent } else { t.border }))
+                .bg(if selected {
+                    dim(accent, 28)
+                } else {
+                    rgb(t.raised)
+                })
+                .text_color(rgb(if selected { accent } else { t.text }))
+                .hover(move |s| s.bg(dim(accent, 44)))
+                .child(div().min_w_0().truncate().child(label))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if !this.studio_active() || !Rc::ptr_eq(&studio, &this.app_studio.click_token) {
+                        return;
+                    }
+                    let state = this.simulation_lab.0.get_mut();
+                    let Some(panel) = state.as_mut() else { return };
+                    if !Rc::ptr_eq(&panel.token, &token) {
+                        return;
+                    }
+                    if this.overlay != Some(Overlay::AppStudio)
+                        || this.app_studio.current_project() != Some(&panel.project)
+                    {
+                        *state = None;
+                        return;
+                    }
+                    // A click consumes its entire set of sibling listeners.
+                    // Stale clicks cannot follow an actor, grant or run change.
+                    panel.token = Rc::new(());
+                    panel.error = panel.apply(command).err();
+                    cx.notify();
+                }))
+        };
         let line = || row().flex_none().flex_wrap().gap_1();
         let body = col()
             .flex_none()
