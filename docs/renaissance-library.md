@@ -60,8 +60,8 @@ Keep untested configurations explicit in the [qualification record](platform-qua
 | C26.06 | QUEUED | Messaging recovery | Outbox, acknowledgements | Interrupted sends retain accurate pending, failed or confirmed status. | Restart around acknowledgement and reconcile message IDs with receipts. |
 | C26.07 | QUEUED | App isolation | Platform launch modes | Isolation failure stops launch; full trust needs explicit approval. | Disable an isolation prerequisite and inspect launch outcome and UI. |
 | C26.08 | QUEUED | Workspace privacy | Workspace switch, recents, previews | Private content stays within its selected workspace. | Switch profiles and reopen windows; check previews and search for marked text. |
-| C26.09 | QUEUED | AI boundary | Context selection, provider consent | Only approved context reaches the selected provider. | Capture mock requests for approve, cancel and provider change. |
-| C26.10 | QUEUED | Media privacy | Device consent, capture lifecycle | Capture requires consent and ends on leave or revoke. | Inspect mock device handles and indicators across denial, join and exit. |
+| C26.09 | QUEUED | AI boundary | C19.01, C19.13, context selection | Only approved context reaches the selected provider. | Capture mock requests for approve, cancel and provider change. |
+| C26.10 | QUEUED | Media privacy | C21.02, capture lifecycle | Capture requires consent and ends on leave or revoke. | Inspect mock device handles and indicators across denial, join and exit. |
 | C26.11 | QUEUED | Startup | Reference machine, fixed profiles | Cold and warm time to usable input meet recorded budgets. | Repeat launches for empty and populated profiles; report median and p95. |
 | C26.12 | QUEUED | Memory | Process counters, workload | Retained memory after repeated open and close cycles stays within budget. | Sample baseline, peak and settled memory over a fixed cycle count. |
 | C26.13 | QUEUED | App scaling | App fixtures, worker limits | Input latency and worker count stay bounded at planned concurrency. | Increase active apps to the limit; record latency and behavior at one above it. |

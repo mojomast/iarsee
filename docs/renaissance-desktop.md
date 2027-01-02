@@ -47,7 +47,7 @@ Treehouse, Mainframe and Arcade.
 | C24.04 | Versioned events | C24.01, C24.02 | Include event ID, source resource, type and schema version; reject unsupported versions. | Replay compatible and unknown versions and inspect the rejection reason. |
 | C24.05 | Producers | C24.03, C24.04 | Emit declared events for committed changes to owned resources. | Compare successful, rolled-back and foreign-resource writes against captured events. |
 | C24.06 | Consumers | C24.04 | Accept compatible inputs and apply each event ID once per subscription. | Deliver a duplicate across restart and check for a single state change. |
-| C24.07 | Authentication and authorization | C24.03 | Authenticate callers and deny operations outside explicit app, resource and action grants. | Exercise anonymous, wrong-app, read-only and authorized write requests. |
+| C24.07 | Authentication and authorization | C17.10, C24.03 | Authenticate callers and deny operations outside explicit app, resource and action grants. | Exercise anonymous, wrong-app, read-only and authorized write requests. |
 | C24.08 | Subscriptions | C24.05, C24.06, C24.07 | Bind approved ports with filters, pause and resume controls. | Send matching and unrelated events before, during and after pause; inspect deliveries. |
 | C24.09 | Revocation | C24.08 | Recheck grants at delivery and stop queued and future transfers after revocation. | Revoke while paused, restart and resume; confirm zero deliveries. |
 | C24.10 | Transfer review | C24.07 | Show source, destination, fields and one-time or ongoing scope before approval. | Cancel a transfer, then approve once and verify a repeat needs fresh consent. |
