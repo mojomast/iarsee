@@ -2,7 +2,8 @@
 
 Requires pywin32, Pillow and local Windows English OCR. Use an offline Windows
 test session. The supplied source commit is an operator assertion; the artifact,
-executed file, harness and PNGs are measured separately. No provisioning.
+executed file, harness and PNGs are measured separately. The group draft is
+memory-only and discarded on close. No provisioning or participant exchange.
 """
 import argparse
 from contextlib import redirect_stdout
@@ -27,6 +28,8 @@ PANELS = {
     "mailbox": ("protected mailbox", "saving or restoring", "original device"),
     "group": ("group rooms", "group host unavailable", "checkpoint review"),
 }
+DRAFT_NAME = "Cedar Club"
+DRAFT = ("group rooms", "local draft only", "plan a private group")
 
 
 class Blocked(Exception):
@@ -78,7 +81,9 @@ $words = foreach ($line in $result.Lines) {
         $text = $word.Text.ToLowerInvariant() -replace '[^a-z]', ''
         if ($text -notin ('private','lan','room','group','rooms','mailbox',
             'protected','saving','or','restoring','original','device','host','unavailable',
-            'checkpoint','review')) { $text = '_' }
+            'checkpoint','review','set','up','local','draft','only','plan','a','name',
+            'choose','description','none','keep','text','edit','field',
+            'cancel','bytes','cedar','club','no','later','invitations')) { $text = '_' }
         ,@($text, [int]($b.X+$b.Width/2), [int]($b.Y+$b.Height/2))
     }
 }
@@ -138,7 +143,66 @@ def owned(process, hwnd, thread, desktop, gui, processes, desktop_name):
         raise Blocked("window-mismatch")
 
 
-def navigate(process, desktop, panel, profile, evidence):
+def locate(words, size, phrase, *, right_of=None):
+    """One complete, left-to-right label inside the application dialog."""
+    labels = phrase.split()
+    width, height = size
+    points = []
+    for i in range(len(words) - len(labels) + 1):
+        row = words[i:i + len(labels)]
+        if [w[0] for w in row] != labels:
+            continue
+        _, x, y = row[0]
+        if right_of and (x <= right_of[0] or abs(y - right_of[1]) > 6):
+            continue
+        if (all(width * .1 < a < width * .9 and abs(b - y) <= 6 for _, a, b in row)
+                and height * .05 < y < height * .95
+                and all(0 < b[1] - a[1] < width * .14 for a, b in zip(row, row[1:]))):
+            points.append((x, y))
+    if len(points) != 1:
+        raise Blocked("ambiguous-draft-label")
+    return points[0]
+
+
+def draft_crop(words, size, name):
+    # The full details view can include a device fingerprint below Workspace.
+    # Require the ordered summary before retaining even a partial screenshot.
+    require(words, DRAFT)
+    rows = [locate(words, size, text)[1] for text in (
+        "local draft only", "plan a private group", "name " + name,
+        "description none", "no later invitations")]
+    if any(b - a < 10 for a, b in zip(rows, rows[1:])):
+        raise Blocked("unexpected-draft-layout")
+    return (0, 0, size[0], rows[-1] + min(18, (rows[-1] - rows[-2]) // 2))
+
+
+def draft_walk(image, words, click, observe, type_name, retain):
+    """Continue only from the verified host-unavailable panel in this child."""
+    require(words, PANELS["group"])
+    setup_ms = click(image, locate(words, image.size, "set up private group"))
+    image, words, captured = observe()
+    crop = draft_crop(words, image.size, "choose a name")
+    retain("group-draft", image.crop(crop), "local-draft", setup_ms, captured)
+    name_ms = click(image, locate(words, image.size, "group name"))
+    image, words, _ = observe()
+    require(words, ("local draft only", "group name", "bytes", "cancel edit"))
+    keep = locate(words, image.size, "keep text")
+    # The instruction above the controls also says "Edit field".
+    edit = locate(words, image.size, "edit field", right_of=keep)
+    locate(words, image.size, "cancel edit", right_of=edit)
+    click(image, edit)
+    type_name()
+    image, words, _ = observe()
+    require(words, ("local draft only", "group name", DRAFT_NAME.lower(), "cancel edit"))
+    if locate(words, image.size, "keep text") != keep:
+        raise Blocked("changed-control")
+    click(image, keep)
+    image, words, captured = observe()
+    crop = draft_crop(words, image.size, DRAFT_NAME.lower())
+    retain("group-named", image.crop(crop), "named-local-draft", name_ms, captured)
+
+
+def navigate(process, desktop, panel, profile, evidence, steps):
     import win32con as wc
     import win32gui as gui
     import win32process
@@ -181,35 +245,56 @@ def navigate(process, desktop, panel, profile, evidence):
     time.sleep(.9)
     home = frame()
     home_ms = elapsed()
-    x, y = button(recognize(home, profile), home.size, panel)
-    # Recheck the target pixels after OCR, before any activation.
-    fresh = frame()
-    box = (x - 24, y - 10, x + 24, y + 10)
-    if fresh.size != home.size or fresh.crop(box).tobytes() != home.crop(box).tobytes():
-        raise Blocked("changed-control")
-    left, top, _, _ = gui.GetWindowRect(hwnd)
-    a, b = gui.ScreenToClient(hwnd, (left + x, top + y))
-    _, _, width, height = gui.GetClientRect(hwnd)
-    if not (0 < a < width and 0 < b < height):
-        raise Blocked("outside-client")
-    point = a | (b << 16)
-    post(wc.WM_MOUSEMOVE, 0, point)
-    time.sleep(.16)
-    post(wc.WM_LBUTTONDOWN, wc.MK_LBUTTON, point)
-    time.sleep(.09)
-    post(wc.WM_LBUTTONUP, 0, point)
-    clicked_ms = elapsed()
-    time.sleep(.85)
-    image = frame()
-    captured_ms = elapsed()
-    require(recognize(image, profile), PANELS[panel])
-    check()
-    output = evidence / (panel + ".png")
-    image.save(output)
+
+    def click(previous, target):
+        x, y = target
+        # Recheck the target pixels after OCR, before any activation.
+        fresh = frame()
+        box = (x - 24, y - 10, x + 24, y + 10)
+        if fresh.size != previous.size or fresh.crop(box).tobytes() != previous.crop(box).tobytes():
+            raise Blocked("changed-control")
+        left, top, _, _ = gui.GetWindowRect(hwnd)
+        a, b = gui.ScreenToClient(hwnd, (left + x, top + y))
+        _, _, width, height = gui.GetClientRect(hwnd)
+        if not (0 < a < width and 0 < b < height):
+            raise Blocked("outside-client")
+        point = a | (b << 16)
+        post(wc.WM_MOUSEMOVE, 0, point)
+        time.sleep(.16)
+        post(wc.WM_LBUTTONDOWN, wc.MK_LBUTTON, point)
+        time.sleep(.09)
+        post(wc.WM_LBUTTONUP, 0, point)
+        return elapsed()
+
+    def observe():
+        time.sleep(.85)
+        image = frame()
+        captured = elapsed()
+        return image, recognize(image, profile), captured
+
+    def type_name():
+        time.sleep(.3)
+        for char in DRAFT_NAME:
+            post(wc.WM_CHAR, ord(char))
+
+    def retain(stage, image, outcome, clicked_ms, captured_ms):
+        check()
+        output = evidence / (stage + ".png")
+        image.save(output)
+        steps[stage] = {"file": output.name, "sha256": digest(output), "pixels": image.size,
+                        "rooms_ms": home_ms, "click_ms": clicked_ms, "captured_ms": captured_ms,
+                        "outcome": outcome}
+        if stage != panel:
+            steps[stage]["crop"] = "above-workspace"
+
+    clicked_ms = click(home, button(recognize(home, profile), home.size, panel))
+    image, words, captured = observe()
+    require(words, PANELS[panel])
+    retain(panel, image, "saved-device-required" if panel == "mailbox" else "host-unavailable",
+           clicked_ms, captured)
+    if panel == "group":
+        draft_walk(image, words, click, observe, type_name, retain)
     post(wc.WM_CLOSE, 0, 0)
-    return {"file": output.name, "sha256": digest(output), "pixels": image.size,
-            "rooms_ms": home_ms, "click_ms": clicked_ms, "captured_ms": captured_ms,
-            "outcome": "saved-device-required" if panel == "mailbox" else "host-unavailable"}
 
 
 class PngBuffer(io.BytesIO):
@@ -256,16 +341,23 @@ def worker(name, artifact, evidence, report):
                                      startupinfo=startup, stdin=subprocess.DEVNULL,
                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             try:
-                report["steps"][panel] = navigate(child, name, panel, profile, evidence)
+                navigate(child, name, panel, profile, evidence, report["steps"])
             except Blocked as exc:
-                report["steps"][panel] = {"blocked": str(exc)}
+                steps = report["steps"]
+                stage = panel
+                if panel == "group" and "group" in steps:
+                    stage = "group-named" if "group-draft" in steps else "group-draft"
+                steps.setdefault(stage, {"blocked": str(exc)})
+                if "file" in steps[stage]:
+                    raise
             finally:
                 try:
                     child.wait(timeout=3)
                 except subprocess.TimeoutExpired:
                     child.terminate()
                     child.wait(timeout=4)
-    return all("file" in step for step in report["steps"].values())
+    return all("file" in report["steps"].get(stage, {})
+               for stage in (*PANELS, "group-draft", "group-named"))
 
 
 def supervise(name, args):
@@ -298,7 +390,7 @@ def supervise(name, args):
                 except Exception:
                     win32process.TerminateProcess(proc, 1)
                     raise
-                if win32event.WaitForSingleObject(proc, 180_000) != win32event.WAIT_OBJECT_0:
+                if win32event.WaitForSingleObject(proc, 250_000) != win32event.WAIT_OBJECT_0:
                     raise Blocked("worker-timeout")
                 return win32process.GetExitCodeProcess(proc)
             finally:
@@ -342,7 +434,7 @@ def main():
     report = {"source_asserted": args.source, "artifact_sha256": args.sha256,
               "harness_sha256": digest(Path(__file__)), "steps": {},
               "started_utc": datetime.now(timezone.utc).isoformat(),
-              "scope": "PrintWindow / disposable GPUI / offline prerequisites only"}
+              "scope": "PrintWindow / disposable GPUI / offline prerequisites and local draft only"}
     try:
         ok = worker(name, args.artifact, evidence, report)
         report["status"] = "review-required" if ok else "incomplete"
