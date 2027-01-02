@@ -8,6 +8,8 @@ struct Companion {
     panel: Panel,
     instance: [u8; 16],
     focus: FocusHandle,
+    focus_on_open: bool,
+    list_scroll: ScrollHandle,
 }
 
 pub(super) fn open(
@@ -28,29 +30,31 @@ pub(super) fn open(
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         window_min_size: Some(size(px(270.), px(280.))),
+        // Wait for the first validated frame before activating the window.
+        focus: false,
         display_id,
         ..Default::default()
     };
     open_window(options, cx, move |window, cx| {
         window.set_window_title("iarsee · Read-only view");
         cx.new(|cx: &mut Context<Companion>| {
-            let focus = cx.focus_handle();
-            window.focus(&focus, cx);
-            if let Some(owner) = host.upgrade() {
+            if let (Some(owner), Some(token)) = (host.upgrade(), lifetime.upgrade()) {
                 cx.observe(&owner, |_, _, cx| cx.notify()).detach();
-            }
-            // Release also closes minimized windows and retires an old view
-            // when the same panel is opened again. Never acquire a new token.
-            if let Some(token) = lifetime.upgrade() {
+                // Release also closes minimized windows and retires a replaced view.
                 cx.observe_release_in(&token, window, |_, _, window, _| window.remove_window())
                     .detach();
+            } else {
+                // The room may have closed or revoked access while opening.
+                window.remove_window();
             }
             Companion {
                 host,
                 lifetime,
                 panel,
                 instance,
-                focus,
+                focus: cx.focus_handle(),
+                focus_on_open: true,
+                list_scroll: ScrollHandle::default(),
             }
         })
     })
@@ -66,6 +70,38 @@ fn matches_view(
     active: Option<[u8; 16]>,
 ) -> bool {
     visible && matches!(stage, Stage::Chat(_)) && original_lifetime && active == Some(instance)
+}
+
+fn scroll_target(
+    panel: Panel,
+    key: &str,
+    modifiers: &Modifiers,
+    current: Pixels,
+    end: Pixels,
+    height: Pixels,
+) -> Option<Pixels> {
+    if panel != Panel::List
+        || modifiers.platform
+        || modifiers.control
+        || modifiers.alt
+        || modifiers.shift
+        || end <= px(0.)
+    {
+        return None;
+    }
+    let line = px(32.);
+    let page = (height - line).max(line);
+    let next = match key {
+        "up" => current + line,
+        "down" => current - line,
+        "pageup" => current + page,
+        "pagedown" => current - page,
+        "home" => px(0.),
+        "end" => -end,
+        _ => return None,
+    }
+    .clamp(-end, px(0.));
+    (next != current).then_some(next)
 }
 
 impl Companion {
@@ -109,6 +145,7 @@ impl Companion {
                 let items = col()
                     .id("companion-items")
                     .overflow_y_scroll()
+                    .track_scroll(&self.list_scroll)
                     .flex_1()
                     .gap_2()
                     .when(list.iter().all(Option::is_none), |items| {
@@ -159,26 +196,79 @@ impl Render for Companion {
             window.remove_window();
             return div();
         };
+        if self.focus_on_open {
+            self.focus_on_open = false;
+            window.focus(&self.focus, cx);
+            window.activate_window();
+        }
         body.track_focus(&self.focus)
             .on_action(|_: &menu_actions::CloseWindow, window, _| window.remove_window())
             .on_action(|_: &menu_actions::Minimize, window, _| window.minimize_window())
             .on_action(|_: &menu_actions::ToggleFullscreen, window, _| window.toggle_fullscreen())
-            .capture_key_down(|event: &KeyDownEvent, window, cx| {
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 let key = &event.keystroke;
                 if key.key == "escape"
                     || (key.key == "w" && crate::platform::primary_modifier(&key.modifiers))
                 {
                     window.remove_window();
+                } else {
+                    let scroll = &this.list_scroll;
+                    let Some(y) = scroll_target(
+                        this.panel,
+                        &key.key,
+                        &key.modifiers,
+                        scroll.offset().y,
+                        scroll.max_offset().y,
+                        scroll.bounds().size.height,
+                    ) else {
+                        return;
+                    };
+                    scroll.set_offset(point(px(0.), y));
+                    cx.notify();
                 }
                 window.prevent_default();
                 cx.stop_propagation();
-            })
+            }))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{EndReason, Stage, matches_view};
+    use super::{EndReason, Modifiers, Panel, Stage, matches_view, px, scroll_target};
+
+    #[test]
+    fn checklist_scroll_keys_clamp_and_leave_unhandled_keys_alone() {
+        let plain = Modifiers::default();
+        let target = |key, modifiers| {
+            scroll_target(Panel::List, key, modifiers, px(-100.), px(300.), px(160.))
+        };
+        for (key, expected) in [
+            ("up", -68.),
+            ("down", -132.),
+            ("pageup", 0.),
+            ("pagedown", -228.),
+            ("home", 0.),
+            ("end", -300.),
+        ] {
+            assert_eq!(target(key, &plain), Some(px(expected)));
+        }
+        assert_eq!(target("tab", &plain), None);
+        let modified = Modifiers {
+            control: true,
+            ..Default::default()
+        };
+        assert_eq!(target("down", &modified), None);
+        for (panel, key, end) in [
+            (Panel::Board, "down", 300.),
+            (Panel::List, "up", 300.),
+            (Panel::List, "end", 0.),
+        ] {
+            assert_eq!(
+                scroll_target(panel, key, &plain, px(0.), px(end), px(160.)),
+                None
+            );
+        }
+    }
 
     #[test]
     fn a_companion_cannot_follow_a_replaced_or_revoked_instance() {
