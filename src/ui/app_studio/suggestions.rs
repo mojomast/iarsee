@@ -3,6 +3,9 @@ use super::*;
 use provider::{Context as Selection, Endpoint};
 use tokio::task::AbortHandle;
 
+#[cfg(test)]
+mod tests;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Kind {
     Models,
@@ -142,6 +145,11 @@ impl Iarsee {
     ) -> Result<&'static str, String> {
         let studio = &mut self.app_studio;
         if action == Action::Open {
+            if studio.credentials.busy() {
+                return Err(
+                    "Wait for the provider key change to finish before reviewing a request.".into(),
+                );
+            }
             let original = studio
                 .draft()
                 .ok_or("Open an editable remix first.")?

@@ -53,6 +53,10 @@ pub(in crate::ui) struct Settings {
 }
 
 impl Settings {
+    pub(super) fn busy(&self) -> bool {
+        self.job.is_some()
+    }
+
     pub(in crate::ui) fn clear(&mut self) {
         self.step = Step::Closed;
     }
