@@ -135,6 +135,7 @@ desktop plugins. The shared examples need no plugin manifest or desktop grant.
 ```text
 cargo run --offline --locked -j1 --example shared_poll
 cargo run --offline --locked -j1 --example shared_sequencer
+cargo run --offline --locked -j1 --example shared_dashboard
 cargo test --offline --locked -j1 --all-targets
 ```
 
@@ -150,6 +151,25 @@ In the [silent sequencer](examples/shared_sequencer.rs), two writers edit
 an 8 × 16 boolean grid. A read-only participant reconnects and recovers
 from a checkpoint. `sequencer::SetCell { row, step, active }` assigns one
 cell. The grid has no timing, audio or playback.
+
+### Shared dashboard
+
+The [standalone dashboard](examples/shared_dashboard.rs) implements `SharedApp`
+in one file. Alice and Bob propose edits at revision 0. A read-only viewer
+disconnects after revision 1, sees revision 5 out of order and replays 2–5.
+Retrying the final increment after replay leaves Alice at **2, Ready** and Bob at
+**1, Testing**. The example checks all three replicas against the committed
+state and asserts that a reader cannot write, Bob cannot submit Alice's
+effect, and a different instance cannot authorize it.
+
+Each authenticated writer can edit only their own row. All readers can see
+every row. The first edit reserves one of 32 rows for the life of the instance.
+`Increment` adds one to a counter starting at zero; increments beyond 255
+and new rows beyond 32 return `Error::Capacity`. `SetNote` replaces the note
+without changing the count. An empty note clears the text. Notes allow up to
+64 UTF-8 bytes and reject controls, line and paragraph separators, and bidi
+formatting characters. Run `cargo test --offline --locked -j1 --example shared_dashboard`
+inside `sdk` to check replay, authorization and the bounds.
 
 ### Pixel Board and Checklist adapters
 
