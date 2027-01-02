@@ -86,10 +86,7 @@ fn encode(layout: Option<PersonalLayout>) -> Result<Zeroizing<Vec<u8>>, String> 
 
 // Reject even a hot journal before SQLite has an opportunity to recover it.
 fn checked_len(directory: &Path) -> Result<Option<u64>, String> {
-    if has_sidecars(directory, FILE)?
-        || file_len(&directory.join(PENDING))?.is_some()
-        || has_sidecars(directory, PENDING)?
-    {
+    if has_sidecars(directory, FILE)? || has_sidecars(directory, PENDING)? {
         return Err(INVALID.into());
     }
     file_len(&directory.join(FILE))
@@ -108,9 +105,13 @@ fn operate(
         Ok(_) | Err(IdentityError::Invalid) => return Err(INVALID.into()),
         Err(_) => return Err(UNAVAILABLE.into()),
     };
-    let (existing, revision, current) = match (checked_len(directory)?, key) {
-        (None, None) => (None, 0, None),
-        (Some(1..), Some(entry)) => {
+    let staging = directory.join(PENDING);
+    let reserved = file_len(&staging)?;
+    let (existing, revision, current) = match (checked_len(directory)?, key, reserved) {
+        // A denied first vault write can leave only an empty reservation.
+        // A read never alters it. Retry still requires an explicit first save.
+        (None, None, None | Some(0)) => (None, 0, None),
+        (Some(1..), Some(entry), None) => {
             let store = open_published(&path, &entry).map_err(|_| INVALID)?;
             // An initialized but never committed file is an interrupted setup.
             let (revision, bytes) = store.read().map_err(|_| INVALID)?.ok_or(INVALID)?;
@@ -132,10 +133,11 @@ fn operate(
     let mut store = match existing {
         Some(store) => store,
         None => {
-            // Only a clean slot at reviewed revision zero reaches this point.
-            // A partial first save leaves evidence; never reuse an orphaned key or file.
-            let staging = directory.join(PENDING);
             let entry = tagged_entry(TAG)?;
+            if reserved.is_some() {
+                // Reserve a fresh inode rather than opening a preexisting file for writing.
+                fs::remove_file(&staging).map_err(|_| UNCERTAIN)?;
+            }
             File::create_new(&staging)
                 .and_then(|file| file.sync_all())
                 .map_err(|_| UNCERTAIN)?;
@@ -152,7 +154,6 @@ fn operate(
         })?;
     drop(store);
     if revision == 0 {
-        let staging = directory.join(PENDING);
         if file_len(&path)?.is_some()
             || has_sidecars(directory, FILE)?
             || has_sidecars(directory, PENDING)?
@@ -287,16 +288,47 @@ mod tests {
     }
 
     #[test]
+    fn denied_first_key_write_allows_explicit_retry_only_on_empty_reservation() {
+        struct Deny;
+        impl Vault for Deny {
+            fn load(&self, _: &Profile) -> Result<Entry, IdentityError> {
+                Err(IdentityError::Missing)
+            }
+            fn save_new(&self, _: &Profile, _: &Entry) -> Result<(), IdentityError> {
+                Err(IdentityError::Vault)
+            }
+            fn forget(&self, _: &Profile) -> Result<(), IdentityError> {
+                panic!("must never delete a layout key")
+            }
+        }
+        let dir = TestDirectory::new();
+        let p = profile(&dir.profile().directory).unwrap();
+        let layout = Some(PersonalLayout::default());
+        assert_eq!(operate(&Deny, &p, Save(0, layout)).unwrap_err(), UNCERTAIN);
+        let staging = p.directory.join(PENDING);
+        let vault = FakeVault::default();
+        assert_eq!(operate(&vault, &p, Load).unwrap(), (0, None));
+        assert_eq!(operate(&vault, &p, Save(1, layout)).unwrap_err(), CHANGED);
+        assert_eq!(file_len(&staging).unwrap(), Some(0));
+        assert_eq!(operate(&vault, &p, Save(0, layout)).unwrap(), (1, layout));
+        assert_eq!(operate(&vault, &p, Load).unwrap(), (1, layout));
+        assert!(!staging.exists());
+    }
+
+    #[test]
     fn interrupted_publication_never_promotes_or_discards_an_unreviewed_layout() {
         let dir = TestDirectory::new();
         let p = profile(&dir.profile().directory).unwrap();
         let vault = FakeVault::default();
         let staging = p.directory.join(PENDING);
-        File::create_new(&staging).unwrap();
+        fs::write(&staging, b"unrecognized").unwrap();
         blocked(&vault, &p);
         assert!(matches!(vault.load(&p), Err(IdentityError::Missing)));
+        assert_eq!(fs::read(&staging).unwrap(), b"unrecognized");
+        fs::write(&staging, []).unwrap();
         let key = tagged_entry(TAG).unwrap();
         vault.save_new(&p, &key).unwrap();
+        blocked(&vault, &p);
         let record = encode(Some(PersonalLayout::default())).unwrap();
         open_with_key(&staging, &key)
             .unwrap()

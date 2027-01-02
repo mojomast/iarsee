@@ -6,6 +6,7 @@ use iarsee_workspaces::{PersonalLayout, WindowRect};
 pub(in crate::ui) enum Op {
     Open,
     Use,
+    Reset,
     Select(BundledTemplate),
     Save,
     Clear,
@@ -29,6 +30,15 @@ pub(super) struct Review {
 }
 
 impl Review {
+    fn proposed(saved: Option<PersonalLayout>, current: PersonalLayout) -> PersonalLayout {
+        let Some(saved) = saved else { return current };
+        PersonalLayout {
+            preset: saved.preset,
+            board: current.board.or(saved.board),
+            checklist: current.checklist.or(saved.checklist),
+        }
+    }
+
     pub(super) fn back(&self) -> Op {
         match self.step {
             Step::Review => Op::Open,
@@ -60,6 +70,7 @@ impl Review {
                 if self.saved.is_some() {
                     actions.push(Layout(Op::Clear));
                 }
+                actions.push(Layout(Op::Reset));
                 actions.push(Cancel);
                 actions
             }
@@ -120,18 +131,18 @@ impl Rooms {
         let (Some(owner), Some((revision, saved))) = (owner, result) else {
             return false;
         };
-        match self.apps.placements.snapshot(self.starting_view()) {
-            Ok(candidate) => {
-                self.layout_review = Some(Review {
-                    owner,
-                    revision,
-                    saved,
-                    candidate,
-                    step: Step::Review,
-                });
-            }
-            Err(error) => self.status = Some(error.into()),
-        }
+        let preset = self.starting_view();
+        let current = self.apps.placements.snapshot(preset).unwrap_or_else(|_| {
+            self.status = Some("Current window positions are outside the supported range. Review saved or default positions instead.".into());
+            PersonalLayout { preset, ..Default::default() }
+        });
+        self.layout_review = Some(Review {
+            owner,
+            revision,
+            saved,
+            candidate: Review::proposed(saved, current),
+            step: Step::Review,
+        });
         true
     }
 
@@ -172,6 +183,12 @@ impl Rooms {
         }
         match op {
             Op::Select(preset) => review.candidate.preset = preset,
+            Op::Reset => {
+                self.apps.placements = companion::Placements::default();
+                self.preferred_view = None;
+                self.layout_review = None;
+                self.status = Some("Classic and default window positions restored for this launch. Saved settings are unchanged.".into());
+            }
             Op::Use => {
                 let saved = review.saved.ok_or("No saved layout.")?;
                 self.apps.placements.apply(saved)?;
@@ -225,13 +242,14 @@ impl Iarsee {
         match review.step {
             Step::Review => panel
                 .when(review.saved.is_some(), |p| p.child(button("Use saved layout this launch", Op::Use, true)))
-                .child(tag("LAST NORMAL WINDOW POSITIONS", t.secondary))
-                .child(self.panel_note("Choose a starting view for new rooms. Reconnect always starts in Classic."))
+                .child(tag("STARTING VIEW FOR NEW ROOMS", t.secondary))
+                .child(self.panel_note("Use the last normal positions, keeping saved positions for unopened windows. Reconnect starts in Classic."))
                 .child(row().flex_wrap().gap_1().children(PRESETS.map(|p| button(p.name(), Op::Select(p), review.candidate.preset == p))))
                 .child(self.panel_note(describe(review.candidate)))
                 .child(row().flex_wrap().gap_2()
                     .child(button("Review save…", Op::Save, false))
-                    .when(review.saved.is_some(), |p| p.child(button("Clear saved layout…", Op::Clear, false)))),
+                    .when(review.saved.is_some(), |p| p.child(button("Clear saved layout…", Op::Clear, false)))
+                    .child(button("Reset this launch only", Op::Reset, false))),
             Step::Saving => panel
                 .child(tag("NEW ENCRYPTED COPY", t.secondary))
                 .child(self.panel_note(describe(review.candidate)))
@@ -246,7 +264,34 @@ impl Iarsee {
 
 #[cfg(test)]
 mod tests {
-    use super::{Action, BundledTemplate, Op, PRESETS, PersonalLayout, Review, Step};
+    use super::{Action, BundledTemplate, Op, PRESETS, PersonalLayout, Review, Step, WindowRect};
+
+    #[test]
+    fn editing_after_restart_keeps_unopened_window_positions() {
+        let rect = WindowRect {
+            x: -420,
+            y: 40,
+            width: 360,
+            height: 410,
+        };
+        let saved = PersonalLayout {
+            preset: BundledTemplate::CreativeStudio,
+            board: Some(rect),
+            checklist: Some(rect),
+        };
+        let mut current = PersonalLayout::default();
+        assert_eq!(Review::proposed(Some(saved), current), saved);
+        current.board = Some(WindowRect { x: 400, ..rect });
+        let proposed = Review::proposed(Some(saved), current);
+        assert_eq!(
+            proposed,
+            PersonalLayout {
+                board: current.board,
+                ..saved
+            }
+        );
+        assert_eq!(Review::proposed(None, current), current);
+    }
 
     #[test]
     fn layout_review_only_exposes_the_current_step_and_returns_to_its_opener() {
@@ -260,7 +305,12 @@ mod tests {
         };
         let mut expected = vec![Layout(Op::Use)];
         expected.extend(PRESETS.map(|p| Layout(Op::Select(p))));
-        expected.extend([Layout(Op::Save), Layout(Op::Clear), Cancel]);
+        expected.extend([
+            Layout(Op::Save),
+            Layout(Op::Clear),
+            Layout(Op::Reset),
+            Cancel,
+        ]);
         assert!(review.actions() == expected);
         for (step, confirm) in [
             (Step::Saving, Op::ConfirmSave),

@@ -444,7 +444,9 @@ impl Iarsee {
             return;
         }
         let target = match (action, &self.rooms.stage) {
-            (Action::Cancel | Action::Layout(personal::Op::Use), _) if before.opener.is_some() => {
+            (Action::Cancel | Action::Layout(personal::Op::Use | personal::Op::Reset), _)
+                if before.opener.is_some() =>
+            {
                 before.back_target(&order)
             }
             (Action::Create | Action::HostAgain, Stage::Create)

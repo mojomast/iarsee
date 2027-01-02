@@ -173,8 +173,8 @@ You can do this offline. If you are in a live room, finish it first. Leaving
 discards live chat and the current draft.
 
 1. Choose the starting view for new rooms. Review the last normal positions
-   and sizes of the Pixel Board and Checklist windows. An unopened window
-   uses its default position.
+   and sizes of the Pixel Board and Checklist windows. For an unopened window,
+   the proposal keeps its saved position if available.
 2. Choose **Review save…** and then **Confirm save**. This replaces the
    profile's encrypted layout after checking the revision you reviewed.
 3. Choose **Use saved layout this launch** to apply it. After restarting,
@@ -186,6 +186,10 @@ discards live chat and the current draft.
    vault key and current launch settings remain. Backups may retain older
    settings. Stopping a write can leave its outcome uncertain; open
    **Personal layout** again to check it.
+
+**Reset this launch only** restores Classic and default window positions
+without changing the saved layout. Check which displays are connected before
+opening a window that could show shared content.
 
 The layout contains one preset and up to two rectangles. It excludes room
 history, participant information, app data and permissions. It is separate
