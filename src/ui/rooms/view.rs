@@ -51,15 +51,6 @@ impl Iarsee {
             };
             return panel
                 .child(tag("CURRENT CHAT · READ ONLY", t.accent))
-                .child(note(
-                    "← Newer · → Older · Page Up and Page Down scroll within a page.",
-                ))
-                .when(rooms.unread, |panel| {
-                    panel.child(
-                        note("New messages arrived. Go back to chat and choose Show unread.")
-                            .text_color(rgb(t.warning)),
-                    )
-                })
                 .when(
                     matches!(rooms.apps.sharing(), Sharing::Active | Sharing::Pending),
                     |panel| {
@@ -69,12 +60,17 @@ impl Iarsee {
                         )
                     },
                 )
-                .child(self.chat_copy(&review.lines, review.page, kind, cx));
+                .child(self.chat_copy(&review.lines, review.page, kind, cx))
+                .when(rooms.unread, |panel| {
+                    panel.child(
+                        note("New messages arrived. Go back to chat and choose Show unread.")
+                            .text_color(rgb(t.warning)),
+                    )
+                });
         }
         if let Some((previous, page)) = rooms.previous_view() {
             return panel
                 .child(tag("PREVIOUS CHAT · READ ONLY", t.accent))
-                .when(rooms.unread, |panel| panel.child(tag("UNREAD IN CURRENT CHAT", t.warning)))
                 .when(matches!(rooms.apps.sharing(), Sharing::Active | Sharing::Pending), |panel| {
                     panel.child(note("App sharing in the current chat is still active or awaiting approval.").text_color(rgb(t.warning)))
                 })
@@ -90,7 +86,8 @@ impl Iarsee {
                             .child(Label::new(previous.draft.to_string()).selectable(true)),
                     )
                 })
-                .child(self.chat_copy(&previous.lines, page, ChatCopy::Previous, cx));
+                .child(self.chat_copy(&previous.lines, page, ChatCopy::Previous, cx))
+                .when(rooms.unread, |panel| panel.child(tag("UNREAD IN CURRENT CHAT", t.warning)));
         }
         match &rooms.stage {
             Stage::Home if rooms.identity.recovery.is_some() && rooms.identity.busy().is_none() => {
@@ -349,6 +346,7 @@ impl Iarsee {
         };
         col().flex_none().gap_2()
             .child(self.panel_note(format!("{title} · {} messages · Newest first · Page {} of {pages}", lines.len(), page + 1)))
+            .child(self.panel_note("← Newer · → Older · Page Up and Page Down scroll within a page."))
             .child(self.panel_note(if matches!(kind, ChatCopy::Live) {
                 "Chat continues. Go back to see new messages and receipts. Copying text may leave it in clipboard history."
             } else {

@@ -25,25 +25,70 @@ pub(super) enum Target {
     Button(Action),
 }
 
-fn chat_pages(len: usize, page: usize) -> Vec<Target> {
-    let mut buttons = Vec::new();
-    if page > 0 {
-        buttons.push(Target::Button(Action::ChatPage(page - 1)));
-    }
-    if page + 1 < len.div_ceil(CHAT_PAGE) {
-        buttons.push(Target::Button(Action::ChatPage(page + 1)));
-    }
-    buttons
+// Different transcripts can have identical buttons. Capture the opener before
+// Cancel closes the view, without adding it to the Tab order.
+pub(super) struct FocusOrder {
+    targets: Vec<Target>,
+    opener: Option<Target>,
 }
 
-impl ChatReview {
+impl FocusOrder {
+    pub(super) fn contains(&self, target: &Target) -> bool {
+        self.targets.contains(target)
+    }
+
+    fn back_target(&self, after: &Self) -> Option<Target> {
+        self.opener.filter(|target| after.contains(target))
+    }
+}
+
+struct Transcript {
+    opener: Action,
+    len: usize,
+    page: usize,
+}
+
+impl Transcript {
+    fn visible(
+        current: Option<&ChatReview>,
+        previous: Option<(&PreviousChat, usize)>,
+        saved: Option<&Recovery>,
+    ) -> Option<Self> {
+        let (opener, len, page) = match (current, previous, saved) {
+            (Some(review), _, _) => (Action::ReviewChat, review.lines.len(), review.page),
+            (_, Some((chat, page)), _) => (Action::PreviousChat, chat.lines.len(), page),
+            (_, _, Some(Recovery::Visible(_, Content::Chat(lines), page))) => {
+                (Action::Recover(Slot::Chat), lines.len(), *page)
+            }
+            _ => return None,
+        };
+        Some(Self { opener, len, page })
+    }
+
     fn arrow(&self, key: &str) -> Option<Action> {
         match key {
             "left" if self.page > 0 => Some(Action::ChatPage(self.page - 1)),
-            "right" if self.page + 1 < self.lines.len().div_ceil(CHAT_PAGE) => {
+            "right" if self.page + 1 < self.len.div_ceil(CHAT_PAGE) => {
                 Some(Action::ChatPage(self.page + 1))
             }
             _ => None,
+        }
+    }
+
+    fn focus_order(&self) -> FocusOrder {
+        let mut targets = Vec::new();
+        for key in ["left", "right"] {
+            if let Some(action) = self.arrow(key) {
+                targets.push(Target::Button(action));
+            }
+        }
+        if self.opener == Action::Recover(Slot::Chat) {
+            targets.push(Target::Button(Action::DeleteCopy));
+        }
+        targets.push(Target::Button(Action::Cancel));
+        FocusOrder {
+            targets,
+            opener: Some(Target::Button(self.opener)),
         }
     }
 }
@@ -125,7 +170,22 @@ impl Rooms {
         }
     }
 
-    pub(super) fn focus_order(&self) -> Vec<Target> {
+    fn transcript(&self) -> Option<Transcript> {
+        if self.outbox.is_some() {
+            return None;
+        }
+        let saved = self.identity.recovery.as_ref().filter(|_| {
+            matches!(self.stage, Stage::Home)
+                && self.identity.busy().is_none()
+                && self.identity.background_notice().is_none()
+        });
+        Transcript::visible(self.chat_review.as_ref(), self.previous_view(), saved)
+    }
+
+    pub(super) fn focus_order(&self) -> FocusOrder {
+        if let Some(transcript) = self.transcript() {
+            return transcript.focus_order();
+        }
         let mut order = self.base_focus_order();
         let review = &self.identity.offline_review;
         let control = match &self.outbox {
@@ -140,7 +200,10 @@ impl Rooms {
         if let Some(op) = control {
             order.push(Target::Button(Action::Outbox(op)));
         }
-        order
+        FocusOrder {
+            targets: order,
+            opener: None,
+        }
     }
 
     fn base_focus_order(&self) -> Vec<Target> {
@@ -149,19 +212,6 @@ impl Rooms {
         if let Some(screen) = &self.outbox {
             return screen.order();
         }
-        if let Some((len, page)) = self
-            .chat_review
-            .as_ref()
-            .map(|review| (review.lines.len(), review.page))
-            .or_else(|| {
-                self.previous_view()
-                    .map(|(previous, page)| (previous.lines.len(), page))
-            })
-        {
-            let mut order = chat_pages(len, page);
-            order.push(Button(Cancel));
-            return order;
-        }
         match self.stage {
             Stage::Home if self.identity.busy().is_some() => vec![Button(Cancel)],
             Stage::Home if self.identity.background_notice().is_some() => {
@@ -169,14 +219,7 @@ impl Rooms {
             }
             Stage::Home => match &self.identity.recovery {
                 Some(Recovery::Review(..)) => vec![Button(RevealCopy), Button(Cancel)],
-                Some(Recovery::Visible(_, content, page)) => {
-                    let mut order = match content {
-                        Content::Draft(_) => Vec::new(),
-                        Content::Chat(lines) => chat_pages(lines.len(), *page),
-                    };
-                    order.extend([Button(DeleteCopy), Button(Cancel)]);
-                    order
-                }
+                Some(Recovery::Visible(..)) => vec![Button(DeleteCopy), Button(Cancel)],
                 Some(Recovery::ConfirmDelete(..)) => {
                     vec![Button(Cancel), Button(ConfirmDeleteCopy)]
                 }
@@ -300,7 +343,7 @@ impl Iarsee {
     }
 
     fn room_tab(&mut self, reverse: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let order = self.rooms.focus_order();
+        let order = self.rooms.focus_order().targets;
         if order.is_empty() {
             return;
         }
@@ -379,15 +422,16 @@ impl Iarsee {
     pub(super) fn update_room_focus(
         &mut self,
         action: Action,
-        before: &[Target],
+        before: &FocusOrder,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let order = self.rooms.focus_order();
-        if before == order.as_slice() {
+        if before.targets == order.targets {
             return;
         }
         let target = match (action, &self.rooms.stage) {
+            (Action::Cancel, _) if before.opener.is_some() => before.back_target(&order),
             (Action::Create | Action::HostAgain, Stage::Create)
             | (Action::Join | Action::JoinAgain, Stage::Join) => Some(Target::Input(Field::Name)),
             (Action::Edit, Stage::Create) => Some(Target::Input(Field::Card)),
@@ -426,8 +470,8 @@ impl Iarsee {
             }
             name if !key.modifiers.shift => {
                 if self.menu.is_none()
-                    && let Some(review) = &self.rooms.chat_review
-                    && let Some(action) = review.arrow(name)
+                    && let Some(transcript) = self.rooms.transcript()
+                    && let Some(action) = transcript.arrow(name)
                 {
                     self.room_action(action, window, cx);
                     return true;
@@ -483,27 +527,104 @@ impl Iarsee {
 
 #[cfg(test)]
 mod tests {
-    use super::{Action, CHAT_PAGE, ChatReview, LineSource, RoomLine, Target, chat_pages};
+    use super::{
+        Action, Binding, CHAT_PAGE, ChatReview, Content, FocusOrder, LineSource, PreviousChat,
+        Recovery, RoomLine, Slot, Target::Button, Transcript, Zeroizing,
+    };
 
     #[test]
-    fn review_arrows_and_tab_buttons_agree_at_both_ends_and_in_the_middle() {
-        let lines = (0..2 * CHAT_PAGE + 1)
+    fn all_transcripts_page_without_changing_tab_order_or_stealing_scroll_keys() {
+        let mut lines = (0..2 * CHAT_PAGE + 1)
             .map(|i| RoomLine {
                 source: LineSource::Peer,
                 text: i.to_string(),
             })
             .collect();
         let mut review = ChatReview::open(&lines, &mut false).unwrap();
+        let previous = PreviousChat::capture(&mut lines, "", false).unwrap();
+        let binding = Binding {
+            room: [1; 32],
+            local_pin: [2; 32],
+            peer_pin: [3; 32],
+        };
         for page in [0, 1, 2, 1, 0] {
             review.navigate(Action::ChatPage(page));
-            let actions = [review.arrow("left"), review.arrow("right")]
-                .into_iter()
-                .flatten()
-                .map(Target::Button)
-                .collect::<Vec<_>>();
-            assert!(actions == chat_pages(review.lines.len(), page));
-            assert_eq!(actions.len(), if page == 1 { 2 } else { 1 });
-            assert!(review.arrow("pagedown").is_none());
+            let saved = Recovery::Visible(binding, Content::Chat(review.lines.clone()), page);
+            let newer = page.checked_sub(1).map(Action::ChatPage);
+            let older = (page < 2).then_some(Action::ChatPage(page + 1));
+            for (view, opener) in [
+                (
+                    Transcript::visible(Some(&review), None, None),
+                    Action::ReviewChat,
+                ),
+                (
+                    Transcript::visible(None, Some((&previous, page)), None),
+                    Action::PreviousChat,
+                ),
+                (
+                    Transcript::visible(None, None, Some(&saved)),
+                    Action::Recover(Slot::Chat),
+                ),
+            ] {
+                let view = view.unwrap();
+                assert!(view.arrow("left") == newer);
+                assert!(view.arrow("right") == older);
+                assert!(view.arrow("pageup").is_none());
+                assert!(view.arrow("pagedown").is_none());
+                let mut expected = Vec::new();
+                expected.extend(newer.map(Button));
+                expected.extend(older.map(Button));
+                if opener == Action::Recover(Slot::Chat) {
+                    expected.push(Button(Action::DeleteCopy));
+                }
+                expected.push(Button(Action::Cancel));
+                let order = view.focus_order();
+                assert!(order.targets == expected);
+                assert!(order.opener == Some(Button(opener)));
+            }
+        }
+        let draft = Recovery::Visible(binding, Content::Draft(Zeroizing::new(String::new())), 0);
+        assert!(Transcript::visible(None, None, Some(&draft)).is_none());
+        let confirm = Recovery::ConfirmDelete(binding, Content::Chat(review.lines));
+        assert!(Transcript::visible(None, None, Some(&confirm)).is_none());
+    }
+
+    #[test]
+    fn back_restores_only_the_original_button_even_on_single_page_reviews() {
+        let room = FocusOrder {
+            targets: vec![
+                Button(Action::PreviousChat),
+                Button(Action::ReviewChat),
+                Button(Action::Leave),
+            ],
+            opener: None,
+        };
+        let home = FocusOrder {
+            targets: vec![
+                Button(Action::Recover(Slot::Draft)),
+                Button(Action::Recover(Slot::Chat)),
+            ],
+            opener: None,
+        };
+        for (opener, after, other) in [
+            (Action::ReviewChat, &room, &home),
+            (Action::PreviousChat, &room, &home),
+            (Action::Recover(Slot::Chat), &home, &room),
+        ] {
+            let before = Transcript {
+                opener,
+                len: CHAT_PAGE,
+                page: 0,
+            }
+            .focus_order();
+            assert!(
+                !before
+                    .targets
+                    .iter()
+                    .any(|t| matches!(t, Button(Action::ChatPage(_))))
+            );
+            assert!(before.back_target(after) == Some(Button(opener)));
+            assert!(before.back_target(other).is_none());
         }
     }
 }
