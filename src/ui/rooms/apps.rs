@@ -311,24 +311,18 @@ impl Apps {
 
 impl Iarsee {
     pub(super) fn room_tabs(&self, cx: &Context<Self>) -> Div {
-        row().flex_wrap().gap_2().children(
-            [
-                (
-                    if self.rooms.unread {
-                        "Chat · Unread"
-                    } else {
-                        "Chat"
-                    },
-                    None,
-                ),
-                ("Pixel board", Some(Panel::Board)),
-                ("Checklist", Some(Panel::List)),
-            ]
-            .into_iter()
-            .map(|(label, tab)| {
+        row()
+            .flex_wrap()
+            .gap_2()
+            .children(self.rooms.custom.tabs().into_iter().map(|tab| {
+                let label = match tab {
+                    None if self.rooms.unread => "Chat · Unread",
+                    None => "Chat",
+                    Some(Panel::Board) => "Pixel board",
+                    Some(Panel::List) => "Checklist",
+                };
                 self.room_button(label, Action::Tab(tab), self.rooms.apps.tab == tab, cx)
-            }),
-        )
+            }))
     }
 
     pub(super) fn room_app(&self, panel: Panel, cx: &Context<Self>) -> Div {
