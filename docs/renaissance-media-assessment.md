@@ -1,4 +1,100 @@
-# C21 — One-to-one voice integration assessment
+# C34 — Synthetic voice over pinned loopback TLS
+
+**Decision, 2027-01-02, base `352a667`.** Exercise the actual Opus encode,
+transport and decode path on synthetic input. Keep the C21 deployment
+assessment below as a separate decision. No device access or discovery is
+needed for this trial.
+
+* Use [`opus-rs` 0.1.42](https://docs.rs/crate/opus-rs/0.1.42) with the
+  default `std` and `heap` features. Its [manifest](https://docs.rs/crate/opus-rs/0.1.42/source/Cargo.toml)
+  declares BSD-3-Clause. The pure Rust port avoids per-platform native Opus
+  builds. It is younger than the [reference codec](https://opus-codec.org/);
+  its release history records interoperability differences, stack pressure
+  and fixes for malformed input. Keep codec work on a separate worker.
+  Cross-decode against libopus 1.6.1, run conformance vectors, review notices,
+  fuzz packet handling and measure stack use before expanding scope.
+  [`opus` 0.4.0](https://docs.rs/crate/opus/0.4.0) remains the reference
+  binding alternative where CMake and a C compiler are available.
+* Bind purpose locally with a private, typed `voice::Invitation` issued by
+  the live offering endpoint. The guest checks that the offer is current,
+  both device pins match and the address is 127.0.0.1. The existing direct
+  transport authenticates the exact unmodified invitation through its
+  [ALPN](https://www.rfc-editor.org/rfc/rfc7301) check and mutual TLS pins.
+  ALPN here identifies the invitation; the voice purpose and payload map
+  depend on the same-process capability. There is no portable invitation
+  text or registered Opus ALPN identifier. A cross-process design needs
+  authenticated signaling for purpose and media parameters.
+* Use [WebRTC.rs `rtp` 0.17.5](https://docs.rs/crate/rtp/0.17.5) (2026-12-25,
+  MIT OR Apache-2.0) for [RTP v2](https://www.rfc-editor.org/rfc/rfc3550#section-5.1)
+  serialization and parsing. The fixed out-of-band assignment is
+  `a=rtpmap:111 opus/48000/2`, `a=ptime:20`. PT 111 is dynamic. The
+  [RFC 7587](https://www.rfc-editor.org/rfc/rfc7587#section-7) mapping uses
+  two channels even for mono. Each 320-sample 16 kHz source frame advances
+  the 48 kHz clock by 960, including skipped periods. Only sent packets
+  consume sequence numbers. Randomize SSRC, initial timestamp and sequence,
+  handle wrap, and mark the first packet of each
+  [talkspurt](https://www.rfc-editor.org/rfc/rfc3551#section-4.1).
+* [RFC 4571 §2](https://www.rfc-editor.org/rfc/rfc4571#section-2) adds
+  a two-octet big-endian length before each RTP packet on the TLS stream.
+  Idle sends nothing. Ignore incoming null packets. Orderly termination
+  uses [TLS close_notify](https://www.rfc-editor.org/rfc/rfc8446#section-6.1);
+  EOF inside a frame fails. The test implements the RTP data path only.
+  It omits RTCP, SDP exchange, SRTP and clock synchronization. TCP can stall
+  subsequent packets behind a delayed segment.
+* For networked calls, [WebRTC](https://www.w3.org/TR/webrtc/) supports
+  media negotiation and real-time transport. [ICE](https://www.rfc-editor.org/rfc/rfc8445)
+  checks candidate paths; authenticated signaling and relay provisioning
+  remain separate obligations. Follow [RFC 8827](https://www.rfc-editor.org/rfc/rfc8827)
+  for consent and DTLS-SRTP. This test requires neither candidates nor relays.
+* For later devices, [CPAL](https://docs.rs/cpal/0.18.2/cpal/) exposes
+  host/device/stream selection. Recheck consent and invalidate routes on
+  replacement; browser equivalents are documented in [Media Capture and
+  Streams](https://www.w3.org/TR/mediacapture-streams/). For independent
+  clocks evaluate [Rubato asynchronous resampling](https://docs.rs/rubato/5.2.0/rubato/)
+  with preallocated buffers and bounded drift correction. The [WebRTC
+  Audio Processing Module](https://webrtc.googlesource.com/src/+/refs/heads/main/modules/audio_processing/g3doc/audio_processing_module.md)
+  offers echo cancellation, noise suppression and gain control. Echo
+  cancellation requires a synchronized playback reference. Qualify delay,
+  double-talk and noise distortion separately. None of these adapters run here.
+
+### Native test controls
+
+Register `pub mod voice;` and these native dependencies:
+
+```toml
+opus-rs = "=0.1.42"
+rtp = "=0.17.5"
+webrtc-util = { version = "=0.17.5", default-features = false, features = ["marshal"] }
+getrandom = "=0.3.4"
+```
+
+[`webrtc-util`](https://docs.rs/webrtc-util/0.17.5/webrtc_util/marshal/)
+supplies the packet traits. [`getrandom`](https://docs.rs/getrandom/0.3.4/getrandom/fn.fill.html)
+initializes the RTP counters and source identifier.
+
+Create two `voice::Endpoint::new()` values only after explicit local test
+selection. Exchange their `card()` strings privately. Call `host(&guest_card)`
+and poll `snapshot().invitation` (`Option<voice::Invitation>`). Pass it
+directly between the two local controls. After local acceptance, call
+`answer(&invitation, &host_card)` on the guest. Both start muted. Forward
+`set_focused`, `set_muted`, `set_deafened` and `push_to_talk` transitions,
+including key-up. `hold` and `resume` are local. Display `phase`, `sent`,
+`played`, `peak`, `transmitting` and `error` from the snapshot. `hang_up`
+or drop ends the session. Discard ended endpoints and their invitations.
+
+Each endpoint reserves an 8 MiB worker stack. Setup expires in 60 seconds.
+The media budget is 3,000 source periods (60 seconds nominal), at most
+3,000 inbound frames including nulls and a 90-second overall deadline.
+Each write and partial frame has a two-second deadline. The receiver
+accepts one SSRC, contiguous sequence numbers and 20 ms timestamp multiples
+with marked gaps. It limits RTP to a fixed 12-byte header and a single
+2–256 byte mono [Opus frame](https://www.rfc-editor.org/rfc/rfc6716#section-3.1).
+The measuring sink discards PCM after each frame. An in-flight write can
+finish after mute. Timing and sizes can reveal activity. Run native voice
+unit tests, the `voice_call` integration test and the invitation compile-fail
+doctest with dependencies available offline. Scope is software loopback only.
+
+## C21 — One-to-one voice integration assessment
 
 **Reviewed 2027-01-01 against `da36c80`.** All links below are public upstream
 documentation consulted on that date. Release dates indicate recent maintenance;

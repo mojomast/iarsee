@@ -8,6 +8,7 @@ mod retry;
 mod retry_tests;
 pub mod studio;
 pub mod sync;
+pub mod voice;
 mod workspace;
 use apps::{Apps, Command, Gate};
 pub use apps::{Panel, Snapshot};
