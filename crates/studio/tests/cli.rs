@@ -211,6 +211,65 @@ fn offline_remix_walkthrough() {
 }
 
 #[test]
+fn duplicate_walkthrough_preserves_source_and_requires_fresh_review() {
+    let creator = directory();
+    let built = cli(
+        &creator,
+        &["build", "schedule.json"],
+        "yes\nremove poll\nadd poll slot\nStart time?\nEarly | Late\n\
+         license\nCC0-1.0\nsave\nyes\n",
+    );
+    assert!(built.status.success(), "{built:?}");
+    let original = fs::read(creator.join("schedule.json")).unwrap();
+    let source = iarsee_studio::decode(&original).unwrap();
+    let review = cli(&creator, &["inspect", "schedule.json"], "");
+    assert!(review.status.success());
+    assert!(output(&review).contains("Poll [slot] \"Start time?\""));
+    assert!(!output(&review).contains("Local synthetic run:"));
+
+    // A creator can accidentally enter the original name as the destination.
+    let duplicate = |name| {
+        cli(
+            &creator,
+            &["edit", "schedule.json", name],
+            "yes\nyes\nsave\nyes\n",
+        )
+    };
+    let conflict = duplicate("schedule.json");
+    assert!(!conflict.status.success());
+    assert!(String::from_utf8_lossy(&conflict.stderr).contains("package was not published"));
+    assert_eq!(fs::read(creator.join("schedule.json")).unwrap(), original);
+    assert_eq!(fs::read_dir(&creator).unwrap().count(), 1);
+
+    let saved = duplicate("copy.json");
+    assert!(saved.status.success(), "{saved:?}");
+    let bytes = fs::read(creator.join("copy.json")).unwrap();
+    let copy = iarsee_studio::decode(&bytes).unwrap();
+    assert_ne!(copy.id, source.id);
+    assert_eq!(copy.parent.as_ref().unwrap().id, source.id);
+    assert_eq!(copy.lineage[..source.lineage.len()], source.lineage);
+    assert_eq!(copy.lineage.last().unwrap().license, "Unspecified");
+    assert_eq!(copy.controls, source.controls);
+    assert_eq!(copy.title, source.title);
+    assert_eq!(copy.accent, source.accent);
+
+    let recipient = directory();
+    fs::write(recipient.join("copy.json"), &bytes).unwrap();
+    let args = ["receive", "copy.json"];
+    let approved = cli(&recipient, &args, "yes\n");
+    assert!(approved.status.success());
+    assert!(output(&approved).contains("Early: 1, Late: 1"));
+    let interrupted = cli(&recipient, &args, "");
+    assert!(!interrupted.status.success());
+    let text = output(&interrupted);
+    assert!(text.contains(&format!("Immediate source: {} r1", source.id)));
+    assert!(text.contains("Reviewed this project"));
+    assert!(!text.contains("Local synthetic run:"));
+    assert_eq!(fs::read(recipient.join("copy.json")).unwrap(), bytes);
+    assert_eq!(fs::read_dir(recipient).unwrap().count(), 1);
+}
+
+#[test]
 fn edit_requires_explicit_license_and_rejects_executable_fields() {
     let dir = directory();
     let start = cli(
