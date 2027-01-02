@@ -141,7 +141,24 @@ also mean expiry. Neither restart receives a private MLS publication key.
 `irc_mailbox::client::Client::new` borrows a local TLS device and a separately
 verified service card. It opens no connection. Each `health` or `peek` call
 requires a fresh loopback invitation matching both pins. `peek` returns
-bounded, unverified envelope metadata. It cannot authorize an ACK.
+bounded, unverified envelope metadata. It cannot authorize an ACK alone.
+
+For a new receiving route, explicitly provision the protected inbox with a
+fresh key and independently verified sender pin. `Recipient::publish` consumes
+the volatile receiver and returns a publication handle and public KeyPackage.
+Losing the handle before acceptance requires new provisioning. Keep it out
+of the application inbox and never restore it from an older backup.
+
+On a serialized storage worker, `Pending::accept` authenticates the delivery,
+promotes it to the protected inbox and reopens the receipt. `read_accepted`
+returns only promoted text. On restart, `Pending::recover` checks a fresh peek
+against the exact ordered pins and ciphertext without needing private MLS state.
+Both paths require the host to maintain an independently verified association
+between service, TLS identity, MLS pins and local storage. Only an exact match
+provides a one-use acknowledgement for the original client. Sending it requires
+an explicit `send` with a fresh invitation. Interrupted `Opening` still needs
+a new session. There is no autonomous registration or durable MLS backend.
+
 The [CLI](main.rs) still runs the demonstration with no arguments.
 
 ### Version 3 receive lifecycle
