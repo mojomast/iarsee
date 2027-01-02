@@ -1,4 +1,4 @@
-//! One publication, one deposit and one delivery attempt in sequential processes.
+//! Sequential client processes with a disposable publication per direction.
 use super::*;
 use crate::queue::Status;
 use iarsee_private_store::Error;
@@ -14,6 +14,10 @@ const WRONG_KEY: u8 = 45;
 const WRONG_PIN: u8 = 46;
 const PUBLISH_WITH_OTHER_PIN: u8 = 47;
 const LOSE_ACK: u8 = 48;
+const REQUEST: u8 = 49;
+const ANSWER: u8 = 50;
+const READ_REPLY: u8 = 51;
+const REPLY: &[u8] = b"Confirmed: I received your message.";
 type Key = [u8; 32];
 
 // Trusted fixture provisioning uses separate stores. Neither identity comes
@@ -36,6 +40,105 @@ fn restore(path: &Path, key: &Key, expected: &Pin) -> Result<Device, Error> {
     Device::take_publication(&mut store, expected)
 }
 
+fn deposit(dir: &Path, key: &Key, from: &Device, to: &Pin, package: &[u8], body: &[u8]) {
+    // Both routes deliberately use ID 1.
+    let wire = from.seal(to, package, 1, body).unwrap();
+    let mut mailbox = Mailbox::new(from.pin(), to.clone());
+    assert_eq!(mailbox.put(from.caller(), &wire), Ok(Status::Stored));
+    let writer = Writer::create(&dir.join("queue.sqlite"), key, mailbox).unwrap();
+    assert_eq!(writer.commit().unwrap(), 1);
+}
+
+fn accept_once(
+    dir: &Path,
+    private: &Key,
+    transport: &Key,
+    history: &Key,
+    from: &Pin,
+    to: &Pin,
+    body: &[u8],
+) -> Device {
+    let queue = dir.join("queue.sqlite");
+    let inbox = dir.join("inbox.sqlite");
+    let checkpoint = dir.join("publication.sqlite");
+    assert!(matches!(
+        Writer::reopen(&queue, transport, to, from, 30),
+        Err(Error::InvalidSnapshot)
+    ));
+    let mut writer = Writer::reopen(&queue, transport, from, to, 30).unwrap();
+    assert_eq!(writer.revision, 1);
+    let recipient = restore(&checkpoint, private, to).unwrap();
+    assert!(recipient.pin() == *to);
+    let spent = Store::open_existing(&checkpoint, *private).unwrap();
+    let (revision, marker) = spent.read().unwrap().unwrap();
+    assert!(revision == 2 && marker == b"spent");
+
+    initialize(&inbox, history, &writer.mailbox);
+    let ack = Inbox::accept(&inbox, history, &writer.mailbox, &recipient).unwrap();
+    assert_eq!(ack.0.id, 1);
+    stage_ack(&mut writer, &recipient.session(), from, &ack).unwrap();
+    assert_eq!(writer.commit().unwrap(), 2);
+    let reopened = Writer::reopen(&queue, transport, from, to, 31).unwrap();
+    assert_eq!(reopened.revision, 2);
+    assert!(reopened.mailbox.peek(recipient.caller()).unwrap().is_none());
+    let store = Store::open_existing(&inbox, *history).unwrap();
+    let (revision, saved) = Inbox::read(&store, from, to).unwrap();
+    assert_eq!((revision, saved.records.len()), (4, 1));
+    assert!(matches!(saved.receive, Receive::Ready));
+    assert!(saved.records[0].wire == ack.0 && saved.records[0].body == body);
+    recipient
+}
+
+fn exchange(dir: &Path, role: u8, keys: &[Key]) {
+    let reverse = dir.join("return");
+    let sender = dir.join("sender.sqlite");
+    let offer = dir.join("offer.sqlite");
+    match (role, keys) {
+        (REQUEST, [public, identity, transport, return_private, return_public]) => {
+            let (bob, package): (Pin, Vec<u8>) = trusted(&offer, public);
+            let alice = Device::new("alice");
+            let original = alice.pin();
+            provision(&sender, identity, &original);
+            deposit(dir, transport, &alice, &bob, &package, TEXT);
+
+            std::fs::create_dir(&reverse).unwrap();
+            let mut store =
+                Store::open(&reverse.join("publication.sqlite"), *return_private).unwrap();
+            let publication = alice.publish_fresh(&mut store);
+            assert!(publication.0 == original);
+            provision(&reverse.join("offer.sqlite"), return_public, &publication);
+        }
+        (
+            ANSWER,
+            [
+                private,
+                public,
+                identity,
+                transport,
+                history,
+                offer_key,
+                inbound,
+            ],
+        ) => {
+            let alice: Pin = trusted(&sender, identity);
+            let (bob, _): (Pin, Vec<u8>) = trusted(&offer, public);
+            let (target, package): (Pin, Vec<u8>) =
+                trusted(&reverse.join("offer.sqlite"), offer_key);
+            assert!(target == alice);
+            // Only the restored Bob can reply, after the request and ACK are durable.
+            let recipient = accept_once(dir, private, transport, history, &alice, &bob, TEXT);
+            deposit(&reverse, inbound, &recipient, &alice, &package, REPLY);
+        }
+        (READ_REPLY, [public, identity, private, inbound, history]) => {
+            // Both pins come from the original direction's trusted stores.
+            let alice: Pin = trusted(&sender, identity);
+            let (bob, _): (Pin, Vec<u8>) = trusted(&offer, public);
+            accept_once(&reverse, private, inbound, history, &bob, &alice, REPLY);
+        }
+        _ => panic!("invalid exchange phase"),
+    }
+}
+
 fn phase(dir: &Path, role: u8, keys: &[Key]) {
     let checkpoint = dir.join("publication.sqlite");
     let offer = dir.join("offer.sqlite");
@@ -44,6 +147,7 @@ fn phase(dir: &Path, role: u8, keys: &[Key]) {
     let inbox = dir.join("inbox.sqlite");
     let alternate = dir.join("other-pin.sqlite");
     match (role, keys) {
+        (REQUEST | ANSWER | READ_REPLY, _) => exchange(dir, role, keys),
         (PUBLISH | PUBLISH_WITH_OTHER_PIN, [private, public, extra @ ..]) => {
             assert!(std::fs::read_dir(dir).unwrap().next().is_none());
             assert!(Store::open_existing(&checkpoint, *private).is_err());
@@ -65,11 +169,7 @@ fn phase(dir: &Path, role: u8, keys: &[Key]) {
             let (bob, package): (Pin, Vec<u8>) = trusted(&offer, public);
             let alice = Device::new("alice");
             provision(&sender, identity, &alice.pin());
-            let wire = alice.seal(&bob, &package, 1, TEXT).unwrap();
-            let mut mailbox = Mailbox::new(alice.pin(), bob);
-            assert_eq!(mailbox.put(alice.caller(), &wire), Ok(Status::Stored));
-            let writer = Writer::create(&queue, transport, mailbox).unwrap();
-            assert_eq!(writer.commit().unwrap(), 1);
+            deposit(dir, transport, &alice, &bob, &package, TEXT);
         }
         (RECEIVE | LOSE_ACK, [private, public, identity, transport, history]) => {
             let alice: Pin = trusted(&sender, identity);
@@ -216,7 +316,8 @@ fn nonoverlapping_clients_deliver_one_prekey_message() {
                 PUBLISH => 2,
                 DEPOSIT | PUBLISH_WITH_OTHER_PIN => 3,
                 MISSING | WRONG_KEY => 4,
-                RECEIVE | WRONG_PIN | LOSE_ACK => 5,
+                RECEIVE | WRONG_PIN | LOSE_ACK | REQUEST | READ_REPLY => 5,
+                ANSWER => 7,
                 _ => return Err(std::io::Error::other("unknown client role")),
             };
             let mut keys = Zeroizing::new(vec![[0; 32]; count]);
@@ -233,6 +334,52 @@ fn nonoverlapping_clients_deliver_one_prekey_message() {
     }
 
     scenario(RECEIVE);
+}
+
+#[test]
+fn nonoverlapping_clients_exchange_authenticated_reply() {
+    let (dir, _) = database();
+    let dir = dir.path();
+    // All nine secrets are per-store wrapping keys. No client state crosses the pipe.
+    let (bob_private, bob_offer, alice_pin_key) = (secret(), secret(), secret());
+    let (alice_private, alice_offer) = (secret(), secret());
+    let (outbound, inbound, bob_history, alice_history) = (secret(), secret(), secret(), secret());
+    run(dir, PUBLISH, &[&bob_private, &bob_offer]);
+    run(
+        dir,
+        REQUEST,
+        &[
+            &bob_offer,
+            &alice_pin_key,
+            &outbound,
+            &alice_private,
+            &alice_offer,
+        ],
+    );
+    run(
+        dir,
+        ANSWER,
+        &[
+            &bob_private,
+            &bob_offer,
+            &alice_pin_key,
+            &outbound,
+            &bob_history,
+            &alice_offer,
+            &inbound,
+        ],
+    );
+    run(
+        dir,
+        READ_REPLY,
+        &[
+            &bob_offer,
+            &alice_pin_key,
+            &alice_private,
+            &inbound,
+            &alice_history,
+        ],
+    );
 }
 
 #[test]

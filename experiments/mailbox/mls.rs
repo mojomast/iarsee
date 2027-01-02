@@ -33,20 +33,26 @@ struct Snapshot<T> {
 #[cfg(test)]
 impl Device {
     pub(crate) fn publish_once(store: &mut Store) -> (Pin, Vec<u8>) {
-        let device = Self::new("bob");
-        let package = device.publish().unwrap();
-        let storage = device.provider.storage();
-        device.signer.store(storage).unwrap();
+        Self::new("bob").publish_fresh(store)
+    }
+
+    pub(crate) fn publish_fresh(mut self, store: &mut Store) -> (Pin, Vec<u8>) {
+        // Carry only the original identity into the pre-group publication.
+        // In particular, discard Alice's outgoing group before publishing.
+        self.provider = OpenMlsRustCrypto::default();
+        let package = self.publish().unwrap();
+        let storage = self.provider.storage();
+        self.signer.store(storage).unwrap();
         let values = storage.values.read().unwrap();
         let snapshot = Snapshot {
             version: 1,
-            pin: device.pin(),
+            pin: self.pin(),
             entries: values.iter().collect::<Vec<_>>(),
         };
         let mut bytes = Zeroizing::new(Vec::new());
         serde_json::to_writer(&mut *bytes, &snapshot).unwrap();
         assert_eq!(store.commit(0, &bytes).unwrap(), 1);
-        (device.pin(), package)
+        (self.pin(), package)
     }
 
     pub(crate) fn take_publication(store: &mut Store, pin: &Pin) -> Result<Self, StoreError> {
