@@ -3,7 +3,10 @@
 use super::*;
 use iarsee_studio::{
     Action as Simulation, Control, Editor, MAX_PACKAGE_BYTES, Project, Session, bundled_project,
-    decode, explorer::Explorer, export,
+    compare::{Change, compare},
+    decode,
+    explorer::Explorer,
+    export,
 };
 use std::rc::Rc;
 
@@ -29,6 +32,7 @@ impl Document {
 enum Intent {
     New,
     Open,
+    Snapshot(usize),
     Remix,
 }
 
@@ -63,7 +67,9 @@ impl Review {
             return Err("Review every claim before continuing.".into());
         }
         let editor = match self.intent {
-            Intent::Open => return Ok(Document::ReadOnly(self.source.clone())),
+            Intent::Open | Intent::Snapshot(_) => {
+                return Ok(Document::ReadOnly(self.source.clone()));
+            }
             Intent::New => Editor::remix(
                 &self.source,
                 "Local creator",
@@ -84,6 +90,68 @@ impl Review {
 struct Snapshot {
     name: String,
     project: Project,
+}
+
+fn snapshot_summary(
+    current: &Project,
+    saved: &Project,
+) -> Result<(String, Option<&'static str>), String> {
+    let diff = compare(current, saved)?;
+    let mut parts = Vec::new();
+    if !diff.controls.is_empty() {
+        let (mut added, mut removed, mut moved, mut edited) = (0, 0, 0, 0);
+        for change in &diff.controls {
+            match change {
+                Change::Added { .. } => added += 1,
+                Change::Removed { .. } => removed += 1,
+                Change::Moved { .. } => moved += 1,
+                Change::Changed { .. } => edited += 1,
+            }
+        }
+        let counts = [
+            (added, "added"),
+            (removed, "removed"),
+            (moved, "moved"),
+            (edited, "edited"),
+        ]
+        .into_iter()
+        .filter(|(count, _)| *count != 0)
+        .map(|(count, label)| format!("{count} {label}"))
+        .collect::<Vec<_>>();
+        parts.push(format!("Controls: {}", counts.join(", ")));
+    }
+    if current.title != saved.title {
+        parts.push("Title changed".into());
+    }
+    if current.accent != saved.accent {
+        parts.push("Accent changed".into());
+    }
+    if current.id != saved.id || current.revision != saved.revision {
+        parts.push(format!(
+            "{} r{} → {} r{}",
+            current.id, current.revision, saved.id, saved.revision
+        ));
+    }
+    let warning = if diff.lineage.iter().any(|event| {
+        matches!(event, Change::Changed { before, after } if before.license != after.license)
+    }) {
+        Some("License claims changed. Recheck attribution and terms.")
+    } else if !diff.lineage.is_empty() || current.parent != saved.parent {
+        Some("Attribution changed. Recheck sources and licenses.")
+    } else {
+        None
+    };
+    if parts.is_empty() {
+        parts.push(
+            if warning.is_some() {
+                "Controls and appearance unchanged"
+            } else {
+                "No project changes"
+            }
+            .into(),
+        );
+    }
+    Ok((parts.join(" · "), warning))
 }
 
 #[derive(Clone, Copy)]
@@ -432,7 +500,7 @@ impl Studio {
                     .ok_or("Snapshot missing.")?
                     .project
                     .clone();
-                self.begin_review(source, Intent::Open)?;
+                self.begin_review(source, Intent::Snapshot(i))?;
             }
             Op::Remix => self.begin_review(self.project()?.clone(), Intent::Remix)?,
             Op::Acknowledge(i) => {
@@ -748,13 +816,35 @@ impl Panel<'_> {
         let (title, finish) = match review.intent {
             Intent::New => ("BUNDLED STARTER", "Create draft"),
             Intent::Open => ("PACKAGE REVIEW", "Open read-only"),
+            Intent::Snapshot(_) => ("SNAPSHOT REVIEW", "Open read-only"),
             Intent::Remix => ("DUPLICATE / REMIX", "Create remix"),
         };
-        let opening = matches!(review.intent, Intent::Open);
+        let opening = matches!(review.intent, Intent::Open | Intent::Snapshot(_));
         let mut pane = col().gap_2()
             .child(tools().child(self.button("Cancel", 0, Op::Back)).child(tag(title, t.accent)))
             .child(format!("{:?} · {} · revision {}", p.title, p.id, p.revision))
             .child(self.ui.panel_note("Claims are unverified. Check sources and terms independently. Review grants no permissions and starts no simulation."));
+        if let Intent::Snapshot(i) = review.intent {
+            let studio = &self.ui.app_studio;
+            let Some(saved) = studio.snapshots.get(i) else {
+                return pane.child(tag(
+                    "Snapshot missing. Cancel and reopen Snapshots.",
+                    t.danger,
+                ));
+            };
+            if let Some(current) = &studio.document {
+                pane = pane.child(format!("Current canvas → {:?}", saved.name));
+                let Ok((summary, warning)) = snapshot_summary(current.project(), p) else {
+                    return pane.child(tag("Comparison unavailable. Cancel and retry.", t.danger));
+                };
+                pane = pane.child(self.ui.panel_note(summary));
+                if let Some(message) = warning {
+                    pane = pane.child(tag(message, t.warning));
+                }
+            } else {
+                pane = pane.child(format!("Snapshot: {:?}", saved.name));
+            }
+        }
         if let Some(a) = p.lineage.get(review.reviewed) {
             let index = review.reviewed;
             pane = pane.child(
@@ -1278,6 +1368,55 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_summary_compares_canvas_to_saved_version() {
+        let current = bundled_project();
+        let mut saved = current.clone();
+        assert_eq!(
+            super::snapshot_summary(&current, &saved).unwrap(),
+            ("No project changes".into(), None)
+        );
+        saved.controls.remove(0);
+        saved.controls[0] = Control::Counter {
+            id: "counter".into(),
+            label: "Claps".into(),
+            step: 2,
+        };
+        saved.title = "Earlier version".into();
+        let (text, warning) = super::snapshot_summary(&current, &saved).unwrap();
+        assert_eq!(
+            text,
+            "Controls: 1 removed, 2 moved, 1 edited · Title changed"
+        );
+        assert!(warning.is_none());
+        assert!(
+            super::snapshot_summary(&saved, &current)
+                .unwrap()
+                .0
+                .contains("1 added")
+        );
+    }
+
+    #[test]
+    fn snapshot_claim_changes_warn_even_with_identical_controls() {
+        let current = bundled_project();
+        let mut saved = current.clone();
+        saved.lineage[0].author = "Another author".into();
+        let (text, warning) = super::snapshot_summary(&current, &saved).unwrap();
+        assert_ne!(text, "No project changes");
+        assert!(warning.unwrap().contains("Attribution"));
+        saved.lineage[0].license = "Unspecified".into();
+        assert!(
+            super::snapshot_summary(&current, &saved)
+                .unwrap()
+                .1
+                .unwrap()
+                .contains("License")
+        );
+        saved.lineage.clear();
+        assert!(super::snapshot_summary(&current, &saved).is_err());
+    }
+
+    #[test]
     fn opening_a_snapshot_never_authorizes_a_remix() {
         let mut starter = Review::new(bundled_project(), Intent::New).unwrap();
         assert!(starter.finish().is_err());
@@ -1287,7 +1426,7 @@ mod tests {
         };
         draft.set_poll_title("poll", "Where?").unwrap();
         let source = decode(&export(draft.project()).unwrap()).unwrap();
-        let mut received = Review::new(source.clone(), Intent::Open).unwrap();
+        let mut received = Review::new(source.clone(), Intent::Snapshot(0)).unwrap();
         assert!(received.acknowledge(1).is_err());
         received.acknowledge(0).unwrap();
         assert!(received.acknowledge(0).is_err());
