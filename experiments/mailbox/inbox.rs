@@ -342,11 +342,15 @@ const TEXT: &[u8] = b"accepted once before acknowledgement";
 // The child sees the independent inbox key, expected pins and the
 // presented queue head. The exit codes carry only the recovery decision.
 fn restarted_recipient(path: &Path) -> Result<Decision, Failure> {
-    let mut input = std::io::stdin().lock();
-    let mut key = Zeroizing::new([0; 32]);
-    input.read_exact(&mut *key).unwrap();
-    let (sender, recipient, head): (Pin, Pin, Option<Envelope>) =
-        serde_json::from_reader(input.take(MAX_ENCODED as u64)).unwrap();
+    let (key, (sender, recipient, head)) = timed_io(Instant::now() + TIMEOUT, || {
+        let mut input = std::io::stdin().lock();
+        let mut key = Zeroizing::new([0; 32]);
+        input.read_exact(&mut *key)?;
+        let args: (Pin, Pin, Option<Envelope>) =
+            serde_json::from_reader(input.take(MAX_ENCODED as u64))?;
+        Ok((key, args))
+    })
+    .expect("recipient restart input failed or timed out");
     let decision = Inbox::reconcile(path, &key, &sender, &recipient, head.as_ref());
     let store = Store::open_existing(path, *key).unwrap();
     let (revision, inbox) = Inbox::read(&store, &sender, &recipient).unwrap();
