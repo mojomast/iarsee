@@ -1,10 +1,11 @@
-//! Volatile membership decisions for one trusted ordering authority.
+//! Membership decisions for one trusted ordering authority.
 //!
 //! The caller supplies independent device bindings, authenticated actors,
 //! explicit local decisions, a monotonic clock in seconds and OpenMLS state.
 //! Never derive those decisions or trusted pins from a received message.
 //! `Pin` is a comparison value; constructing one proves nothing. This module
-//! has no wire format, identity service, consensus or recovery mechanism.
+//! has no wire format, identity service, consensus or freshness mechanism.
+//! The local checkpoint requires authenticated, confidential host storage.
 //!
 //! Before merging, check the entire authenticated Commit (including proposal
 //! origins and any update path) and call [`Membership::authorize`]. Serialize
@@ -14,6 +15,9 @@
 //! them or authenticate the policy revision; that is the caller's responsibility.
 
 use std::{collections::VecDeque, sync::Arc};
+
+mod checkpoint;
+pub use checkpoint::MAX_CHECKPOINT_BYTES;
 
 pub const VERSION: u16 = 1;
 pub const MAX_MEMBERS: usize = 64;
@@ -38,6 +42,8 @@ pub enum Error {
     ClockRegressed,
     Expired,
     InactiveInvitation,
+    InactiveDecision,
+    InvalidCheckpoint,
     WrongDevice,
     ApprovalRequired,
     AlreadyApproved,
@@ -75,7 +81,8 @@ impl Pin {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Epoch {
     group: Vec<u8>,
     number: u64,
@@ -152,13 +159,13 @@ impl Head {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Role {
     Member,
     Admin,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Action {
     Admitted,
     Removed,
@@ -173,6 +180,8 @@ pub struct Event {
     pub actor: Pin,
     pub subject: Pin,
     pub action: Action,
+    /// Role immediately before this transition; absent only on admission.
+    pub previous_role: Option<Role>,
 }
 
 /// Local review handle. Identical terms on a later offer do not revive it.
@@ -238,9 +247,12 @@ pub struct Commit<'a> {
 }
 
 /// Authorization is provisional until the selected MLS epoch is checked.
-pub struct Pending<'a>(Commit<'a>);
+pub struct Pending<'a>(Commit<'a>, Arc<()>);
 
 pub struct Membership {
+    // A pending decision belongs to this live instance, even for removals
+    // and departures which have no invitation handle to recheck.
+    session: Arc<()>,
     head: Head,
     members: Vec<(Pin, Role)>,
     offers: Vec<Offer>,
@@ -261,6 +273,7 @@ impl Membership {
             return Err(Error::LastAdmin);
         }
         Ok(Self {
+            session: Arc::new(()),
             head: Head {
                 version,
                 epoch: roster.epoch,
@@ -488,7 +501,7 @@ impl Membership {
     ) -> Result<Pending<'a>, Error> {
         self.check_roster(source)?;
         self.validate(commit, now)?;
-        Ok(Pending(commit))
+        Ok(Pending(commit, self.session.clone()))
     }
 
     /// Recheck approval and expiry at selection, then require the exact
@@ -499,6 +512,9 @@ impl Membership {
         selected: Roster,
         now: u64,
     ) -> Result<(), Error> {
+        if !Arc::ptr_eq(&pending.1, &self.session) {
+            return Err(Error::InactiveDecision);
+        }
         let commit = pending.0;
         let (subject, action) = self.validate(commit, now)?;
         if selected.epoch.group != self.head.epoch.group {
@@ -542,6 +558,7 @@ impl Membership {
             actor: actor.clone(),
             subject: subject.clone(),
             action,
+            previous_role: self.role(subject),
         });
         self.head.epoch = epoch;
         self.head.revision = revision;
