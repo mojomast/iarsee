@@ -381,7 +381,10 @@ impl Iarsee {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        Edit, History, Phase, Review, Scope, StudioSnapshot, matches_live, project_digest,
+        valid_snapshot,
+    };
 
     fn checkpoint() -> History {
         let project = iarsee_studio::bundled_project();

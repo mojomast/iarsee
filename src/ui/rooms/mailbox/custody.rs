@@ -6,7 +6,6 @@ use super::{
 };
 use crate::peers::identity::mailbox::{self, Lease};
 use irc_mailbox::persistent::Binding;
-use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 const INVALID: &str =
@@ -21,29 +20,7 @@ pub(super) fn local(owner: Pin) -> Result<Binding, String> {
 }
 
 fn route(owner: Pin, local: &Binding, peer: &Binding, service: &str) -> Result<Route, String> {
-    let (from, to) = match local.role {
-        Role::Sender => (local, peer),
-        Role::Recipient => (peer, local),
-    };
-    let tls = |card: &str| iarsee_direct::fingerprint(card).map_err(|_| INVALID);
-    let mls = |binding: &Binding| {
-        serde_json::to_vec(&binding.pin)
-            .map(|bytes| Sha256::digest(bytes).into())
-            .map_err(|_| INVALID)
-    };
-    let r = Route {
-        desktop: owner,
-        local: local.role,
-        service: tls(service)?,
-        sender_tls: tls(&from.card)?,
-        recipient_tls: tls(&to.card)?,
-        sender_mls: mls(from)?,
-        recipient_mls: mls(to)?,
-    };
-    if peer.role == local.role || !r.valid(owner) {
-        return Err(INVALID.into());
-    }
-    Ok(r)
+    super::handoff::route(owner, local, peer, service).ok_or_else(|| INVALID.into())
 }
 
 pub(super) fn pair(owner: Pin, peer: Binding, service: String) -> Result<(), String> {
