@@ -111,7 +111,10 @@ fn absent_service_never_exposes_a_session() {
     assert_eq!(m.notice, Some(Refusal::Unavailable.message()));
     assert!(matches!(
         &m.controls()[..],
-        [Control(_, Op::Act(_, Click::Load))]
+        [
+            Control(_, Op::Act(_, Click::Setup(setup::Action::Start))),
+            Control(_, Op::Act(_, Click::Load))
+        ]
     ));
 }
 
@@ -195,6 +198,28 @@ fn saved_room_reconnect_then_catch_up_before_compose() {
         &m.controls()[..],
         [Control(_, Op::Act(_, Click::Load))]
     ));
+}
+
+#[test]
+fn reopen_only_index_allows_local_setup_without_enabling_host_creation() {
+    let mut m = Model::loaded();
+    let Some(Projection::Index { allow_setup, .. }) = &mut m.projection else {
+        unreachable!()
+    };
+    *allow_setup = false;
+    assert!(!m.allows(Op::Act(m.generation, Click::Edit(Form::Create))));
+    let device = Some([9; 32]);
+    for action in [setup::Action::Start, setup::Action::Discard] {
+        let op = Op::Act(m.generation, Click::Setup(action));
+        assert!(m.allows(op));
+        m.setup_action(op, private(""), device);
+        assert!(!m.waiting());
+        if action == setup::Action::Start {
+            let plan = &m.setup.as_ref().unwrap().plan;
+            assert!(plan.local_mls == Some(LOCAL) && plan.local_direct == device);
+        }
+    }
+    assert!(m.setup.is_none() && m.allows(Op::Act(m.generation, Click::Resume)));
 }
 
 #[test]
