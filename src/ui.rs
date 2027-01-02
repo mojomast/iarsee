@@ -168,6 +168,7 @@ enum Choice {
     Friend(friends::Action),
     Studio(script_studio::Action),
     DefinitionFile(bool),
+    ExportSpace,
     Desktop(desktop::Action),
     Avatar(avatars::Action),
     Link(links::Action),
@@ -792,7 +793,8 @@ impl Iarsee {
                 self.choice = 0;
             }
             Choice::Dismiss => {}
-            Choice::DefinitionFile(save) => self.pick_definition(save, window, cx),
+            Choice::DefinitionFile(save) => self.pick_definition(save, false, window, cx),
+            Choice::ExportSpace => self.pick_definition(true, true, window, cx),
             Choice::Peer(action) => self.peer_action(action, window, cx),
             Choice::Room(action) => {
                 if self.overlay != Some(Overlay::Rooms) {
@@ -1179,6 +1181,7 @@ impl Iarsee {
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let k = &event.keystroke;
         if self.page_dialog(k, cx)
+            || self.workspace_file_key(k, window, cx)
             || self.room_key(k, window, cx)
             || self.welcome_key(k, window, cx)
         {

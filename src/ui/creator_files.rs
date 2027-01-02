@@ -257,7 +257,7 @@ impl Iarsee {
             .when(document.is_some(), |r| {
                 r.child(self.panel_action(
                     if self.overlay == Some(Overlay::Workspaces) {
-                        "Export unencrypted (.iarsee-workspace or .iarspace)…"
+                        "Export template (unencrypted)…"
                     } else {
                         "Export unencrypted…"
                     },
@@ -268,6 +268,12 @@ impl Iarsee {
             })
             .when(self.overlay == Some(Overlay::Workspaces), |r| {
                 r.child(self.panel_action(
+                    "Export package (unencrypted)…",
+                    Choice::ExportSpace,
+                    false,
+                    cx,
+                ))
+                .child(self.panel_action(
                     "Sprite Editor",
                     Choice::Open(Overlay::Pixels),
                     false,
@@ -287,6 +293,7 @@ impl Iarsee {
     pub(super) fn pick_definition(
         &mut self,
         saving: bool,
+        package: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -296,6 +303,10 @@ impl Iarsee {
         let Some((format, snapshot)) = self.file_view() else {
             return;
         };
+        if package && (!saving || format != Format::Workspace) {
+            return;
+        }
+        let destination = if package { Format::Space } else { format };
         if self.creator_files.request.is_some() || (saving && snapshot.is_none()) {
             return;
         }
@@ -316,7 +327,7 @@ impl Iarsee {
         let save = export.is_some().then(|| {
             cx.prompt_for_new_path(
                 Path::new("."),
-                Some(&format!("untitled.{}", format.extension())),
+                Some(&format!("untitled.{}", destination.extension())),
             )
         });
         cx.spawn_in(window, async move |weak, cx| {
@@ -367,7 +378,10 @@ impl Iarsee {
                 .background_executor()
                 .spawn(async move {
                     match export {
-                        Some(document) => document.publish(&path).map(|()| None),
+                        Some(document) => destination
+                            .check_path(&path)
+                            .and_then(|()| document.publish(&path))
+                            .map(|()| None),
                         None => format.read(&path).map(Some),
                     }
                 })
@@ -377,7 +391,7 @@ impl Iarsee {
                     return;
                 }
                 this.creator_files.request = None;
-                this.creator_files.status = Some(match result {
+                let status = match result {
                     Err(message) => message,
                     Ok(None) => "Exported the selected snapshot as unencrypted JSON.",
                     Ok(Some(_))
@@ -400,13 +414,14 @@ impl Iarsee {
                     Ok(Some(Document::Workspace(template))) => {
                         this.workspace_manager.review_file(template);
                         window.focus(&this.panel_focus, cx);
-                        "Unsigned workspace. Review the layout and requests. No permissions granted."
+                        ""
                     }
                     Ok(Some(Document::Sprite(pixels))) => {
                         this.sprite_editor.load(pixels);
                         "Opened local pixels. Undo restores the previous canvas."
                     }
-                });
+                };
+                this.creator_files.status = (!status.is_empty()).then_some(status);
                 this.dialog_scroll.set_offset(point(px(0.), px(0.)));
                 cx.notify();
             });

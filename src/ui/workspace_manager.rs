@@ -79,6 +79,7 @@ pub(super) struct Manager {
     copies: Vec<Local>,
     selected: Selection,
     pending: Option<Template>,
+    focus_apply: bool,
     feedback: Feedback,
     name_input: Option<Entity<InputState>>,
     name_feedback: Feedback,
@@ -91,6 +92,7 @@ impl Manager {
             copies: Vec::new(),
             selected: Selection::Preset(BundledTemplate::Classic),
             pending: None,
+            focus_apply: false,
             feedback: Ok(""),
             name_input: None,
             name_feedback: Ok(""),
@@ -104,6 +106,7 @@ impl Manager {
 
     pub(super) fn invalidate(&mut self) {
         self.generation = Arc::new(());
+        self.focus_apply = false;
         // A new field also discards selection, undo history and queued input.
         self.name_input = None;
         self.name_feedback = Ok("");
@@ -326,6 +329,57 @@ fn theme_name(theme: SuggestedTheme) -> &'static str {
 }
 
 impl Iarsee {
+    pub(super) fn workspace_file_key(
+        &mut self,
+        k: &Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.overlay != Some(Overlay::Workspaces)
+            || self.menu.is_some()
+            || self.ws.results.is_some()
+            || self.creator_storage.blocking()
+            || self.file_pending()
+            || !self.panel_focus.is_focused(window)
+            || k.modifiers.alt
+        {
+            return false;
+        }
+        if !self.workspace_manager.reviewing() {
+            if !crate::platform::primary_modifier(&k.modifiers) {
+                return false;
+            }
+            let action = match (k.key.as_str(), k.modifiers.shift) {
+                ("o", false) => Choice::DefinitionFile(false),
+                ("s", false) => Choice::DefinitionFile(true),
+                ("s", true) => Choice::ExportSpace,
+                _ => return false,
+            };
+            self.act(action, window, cx);
+            return true;
+        }
+        if k.modifiers.control || k.modifiers.platform {
+            return false;
+        }
+        let manager = &mut self.workspace_manager;
+        match k.key.as_str() {
+            "tab" => manager.focus_apply = !manager.focus_apply,
+            "enter" | "space" if !k.modifiers.shift => {
+                manager.feedback = if manager.focus_apply {
+                    manager.apply_import()
+                } else {
+                    manager.decline_import()
+                };
+                if let Some(launcher) = manager.selected_launcher() {
+                    self.workspace_apps.reconcile(launcher);
+                }
+            }
+            _ => return false,
+        }
+        cx.notify();
+        true
+    }
+
     pub(super) fn workspace_action_current(&self, generation: &Arc<()>) -> bool {
         self.workspace_manager.accepts(
             generation,
@@ -743,11 +797,12 @@ impl Iarsee {
         if let Some(template) = &manager.pending {
             return panel
                 .child(tag("REVIEW WORKSPACE TEMPLATE", t.accent))
+                .child(self.panel_note("Unsigned template. No permissions granted. Tab changes the selection; Enter or Space confirms it."))
                 .child(self.workspace_preview(template.shared(), false, cx))
                 .child(self.panel_note("Apply creates a new local copy with empty app data and pending decisions. Existing copies stay intact."))
                 .child(row().gap_2().flex_wrap()
-                    .child(self.workspace_button(cx, "workspace-cancel", "Decline import", false, |m, _| m.decline_import()))
-                    .child(self.workspace_button(cx, "workspace-apply", "Apply as local copy", true, |m, _| m.apply_import())));
+                    .child(self.workspace_button(cx, "workspace-cancel", "Decline import", !manager.focus_apply, |m, _| m.decline_import()))
+                    .child(self.workspace_button(cx, "workspace-apply", "Apply as local copy", manager.focus_apply, |m, _| m.apply_import())));
         }
 
         panel = panel
@@ -873,6 +928,20 @@ mod tests {
         assert_eq!(manager.copies[0].display_name.as_ref(), Some(&name));
         manager.rename("   ").unwrap();
         assert_eq!(manager.copies[0].display_name, None);
+    }
+
+    #[test]
+    fn workspace_reviews_reset_keyboard_selection_to_decline() {
+        let mut manager = Manager::new();
+        manager.review_file(manager.selected_template());
+        assert!(!manager.focus_apply);
+        manager.focus_apply = true;
+        manager.invalidate();
+        assert!(manager.reviewing() && !manager.focus_apply);
+        manager.focus_apply = true;
+        manager.review_file(manager.selected_template());
+        assert!(!manager.focus_apply);
+        assert!(manager.copies.is_empty());
     }
 
     #[test]
