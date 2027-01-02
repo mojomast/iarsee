@@ -1,0 +1,186 @@
+//! Each delivery uses a fresh two-member group and one prepublished KeyPackage.
+use openmls::prelude::tls_codec::Deserialize as _;
+use openmls::prelude::*;
+use openmls_basic_credential::SignatureKeyPair;
+use openmls_rust_crypto::OpenMlsRustCrypto;
+
+const SUITE: Ciphersuite = Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
+
+pub struct Device {
+    provider: OpenMlsRustCrypto,
+    signer: SignatureKeyPair,
+    pin: Pin,
+}
+
+#[derive(Clone)]
+pub struct Pin(CredentialWithKey);
+
+// Trusted in-process caller identity. Only a Device can issue this borrow.
+pub struct Caller<'a>(&'a CredentialWithKey);
+
+impl Pin {
+    fn matches(&self, credential: &Credential, key: &[u8]) -> bool {
+        &self.0.credential == credential && self.0.signature_key.as_slice() == key
+    }
+
+    pub fn authorizes(&self, caller: Caller<'_>) -> bool {
+        self.matches(&caller.0.credential, caller.0.signature_key.as_slice())
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct Envelope {
+    pub id: u64,
+    pub welcome: Box<[u8]>,
+    pub message: Box<[u8]>,
+}
+
+impl Envelope {
+    pub fn size(&self) -> usize {
+        self.welcome.len() + self.message.len()
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Error {
+    InvalidPackage,
+    WrongRecipient,
+    InvalidWelcome,
+    WrongRoster,
+    InvalidMessage,
+    WrongSender,
+    WrongId,
+    LocalMls,
+}
+
+impl Device {
+    pub fn new(label: &str) -> Self {
+        let signer = SignatureKeyPair::new(SUITE.signature_algorithm()).expect("fixture key");
+        let pin = Pin(CredentialWithKey {
+            credential: BasicCredential::new(label.as_bytes().to_vec()).into(),
+            signature_key: signer.to_public_vec().into(),
+        });
+        Self {
+            provider: OpenMlsRustCrypto::default(),
+            signer,
+            pin,
+        }
+    }
+
+    pub fn pin(&self) -> Pin {
+        self.pin.clone()
+    }
+
+    pub fn caller(&self) -> Caller<'_> {
+        Caller(&self.pin.0)
+    }
+
+    pub fn publish(&self) -> Result<Vec<u8>, Error> {
+        let bundle = KeyPackage::builder()
+            .build(SUITE, &self.provider, &self.signer, self.pin.0.clone())
+            .map_err(|_| Error::LocalMls)?;
+        MlsMessageOut::from(bundle.key_package().clone())
+            .to_bytes()
+            .map_err(|_| Error::LocalMls)
+    }
+
+    pub fn seal(
+        &self,
+        recipient: &Pin,
+        package: &[u8],
+        id: u64,
+        text: &[u8],
+    ) -> Result<Envelope, Error> {
+        let MlsMessageBodyIn::KeyPackage(package) = MlsMessageIn::tls_deserialize_exact(package)
+            .map_err(|_| Error::InvalidPackage)?
+            .extract()
+        else {
+            return Err(Error::InvalidPackage);
+        };
+        let package = package
+            .validate(self.provider.crypto(), ProtocolVersion::Mls10)
+            .map_err(|_| Error::InvalidPackage)?;
+        let leaf = package.leaf_node();
+        if !recipient.matches(leaf.credential(), leaf.signature_key().as_slice()) {
+            return Err(Error::WrongRecipient);
+        }
+
+        let config = MlsGroupCreateConfig::builder()
+            .ciphersuite(SUITE)
+            .use_ratchet_tree_extension(true)
+            .build();
+        let mut group = MlsGroup::new(&self.provider, &self.signer, &config, self.pin.0.clone())
+            .map_err(|_| Error::LocalMls)?;
+        let (_, welcome, _) = group
+            .add_members(&self.provider, &self.signer, &[package])
+            .map_err(|_| Error::LocalMls)?;
+        group
+            .merge_pending_commit(&self.provider)
+            .map_err(|_| Error::LocalMls)?;
+        group.set_aad(id.to_be_bytes().to_vec());
+        let message = group
+            .create_message(&self.provider, &self.signer, text)
+            .map_err(|_| Error::LocalMls)?;
+        Ok(Envelope {
+            id,
+            welcome: welcome.to_bytes().map_err(|_| Error::LocalMls)?.into(),
+            message: message.to_bytes().map_err(|_| Error::LocalMls)?.into(),
+        })
+    }
+
+    pub fn open(&self, sender: &Pin, envelope: &Envelope) -> Result<Vec<u8>, Error> {
+        let ProtocolMessage::PrivateMessage(message) =
+            MlsMessageIn::tls_deserialize_exact(&*envelope.message)
+                .map_err(|_| Error::InvalidMessage)?
+                .try_into_protocol_message()
+                .map_err(|_| Error::InvalidMessage)?
+        else {
+            return Err(Error::InvalidMessage);
+        };
+        let MlsMessageBodyIn::Welcome(welcome) =
+            MlsMessageIn::tls_deserialize_exact(&*envelope.welcome)
+                .map_err(|_| Error::InvalidWelcome)?
+                .extract()
+        else {
+            return Err(Error::InvalidWelcome);
+        };
+        let config = MlsGroupJoinConfig::builder()
+            .use_ratchet_tree_extension(true)
+            .build();
+        let staged = StagedWelcome::new_from_welcome(&self.provider, &config, welcome, None)
+            .map_err(|_| Error::InvalidWelcome)?;
+        if staged.members().count() != 2
+            || sender.authorizes(self.caller())
+            || ![sender, &self.pin].iter().all(|pin| {
+                staged
+                    .members()
+                    .any(|m| pin.matches(&m.credential, &m.signature_key))
+            })
+        {
+            return Err(Error::WrongRoster);
+        }
+        let mut group = staged
+            .into_group(&self.provider)
+            .map_err(|_| Error::InvalidWelcome)?;
+        let processed = group
+            .process_message(&self.provider, message)
+            .map_err(|_| Error::InvalidMessage)?;
+        let Sender::Member(index) = processed.sender() else {
+            return Err(Error::WrongSender);
+        };
+        let member = group.member_at(*index).ok_or(Error::WrongSender)?;
+        if &member.credential != processed.credential()
+            || !sender.matches(&member.credential, &member.signature_key)
+        {
+            return Err(Error::WrongSender);
+        }
+        if processed.aad() != envelope.id.to_be_bytes() {
+            return Err(Error::WrongId);
+        }
+        let ProcessedMessageContent::ApplicationMessage(application) = processed.into_content()
+        else {
+            return Err(Error::InvalidMessage);
+        };
+        Ok(application.into_bytes())
+    }
+}
