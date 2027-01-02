@@ -26,6 +26,18 @@ impl FakeVault {
 }
 
 impl Vault for FakeVault {
+    fn replace(&self, profile: &Profile, old: &Entry, new: &Entry) -> Result<(), IdentityError> {
+        let mut state = self.access()?;
+        let slot = state
+            .entries
+            .get_mut(&(profile.service, profile.account.clone()))
+            .ok_or(IdentityError::Missing)?;
+        if slot != old {
+            return Err(IdentityError::Invalid);
+        }
+        *slot = new.clone();
+        Ok(())
+    }
     fn save_new(&self, profile: &Profile, entry: &Entry) -> Result<(), IdentityError> {
         use std::collections::hash_map::Entry as Slot;
         match self
