@@ -120,6 +120,15 @@ checkpoint depends on the pinned provider version and cannot detect a
 restored backup. Request acceptance and reply deposit are separate commits;
 a crash between them can leave the request accepted without a reply.
 
+The [registered service variant](service_lifetimes.rs) runs the same four
+client phases through two independently provisioned loopback TLS routes.
+Run `cargo test --offline --locked -j1 --manifest-path experiments/mailbox/Cargo.toml nonoverlapping_clients_exchange_through_registered_services`.
+Each direction uses four service processes: submit, fetch, acknowledge and
+check for an empty queue. Restored clients verify the registered TLS and MLS
+identities and confirm the exact durable receipt before acknowledging.
+The supervisor supplies registration data and wrapping keys. The disposable
+MLS checkpoint and the gap between acceptance and reply still apply.
+
 ### Version 3 receive lifecycle
 
 For the first delivery into a new inbox, each numbered step is one
