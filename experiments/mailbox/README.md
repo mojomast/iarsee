@@ -93,6 +93,21 @@ devices with separate pins, a new KeyPackage, group, queue, inbox and keys.
 Only a new message is delivered and acknowledged there. The old head stays
 pending until its simulated expiry; the lost body is never reconstructed.
 
+`recipient_exits_before_ack` runs two native child processes with separate
+temporary databases. Each child creates both MLS devices and exits from the
+acceptance callback with the stores still open, bypassing Rust destructors.
+The parent retains the store keys and receives only public pins and ciphertext
+from the child. It independently reopens the queue and inbox:
+
+| Exit point | Durable evidence and recovery decision |
+| --- | --- |
+| After MLS open, before acceptance commit | Queue head intact, revision 2 opening marker, no accepted body. Require a new session. |
+| After acceptance commit, before confirmation or ACK | Queue head intact, revision 3 with one matching record. The recipient can request an ACK retry. |
+
+The test checks the retry decision without granting a new process access
+to the old broker session. It exercises process exit at two known boundaries.
+Machine power loss and interruption inside SQLite commit remain untested.
+
 ### Lost inbox commit result
 
 ```sh
@@ -119,7 +134,9 @@ MLS devices before confirmation. They use real temporary protected stores:
 The expected body is cleared when the pending record is dropped. This check
 requires that volatile evidence to survive the lost reply. It never rewinds
 MLS state, retries the Welcome or repeats the write. A process crash can
-lose that evidence; the experiment does not simulate a power failure.
+lose that evidence. After restart, reconciliation relies on the trusted
+inbox writer and the exact envelope in the authenticated record. The
+original in-memory body is no longer available for independent comparison.
 
 ### Lost queue ACK and recipient restart
 

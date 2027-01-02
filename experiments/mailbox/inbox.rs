@@ -17,6 +17,9 @@ use zeroize::{Zeroize, Zeroizing};
 const MAX_ENCODED: usize = MAX_BYTES * 8 + 4096;
 const VERSION: u8 = 2;
 
+#[path = "interruption.rs"]
+mod interruption;
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Record {
