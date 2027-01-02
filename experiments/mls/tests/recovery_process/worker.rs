@@ -427,7 +427,7 @@ impl Child {
         // Never drive the two TLS futures simultaneously. The child blocks on
         // stdin after each turn. Once serve has flushed the response, kill it
         // without granting the next read. No timing guess about commit order.
-        let mut server = Box::pin(listener.serve(operator));
+        let mut server = std::pin::pin!(listener.serve(operator));
         for _ in 0..64 {
             self.proceed();
             assert!(matches!(
