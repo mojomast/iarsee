@@ -3,6 +3,7 @@ use crate::{Application, Layout, Panel, Resource, SharedSuggestions, Template, T
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BundledTemplate {
     Classic,
+    Friends,
     CreativeStudio,
     Developer,
 }
@@ -11,6 +12,7 @@ impl BundledTemplate {
     pub const fn name(self) -> &'static str {
         match self {
             Self::Classic => "Classic",
+            Self::Friends => "Friends",
             Self::CreativeStudio => "Creative Studio",
             Self::Developer => "Developer",
         }
@@ -31,6 +33,13 @@ impl BundledTemplate {
                 .layout
                 .secondary
                 .push(Panel::Widget(Widget::MemberList)),
+            Self::Friends => {
+                shared.layout.secondary = vec![
+                    Panel::Widget(Widget::MemberList),
+                    Panel::Application(Application::Checklist),
+                ];
+                shared.resources.push(Resource::ChecklistHelp);
+            }
             Self::CreativeStudio => {
                 shared.theme = Theme::Studio;
                 shared
@@ -38,6 +47,11 @@ impl BundledTemplate {
                     .primary
                     .push(Panel::Application(Application::PixelBoard));
                 shared.resources.push(Resource::PixelBoardHelp);
+                shared
+                    .layout
+                    .secondary
+                    .push(Panel::Application(Application::Checklist));
+                shared.resources.push(Resource::ChecklistHelp);
             }
             Self::Developer => {
                 shared.theme = Theme::Terminal;

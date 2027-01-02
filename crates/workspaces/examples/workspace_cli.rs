@@ -1,18 +1,22 @@
-use iarsee_workspaces::{BundledTemplate, Template, Workspace, WorkspaceId, MAX_TEMPLATE_BYTES};
+use iarsee_workspaces::{
+    AppReview, BundledTemplate, Launcher, Panel, Placement, Surface, Template, Theme, WindowBounds,
+    Workspace, WorkspaceId, MAX_TEMPLATE_BYTES,
+};
 use std::{
     env,
     error::Error,
     ffi::OsStr,
     fs::{self, Metadata, OpenOptions},
     hint::black_box,
-    io::{self, BufRead, Read, Write},
+    io::{self, BufRead, Read, Seek, Write},
     path::Path,
     process::ExitCode,
     time::Instant,
 };
 
-const PRESETS: [(&str, BundledTemplate); 3] = [
+const PRESETS: [(&str, BundledTemplate); 4] = [
     ("classic", BundledTemplate::Classic),
+    ("friends", BundledTemplate::Friends),
     ("creative-studio", BundledTemplate::CreativeStudio),
     ("developer", BundledTemplate::Developer),
 ];
@@ -30,11 +34,14 @@ fn main() -> ExitCode {
 fn run() -> Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     match args.as_slice() {
-        [command, preset] if command == "export" => {
+        [command, preset] if command == "export" || command == "demo" => {
             let &(name, builtin) = PRESETS
                 .iter()
                 .find(|(name, _)| preset == OsStr::new(name))
-                .ok_or("choose classic, creative-studio, or developer")?;
+                .ok_or("choose classic, friends, creative-studio, or developer")?;
+            if command == "demo" {
+                return demo(builtin, io::stdin().lock(), io::stdout().lock());
+            }
             let filename = format!("workspace-{name}.json");
             publish_template(Path::new("."), &filename, &builtin.template())?;
             println!("Exported {filename}");
@@ -50,7 +57,7 @@ fn run() -> Result<()> {
         [command] if command == "bench" => benchmark()?,
         _ => {
             return Err(
-                "usage: workspace_cli export <classic|creative-studio|developer> \
+                "usage: workspace_cli <export|demo> <classic|friends|creative-studio|developer> \
                 | import <file> | bench"
                     .into(),
             )
@@ -124,7 +131,7 @@ fn load_template(path: &Path) -> Result<Template> {
     let mut json = Vec::new();
     file.take((MAX_TEMPLATE_BYTES + 1) as u64)
         .read_to_end(&mut json)?;
-    Ok(Template::import_json(&json)?)
+    Template::import_json(&json).map_err(|_| "invalid workspace template".into())
 }
 
 fn review_import(
@@ -149,11 +156,100 @@ fn review_import(
         return Err("import cancelled".into());
     }
 
-    let mut id = [0; 16];
-    getrandom::fill(&mut id)?;
-    let workspace = Workspace::create(WorkspaceId::new(id)?, &template);
-    serde_json::to_writer_pretty(&mut output, workspace.manifest())?;
+    let launcher = Launcher::new(&template)?;
+    writeln!(
+        review,
+        "Apps pending separate review. Stdout contains private host metadata."
+    )?;
+    serde_json::to_writer_pretty(&mut output, launcher.manifest())?;
     writeln!(output)?;
+    Ok(())
+}
+
+fn demo(builtin: BundledTemplate, mut input: impl BufRead, mut out: impl Write) -> Result<()> {
+    let template = builtin.template();
+    let mut local = Launcher::new(&template)?;
+    writeln!(
+        out,
+        "{} · suggested theme {:?}",
+        builtin.name(),
+        local.effective_theme()
+    )?;
+    for entry in local.entries().collect::<Vec<_>>() {
+        writeln!(out, "{:?}: {:?}", entry.panel, entry.placement)?;
+        let Panel::Application(app) = entry.panel else {
+            continue;
+        };
+        writeln!(
+            out,
+            "Type 'enable' for a local {app:?} sample edit, or Enter to decline. No shared access."
+        )?;
+        out.flush()?;
+        let mut reply = Vec::new();
+        input.by_ref().take(32).read_until(b'\n', &mut reply)?;
+        if !reply.is_empty() && !reply.ends_with(b"\n") {
+            return Err("incomplete or oversized app decision".into());
+        }
+        if !matches!(reply.as_slice(), b"enable\n" | b"enable\r\n") {
+            local.review(app, AppReview::Declined)?;
+            writeln!(out, "Skipped {app:?}")?;
+            continue;
+        }
+        local.review(app, AppReview::Enabled)?;
+        match local.launch(entry.panel)? {
+            Surface::PixelBoard(board) => board.paint(2, 3, 9).ok_or("invalid pixel")?,
+            Surface::Checklist(list) => list
+                .set_item(0, "Review sample", true)
+                .ok_or("invalid task")?,
+            _ => unreachable!(),
+        }
+        writeln!(out, "Edited {app:?} locally")?;
+    }
+    local.preferences_mut().compact = true;
+    local.preferences_mut().theme_override = Some(Theme::Terminal);
+    local.place(Panel::Chat, Placement::Secondary(0))?;
+    local.place(
+        Panel::Chat,
+        Placement::Detached(WindowBounds {
+            x: 20,
+            y: 20,
+            width: 720,
+            height: 480,
+        }),
+    )?;
+    writeln!(
+        out,
+        "Moved and detached Chat; local theme {:?}",
+        local.effective_theme()
+    )?;
+
+    // Ephemeral demo only. A persistent host obtains this key from its OS vault.
+    let mut key = zeroize::Zeroizing::new([0; 32]);
+    getrandom::fill(&mut *key)?;
+    let mut file = tempfile::tempfile_in(".")?;
+    file.write_all(&local.seal(&key)?)?;
+    file.rewind()?;
+    let mut bytes = Vec::new();
+    file.take((iarsee_workspaces::SEALED_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    let mut restored = Launcher::open(&key, &bytes)?;
+    restored.place(Panel::Chat, Placement::Primary(0))?;
+    writeln!(
+        out,
+        "Restored protected sample and docked Chat. Apps need fresh review."
+    )?;
+    let copy = restored.duplicate()?;
+    let imported = Launcher::import_json(&restored.export_json()?)?;
+    if copy.manifest().id() == imported.manifest().id()
+        || local.manifest().id() == imported.manifest().id()
+        || copy.export_json()? != template.export_json()?
+    {
+        return Err("workspace round trip failed".into());
+    }
+    writeln!(
+        out,
+        "Duplicated and imported with fresh identities and default personal settings."
+    )?;
     Ok(())
 }
 
@@ -182,6 +278,23 @@ mod tests {
     use super::*;
     use iarsee_workspaces::WorkspaceManifest;
     use tempfile::TempDir;
+
+    #[test]
+    fn demo_requires_a_separate_complete_decision_for_each_tool() {
+        let mut output = Vec::new();
+        demo(
+            BundledTemplate::CreativeStudio,
+            b"enable\r\n\n".as_slice(),
+            &mut output,
+        )
+        .unwrap();
+        let text = String::from_utf8(output).unwrap();
+        assert!(text.contains("Edited PixelBoard locally"));
+        assert!(text.contains("Skipped Checklist"));
+        assert!(text.contains("Restored protected sample"));
+        assert!(!text.contains("Review sample"));
+        assert!(demo(BundledTemplate::Friends, b"enable".as_slice(), io::sink()).is_err());
+    }
 
     fn fixture() -> (TempDir, &'static str, Template) {
         (

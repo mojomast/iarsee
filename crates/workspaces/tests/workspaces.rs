@@ -13,6 +13,7 @@ fn template_json() -> Value {
 fn bundled_templates_round_trip_and_activate_their_local_components() {
     for (index, builtin) in [
         BundledTemplate::Classic,
+        BundledTemplate::Friends,
         BundledTemplate::CreativeStudio,
         BundledTemplate::Developer,
     ]
@@ -47,9 +48,9 @@ fn bundled_templates_round_trip_and_activate_their_local_components() {
                 assert_eq!(board.paint(16, 15, 1), None);
                 assert_eq!(board.pixel(15, 15), Some(7));
                 assert_eq!(board.pixel(15, 16), None);
-                assert!(workspace.checklist().is_none());
+                assert!(workspace.checklist().is_some());
             }
-            BundledTemplate::Developer => {
+            BundledTemplate::Developer | BundledTemplate::Friends => {
                 let checklist = workspace.checklist_mut().unwrap();
                 assert_eq!(checklist.set_item(31, "Ship it", true), Some(()));
                 assert_eq!(checklist.set_item(31, &"é".repeat(33), true), None);

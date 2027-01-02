@@ -3,6 +3,7 @@ use iarsee_workspaces::{BundledTemplate, Template, Workspace, WorkspaceId};
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     for (index, preset) in [
         BundledTemplate::Classic,
+        BundledTemplate::Friends,
         BundledTemplate::CreativeStudio,
         BundledTemplate::Developer,
     ]

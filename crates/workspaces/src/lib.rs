@@ -3,9 +3,15 @@
 
 mod apps;
 mod bundled;
+#[cfg(not(target_family = "wasm"))]
+mod launcher;
 
 pub use apps::{Checklist, PixelBoard};
 pub use bundled::BundledTemplate;
+#[cfg(not(target_family = "wasm"))]
+pub use launcher::{
+    AppReview, Entry, LaunchError, Launcher, Placement, Surface, WindowBounds, SEALED_BYTES,
+};
 
 use serde::{Deserialize, Deserializer, Serialize};
 use std::{collections::HashSet, fmt, num::NonZeroU32};
@@ -144,7 +150,7 @@ pub struct Layout {
 }
 
 impl Layout {
-    fn panels(&self) -> impl Iterator<Item = &Panel> {
+    pub fn panels(&self) -> impl Iterator<Item = &Panel> {
         self.primary.iter().chain(&self.secondary)
     }
 }
@@ -287,6 +293,7 @@ pub struct PersonalPreferences {
     pub compact: bool,
 }
 
+/// Low-level, inert local models. Use [`Launcher`] for reviewed native app access.
 #[derive(Debug)]
 pub struct Workspace {
     manifest: WorkspaceManifest,

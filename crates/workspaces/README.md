@@ -1,15 +1,61 @@
 # Workspace templates v1
 
-`iarsee-workspaces` is a standalone, headless crate. Classic offers chat
-with channel and member lists, Creative Studio adds a local pixel board,
-and Developer adds a local checklist. All three are `BundledTemplate`
-values using the same versioned `Template` schema as imports.
+`iarsee-workspaces` is a standalone, headless crate. `BundledTemplate`
+uses the same v1 schema as imports. Classic offers chat with channel and
+member lists. Friends pairs chat and members with a planning checklist.
+Creative Studio puts Pixel Board beside chat and a checklist beside the
+channel list. Developer opens chat and a checklist with a terminal theme.
+Older v1 files retain their original tool selection and order.
+
+## Native launcher
+
+1. Preview `Template::import_json(bytes)?` and its `shared()` suggestions,
+   including each `permission_request`. After confirmation call
+   `Launcher::new(&template)?`. `Launcher::import_json` combines validation
+   and creation when the host has already reviewed the same bytes.
+2. Render `launcher.entries()` in order. `launch(panel)` returns host
+   chat/widget targets, or requires a decision for the selected app.
+   Use `review(app, AppReview::Enabled)` only after a separate local
+   choice for that app. `Declined` closes access; `Pending` asks again.
+   Enabled tools expose mutable local `Surface::PixelBoard` or
+   `Surface::Checklist` models. The host must separately authorize any
+   shared edits. No component is installed, connected or synchronized.
+3. Use `preferences_mut()` for compact mode and the personal theme override.
+   Use `place(panel, Placement::Primary(index))`, `Secondary(index)` or
+   `Detached(WindowBounds { x, y, width, height })` for moves, resizing
+   and docking. Indices are zero-based after removal. Bounds use logical
+   pixels; clamp windows to available screens in the host. `reset_layout()`
+   restores the suggested arrangement. These edits leave the shared revision
+   and `export_json()` unchanged.
+4. To edit shared defaults, clone `manifest().shared()`, change the draft,
+   validate with `Template::new`, then `update_shared(&template)`. Changes
+   clear reviews and retain personal preferences and app data, including
+   hidden apps. A customized arrangement survives while the panel set stays
+   the same. `duplicate()` and imports each generate a new random identity,
+   revision 1, default personal settings, empty models and pending reviews.
+
+### Protected local state
+
+Give each saved workspace a dedicated random 32-byte key held in the OS
+vault. `launcher.seal(&key)` returns a fixed-size `SEALED_BYTES` blob with
+a fresh random nonce, XChaCha20-Poly1305 ciphertext and authentication tag.
+The manifest, revision, local layout, preferences and app contents are all
+inside the ciphertext. Reviews and grants are absent. The host owns vault
+access, private opaque filenames, locking, atomic replacement and deletion.
+Keep keys, manifests and plaintext out of files, logs and backups. Limit
+reads to `SEALED_BYTES + 1` and pass the complete result to
+`Launcher::open(&key, &bytes)`. On failure preserve the existing slot.
+Opening validates the snapshot and starts fresh app reviews. A previously
+valid snapshot can be replayed; the API provides no rollback detection.
+
+## Portable schema and low-level models
 
 - Use `Template::import_json` to validate up to 8 KiB of input. The schema
   rejects unknown versions, fields and enum values, duplicate fields or
   components, and permission requests for absent apps. Layout order is
   preserved. Use `Template::new` to validate edits to shared suggestions.
-- Use `Workspace::create` after choosing a fresh nonzero `WorkspaceId`.
+- The original `Workspace` API gives direct model access without review.
+  Use `Workspace::create` after choosing a fresh nonzero `WorkspaceId`.
   `duplicate` copies shared suggestions into another fresh workspace at
   revision 1. `reset` replaces shared suggestions from the chosen template,
   advancing the revision if changed; preferences and local app contents
@@ -18,24 +64,27 @@ values using the same versioned `Template` schema as imports.
   theme, bundled resources, and optional permission requests. The template
   has no fields for IDs, revisions, custom text, paths, URLs, contacts,
   app contents, personal preferences, credentials, or grants. A manifest
-  has its workspace ID and revision and is for host metadata storage.
-- Imports describe bundled components; the crate performs no I/O or
-  installation. Requests carry no authorization. A host handles user
-  review, rendering, consent, persistence and any collaboration separately.
-  The local board and checklist are in-memory models.
+  contains private host metadata.
 
-From this crate's directory, run `cargo test --locked -j 1` and
+From this crate's directory, run `cargo test --locked -j 1 --all-targets` and
 `cargo run --locked -j 1 --example round_trip`.
 
 ## Local file CLI example
 
 ```text
+cargo run --locked -j 1 --example workspace_cli -- demo friends
+cargo run --locked -j 1 --example workspace_cli -- demo creative-studio
 cargo run --locked -j 1 --example workspace_cli -- export creative-studio
 cargo run --locked -j 1 --example workspace_cli -- import workspace-creative-studio.json
 cargo run --locked -j 1 --release --example workspace_cli -- bench
 ```
 
-`export` also accepts `classic` and `developer`. It writes the fixed name
+`demo` asks separately for each tool: type `enable` to perform a sample
+edit or press Enter to decline. It moves and detaches chat, saves ciphertext
+in a temporary file, restores it, docks chat and exercises duplication
+and import. The demo discards its in-memory key and temporary file on exit.
+
+`export` also accepts `classic`, `friends` and `developer`. It writes the fixed name
 `workspace-<preset>.json` in the current directory, refusing any existing
 destination. `import` reads a regular file with an 8 KiB limit and rejects
 directories, special files, and final-component symlinks. It shows the
@@ -48,7 +97,7 @@ Templates are shared suggestions for workspace presentation. The new
 workspace starts with default personal preferences and empty app state.
 Keep local preferences (such as a theme override or compact mode) separate
 from files you share. Export shares a template; the manifest printed after
-import is identified host metadata.
+import is identified host metadata. Avoid redirecting it into a file or log.
 
 `bench` reports average load time for each bundled preset over 10,000 loads.
 It measures JSON decoding, validation, and workspace initialization from
