@@ -13,6 +13,48 @@ fn pending_label(submitted_through: u64, sequence: u64) -> String {
     }
 }
 
+fn exchange_selection(pending: usize, first: Option<u64>, send: bool) -> String {
+    match (pending, first.filter(|_| send)) {
+        (0, _) => "No outgoing text.".into(),
+        (_, None) => format!("No outgoing text selected · {pending} still pending"),
+        (1, Some(id)) => format!("Selected #{id} · Waiting for your approval"),
+        (_, Some(id)) => format!(
+            "Only #{id} selected · Waiting for your approval · Other pending: {}",
+            pending - 1
+        ),
+    }
+}
+
+// Submission records intent before network I/O. Even a failed exchange can
+// leave a delivered message here if the local receipt was never committed.
+fn retry_hint(submitted_through: u64, sequence: u64, selected: bool) -> Option<&'static str> {
+    if sequence > submitted_through {
+        None
+    } else if selected {
+        Some(
+            "Retry selected. Check with your peer before confirming. Their device may have acknowledged this message even if the receipt wasn’t saved.",
+        )
+    } else {
+        Some(
+            "A failed exchange can still deliver text. Check with your peer before retrying. Use Include first message; retyping creates a new message.",
+        )
+    }
+}
+
+fn draft_hint(has_text: bool, pending: usize) -> &'static str {
+    if pending >= iarsee_delivery::MAX_PENDING {
+        if has_text {
+            "Unsaved · Outbox full. Keep a copy before clearing to exchange."
+        } else {
+            "Outbox full · Exchange the first message to make room"
+        }
+    } else if has_text {
+        "Unsaved · Queue or clear before exchange. Closing discards it."
+    } else {
+        "Queue locally to keep it after closing"
+    }
+}
+
 impl Iarsee {
     pub(in crate::ui::rooms) fn outbox_review_option(&self, op: Op, cx: &Context<Self>) -> Div {
         let (label, explanation) = if op == Op::Remember {
@@ -53,7 +95,22 @@ impl Iarsee {
                 .child(tag("OUTBOX ID", t.secondary))
                 .child(crate::native::display_pin(b.room))
         };
-        let first = |state: &Checkpoint| {
+        let plan = |state: &Checkpoint, send: bool| {
+            let first = state.pending.first().map(|m| m.sequence);
+            col()
+                .flex_none()
+                .gap_1()
+                .child(tag(
+                    if send {
+                        "NEXT EXCHANGE · SEND FIRST AND RECEIVE"
+                    } else {
+                        "NEXT EXCHANGE · RECEIVE ONLY"
+                    },
+                    if send { t.warning } else { t.accent },
+                ))
+                .child(self.panel_note(exchange_selection(state.pending.len(), first, send)))
+        };
+        let first = |state: &Checkpoint, send: bool| {
             state.pending.first().map(|item| {
                 col()
                     .id("outbox-first")
@@ -63,6 +120,10 @@ impl Iarsee {
                     .bg(rgb(t.bg))
                     .child(self.panel_note(pending_label(state.submitted_through, item.sequence)))
                     .child(Label::new(body_text(&item.body)).selectable(true))
+                    .when_some(
+                        retry_hint(state.submitted_through, item.sequence, send),
+                        |p, hint| p.child(note(hint).text_color(rgb(t.warning))),
+                    )
             })
         };
         let summary = |state: &Checkpoint| {
@@ -88,7 +149,7 @@ impl Iarsee {
             let count = pages(state);
             col().flex_none().gap_2()
                 .child(summary(state))
-                .child(note("Delivered means the peer device acknowledged the message. Its text leaves the queue. There are no read receipts."))
+                .child(note("Delivered means this device saved the peer’s acknowledgement. The text leaves the queue. There are no read receipts."))
                 .when(count == 0, |p| p.child(note("No pending or received messages.")))
                 .when(count > 0, |p| p.child(self.panel_note(format!("Pending first, then newest received · Page {} of {count}", page+1))))
                 .child(row().flex_wrap().gap_2()
@@ -139,22 +200,25 @@ impl Iarsee {
                 .child(button("Forget unsaved copy", ForgetWrite, false)),
             State::RetryWrite(write) => panel
                 .child(devices(&write.binding))
-                .child(note("Retry checks the original save and writes only if the outbox is unchanged. Closing keeps this copy in memory for this launch. Forgetting it cannot undo a completed save."))
+                .child(note("Retry checks the original save and writes only if the outbox is unchanged. It sends nothing. Closing keeps this copy in memory for this launch. Forgetting it cannot undo a completed save."))
                 .child(Label::new(write.text.to_string()).selectable(true))
                 .child(button("Retry local save", RetryWrite, true))
                 .child(button("Forget unsaved copy", ForgetWrite, false)),
             State::Ready(loaded) => {
                 let state = &loaded.state;
+                let has_draft = !rooms.name.read(cx).value().is_empty();
                 if let Some(page) = loaded.page {
-                    return panel.child(history(state, page, true));
+                    return panel
+                        .when(has_draft, |p| p.child(note("Unsaved draft · Choose Back to queue to review it. Closing discards it.").text_color(rgb(t.warning))))
+                        .child(plan(state, loaded.send))
+                        .child(history(state, page, true));
                 }
                 panel
                     .child(summary(state))
-                    .child(self.panel_field("Draft", Some("Queue locally to keep it after closing"), &rooms.name))
+                    .child(self.panel_field("Draft", Some(draft_hint(has_draft, state.pending.len())), &rooms.name))
                     .child(button("Queue locally", QueueText, false))
-                    .children(first(state))
-                    .when(state.submitted_through > state.acknowledged_through, |p| p.child(note("Check with your peer before retrying. Include the original pending message to retry it; typing it again creates a new message.").text_color(rgb(t.warning))))
-                    .child(tag(if loaded.send { "NEXT EXCHANGE · SEND FIRST AND RECEIVE" } else { "NEXT EXCHANGE · RECEIVE ONLY" }, if loaded.send { t.warning } else { t.accent }))
+                    .child(plan(state, loaded.send))
+                    .children(first(state, loaded.send))
                     .when(!state.pending.is_empty(), |p| p
                         .child(button(if loaded.send { "Switch to receive only" } else { "Include first message" }, Toggle, false)))
                     .child(note("Both devices must be online. One hosts and one joins. Review the address, device and outgoing text before connecting."))
@@ -165,12 +229,13 @@ impl Iarsee {
                     .child(button("Delete local outbox…", Delete, false))
             }
             State::Link(link) => {
+                let panel = panel.child(plan(&link.reviewed, link.send));
                 if let Some((_, description)) = &link.endpoint {
                     return panel
                         .child(devices(&link.reviewed.binding))
                         .child(self.panel_note(description.clone()))
                         .child(note("Confirm the address and fingerprints separately. This shares your LAN address and accepts up to one message into protected storage."))
-                        .when(link.send, |p| p.children(first(&link.reviewed)))
+                        .when(link.send, |p| p.children(first(&link.reviewed, link.send)))
                         .child(button(if link.send { "Confirm · Send first and receive" } else { "Confirm · Receive only" }, Connect, true));
                 }
                 if link.host {
@@ -214,13 +279,61 @@ impl Iarsee {
 
 #[cfg(test)]
 mod tests {
-    use super::pending_label;
+    use super::{draft_hint, exchange_selection, pending_label, retry_hint};
+    use iarsee_delivery::MAX_PENDING;
+
+    #[test]
+    fn receive_only_leaves_every_pending_message_out() {
+        assert_eq!(exchange_selection(0, None, false), "No outgoing text.");
+        let plan = exchange_selection(3, Some(42), false);
+        assert!(plan.contains("No outgoing text selected"));
+        assert!(plan.contains("3 still pending"));
+        assert!(!plan.contains('#'));
+    }
+
+    #[test]
+    fn selection_requires_approval_and_excludes_the_rest() {
+        let only = exchange_selection(1, Some(42), true);
+        assert!(only.contains("Selected #42"));
+        assert!(only.contains("Waiting for your approval"));
+        assert!(!only.contains("Other pending"));
+        let several = exchange_selection(3, Some(42), true);
+        assert!(several.contains("Only #42 selected"));
+        assert!(several.contains("Other pending: 2"));
+        assert!(several.contains("Waiting for your approval"));
+    }
+
+    #[test]
+    fn retry_guidance_follows_submission_and_selection() {
+        for selected in [false, true] {
+            assert_eq!(retry_hint(4, 5, selected), None);
+        }
+        let pending = retry_hint(5, 5, false).unwrap();
+        assert!(pending.contains("Include first message"));
+        assert!(pending.contains("retyping creates a new message"));
+        let retry = retry_hint(5, 5, true).unwrap();
+        assert!(retry.contains("before confirming"));
+        assert!(retry.contains("receipt wasn’t saved"));
+        assert!(!retry.contains("Include first message"));
+    }
+
+    #[test]
+    fn draft_status_uses_only_presence_and_capacity() {
+        assert!(!draft_hint(false, 0).contains("Unsaved"));
+        assert!(draft_hint(true, MAX_PENDING - 1).contains("Closing discards it"));
+        assert!(draft_hint(false, MAX_PENDING).contains("Outbox full"));
+        let full = draft_hint(true, MAX_PENDING);
+        assert!(full.contains("Unsaved"));
+        assert!(!full.contains("Queue locally"));
+    }
 
     #[test]
     fn a_submission_attempt_is_never_a_receipt() {
         assert_eq!(pending_label(4, 5), "Outgoing #5 · Queued locally");
         let attempted = pending_label(5, 5);
         assert!(attempted.contains("May have arrived"));
+        assert!(attempted.contains("Delivery unconfirmed"));
+        assert!(!attempted.contains("failed"));
         assert!(!attempted.contains("Delivered"));
     }
 }
