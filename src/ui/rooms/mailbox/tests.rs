@@ -55,7 +55,7 @@ fn click(p: &mut Panel, choice: Choice) {
 // invitations and cannot perform I/O.
 fn preview(p: &mut Panel) {
     assert!(p.choices().contains(&PasteInvite));
-    p.invitation = Some(Invitation {
+    p.stage_invitation(Invitation {
         address: "127.0.0.1:9".parse().unwrap(),
         text: Text::new("fixture".into()),
     });
@@ -68,6 +68,7 @@ fn open(local: Role, contents: Contents) -> (Panel, Fixture) {
     let pin = s.route.desktop;
     p.connect(Box::new(host.clone()));
     p.act(Op::Open, Some(pin), || None);
+    click(&mut p, SetMode(Mode::Manual));
     assert!(host.empty());
     click(&mut p, Resume);
     let (i, send, _) = host.take();
@@ -105,6 +106,7 @@ fn unavailable_has_only_close_and_no_clipboard_read() {
 fn selecting_a_role_requires_another_action_before_custody() {
     let mut p = Panel::default();
     p.act(Op::Open, Some([1; 32]), || panic!());
+    click(&mut p, SetMode(Mode::LocalOnly));
     for role in [Role::Sender, Role::Recipient] {
         click(&mut p, Select(role));
         assert!(matches!(p.screen, Screen::Create(actual) if actual==role));
@@ -144,6 +146,7 @@ fn first_setup_rechecks_owner_before_provisioning() {
         let expected = scope(Role::Sender);
         p.connect(Box::new(host.clone()));
         p.act(Op::Open, Some(expected.route.desktop), || None);
+        click(&mut p, SetMode(Mode::LocalOnly));
         click(&mut p, Setup);
         let (i, send, _) = host.take();
         assert!(matches!(i, Intent::Inspect { setup: true, .. }));
@@ -182,7 +185,7 @@ fn ack_recovery_needs_separate_approval_for_the_same_saved_head() {
     })))
     .unwrap();
     click(&mut p, Check);
-    assert!(p.choices() == [Resume, Plan(Call::SendAck(2))]);
+    assert!(p.workflow() == [Resume, Plan(Call::SendAck(2))]);
     click(&mut p, Plan(Call::SendAck(2)));
     assert!(host.empty());
     preview(&mut p);
@@ -229,7 +232,7 @@ fn local_queue_requires_preview_and_pending_is_never_retryable() {
     })))
     .unwrap();
     click(&mut p, Check);
-    assert!(p.choices() == [Resume]);
+    assert!(p.workflow() == [Resume]);
 }
 
 #[test]
@@ -250,7 +253,7 @@ fn cancel_retry_invalidates_approval_and_late_reply() {
     click(&mut p, Stop);
     assert!(stop.try_recv().is_ok());
     assert!(send.send(Event::Full).is_err());
-    assert!(p.choices() == [Resume]);
+    assert!(p.workflow() == [Resume]);
 }
 
 fn records(count: u64) -> Vec<Record> {
@@ -281,7 +284,7 @@ fn removal_requires_exact_prefix_and_keeps_latest() {
             .unwrap();
         click(&mut p, Check);
         if changed {
-            assert!(p.choices() == [Resume]);
+            assert!(p.workflow() == [Resume]);
         } else {
             assert!(p.choices().contains(&Remove));
             click(&mut p, Back);
@@ -296,7 +299,7 @@ fn interrupted_receive_blocks_removal_and_route_substitution() {
         Role::Recipient,
         Contents::Inbox(records(2), Receive::Interrupted(3)),
     );
-    assert!(p.choices() == [Resume]);
+    assert!(p.workflow() == [Resume]);
     click(&mut p, Resume);
     let (_, send, _) = host.take();
     send.send(Event::Candidate(Box::new(scope(Role::Recipient))))
@@ -316,5 +319,133 @@ fn interrupted_receive_blocks_removal_and_route_substitution() {
     .unwrap();
     click(&mut p, Check);
     assert!(p.snapshot.is_none());
-    assert!(p.choices() == [Resume]);
+    assert!(p.workflow() == [Resume]);
+}
+
+#[test]
+fn preferences_are_owner_scoped_and_never_start_work() {
+    let mut p = Panel::default();
+    let owner = [7; 32];
+    p.act(Op::Open, Some(owner), || panic!());
+    assert!(!p.choices().contains(&OpenLocal));
+    click(&mut p, SetMode(Mode::ReceiveOnly));
+    assert!(!p.choices().contains(&Select(Role::Sender)));
+    click(&mut p, PageTo(Page::Retention));
+    click(&mut p, ToggleReminder);
+    click(&mut p, Pause);
+    let prefs = p.preferences(owner);
+    assert!(prefs.paused && prefs.warn_last_slot);
+    assert!(p.preferences([1; 32]) == settings::Preferences::default());
+    let stored = serde_json::to_string(&prefs).unwrap();
+    p.restore_preferences(owner, serde_json::from_str(&stored).unwrap());
+    p.act(Op::Open, Some(owner), || panic!());
+    assert!(p.choices() == [Unpause, SetMode(Mode::Off)]);
+    click(&mut p, Unpause);
+    assert!(p.host.is_none() && matches!(p.screen, Screen::Start));
+    click(&mut p, PageTo(Page::Settings));
+    click(&mut p, SetMode(Mode::Off));
+    assert!(!p.status(owner).busy && !p.choices().contains(&OpenLocal));
+}
+
+#[test]
+fn policy_filters_each_operation_before_review() {
+    for mode in [Mode::Off, Mode::LocalOnly, Mode::ReceiveOnly, Mode::Manual] {
+        for paused in [true, false] {
+            let prefs = settings::Preferences {
+                mode,
+                paused,
+                warn_last_slot: false,
+            };
+            for call in [Call::Put(1), Call::RetrySameWire(1)] {
+                assert_eq!(
+                    prefs.allows(Role::Sender, call),
+                    !paused && mode == Mode::Manual
+                );
+                assert!(!prefs.allows(Role::Recipient, call));
+            }
+            for call in [Call::PeekAndAccept, Call::RecoverHead(1), Call::SendAck(1)] {
+                assert_eq!(
+                    prefs.allows(Role::Recipient, call),
+                    !paused && matches!(mode, Mode::ReceiveOnly | Mode::Manual)
+                );
+                assert!(!prefs.allows(Role::Sender, call));
+            }
+        }
+    }
+}
+
+#[test]
+fn exact_private_destination_and_payload_require_one_separate_approval() {
+    let (mut p, host) = open(Role::Sender, Contents::Send(Some((9, Outgoing::Queued))));
+    let call = Call::Put(9);
+    click(&mut p, Plan(call));
+    let address = "192.168.20.4:1234".parse().unwrap();
+    assert_eq!(settings::location(address), Some("Private LAN"));
+    for denied in [
+        "192.168.20.4:0",
+        "203.0.113.1:9",
+        "169.254.1.1:9",
+        "[fd00::1]:9",
+    ] {
+        assert!(settings::location(denied.parse().unwrap()).is_none());
+    }
+    p.stage_invitation(Invitation {
+        address,
+        text: Text::new("original".into()),
+    });
+    assert!(host.empty() && !p.choices().contains(&PasteInvite));
+    let run = Op::Choose(p.generation, Run);
+    p.invitation.as_mut().unwrap().address.set_port(1235);
+    p.act(run, p.owner, || panic!());
+    p.invitation.as_mut().unwrap().address = address;
+    p.invitation.as_mut().unwrap().text.push('!');
+    p.act(run, p.owner, || panic!());
+    assert!(host.empty());
+    p.invitation.as_mut().unwrap().text.pop();
+    p.act(run, p.owner, || {
+        panic!("must never read clipboard on approval")
+    });
+    p.act(run, p.owner, || panic!());
+    assert!(
+        matches!(p.slot.take(),Some(Decision::Contact(c,i)) if c==call && i.address==address && i.text.as_str()=="original")
+    );
+    let (_, reply, cancel) = host.take();
+    click(&mut p, Pause);
+    assert!(cancel.try_recv().is_ok() && reply.send(Event::Full).is_err());
+    assert!(p.snapshot.is_none() && p.invitation.is_none() && p.notice == Some(UNSURE));
+}
+
+#[test]
+fn receive_only_refuses_sender_before_opening_private_records() {
+    let mut p = Panel::default();
+    let host = Fixture::default();
+    let sender = scope(Role::Sender);
+    p.connect(Box::new(host.clone()));
+    p.act(Op::Open, Some(sender.route.desktop), || panic!());
+    click(&mut p, SetMode(Mode::ReceiveOnly));
+    click(&mut p, Resume);
+    host.take()
+        .1
+        .send(Event::Candidate(Box::new(sender)))
+        .unwrap();
+    click(&mut p, Check);
+    assert!(matches!(p.screen, Screen::Recover) && !p.choices().contains(&Verify));
+    assert!(host.empty());
+}
+
+#[test]
+fn inspection_is_passive_and_new_policy_revokes_preview() {
+    let (mut p, host) = open(Role::Sender, Contents::Send(Some((9, Outgoing::Queued))));
+    for page in [Page::Route, Page::Health, Page::Retention] {
+        click(&mut p, PageTo(page));
+        assert!(!p.choices().contains(&Plan(Call::Put(9))));
+        click(&mut p, PageTo(Page::Main));
+    }
+    click(&mut p, Plan(Call::Put(9)));
+    preview(&mut p);
+    let stale = Op::Choose(p.generation, Run);
+    click(&mut p, Pause);
+    click(&mut p, Unpause);
+    p.act(stale, p.owner, || panic!());
+    assert!(host.empty() && p.host.is_none() && p.approval.is_none());
 }

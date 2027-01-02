@@ -1,7 +1,7 @@
 //! The desktop owns one directed profile. Only the onboarding worker may
 //! access the vault. Invitations and public packages use explicit handoff.
 use super::{
-    adapter::{Call, Pin, Role, Route, Text},
+    adapter::{Call, Pin, Role, Route},
     worker::{Host, Keys, Profile},
 };
 use crate::peers::identity::mailbox::{self, Lease};
@@ -75,7 +75,7 @@ impl Host for Lease {
             && Host::retained(self, p) == Some(committed)
     }
 
-    fn take_invitation(&mut self, _: Call) -> Option<Text> {
+    fn take_invitation(&mut self, _: Call) -> Option<super::handoff::Invitation> {
         None
     }
     fn take_package(&mut self) -> Option<(u64, Vec<u8>)> {

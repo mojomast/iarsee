@@ -76,6 +76,7 @@ impl Device {
         };
         let mut panel = Panel::persistent(profile, Some(keys), Box::new(host));
         panel.act(Op::Open, Some(self.owner), || panic!("unexpected input"));
+        click(&mut panel, SetMode(Mode::Manual));
         Session {
             panel,
             route,
@@ -119,7 +120,7 @@ impl worker::Host for Approval {
                 .is_ok()
     }
 
-    fn take_invitation(&mut self, _: Call) -> Option<Text> {
+    fn take_invitation(&mut self, _: Call) -> Option<handoff::Invitation> {
         panic!("invitation must come from panel")
     }
     fn take_package(&mut self) -> Option<(u64, Vec<u8>)> {

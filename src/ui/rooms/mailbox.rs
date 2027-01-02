@@ -2,11 +2,14 @@
 use super::{Action, Context, Iarsee, Rooms, Stage, Window, keys};
 use adapter::*;
 use handoff::{Decision, Invitation, Package};
+use settings::{Contact, Settings};
+pub(in crate::ui) use settings::{Mode, Page};
 
 pub(super) mod adapter;
 mod custody;
 mod handoff;
 mod onboarding;
+pub(super) mod settings;
 #[cfg(test)]
 mod tests;
 mod view;
@@ -20,6 +23,11 @@ pub(in crate::ui) enum Op {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::ui) enum Choice {
+    SetMode(Mode),
+    PageTo(Page),
+    Pause,
+    Unpause,
+    ToggleReminder,
     Select(Role),
     Create,
     LocalCard,
@@ -69,6 +77,9 @@ enum Screen {
 
 #[derive(Default)]
 pub(super) struct Panel {
+    settings: Settings,
+    approval: Option<settings::Preview>,
+    contact: Contact,
     host: Option<Box<dyn Endpoint>>,
     generation: u64,
     owner: Option<Pin>,
@@ -98,11 +109,14 @@ impl Panel {
     }
 
     pub(super) fn close(&mut self) {
-        if self.visible()
-            && let Some(host) = self.host.as_mut()
-        {
+        // Signal cancellation before releasing the worker and its lease.
+        self.screen = Screen::Closed;
+        if let Some(host) = self.host.as_mut() {
             host.reset();
         }
+        self.settings.page = Page::Main;
+        self.approval = None;
+        self.contact = Contact::default();
         self.owner = None;
         self.host = None;
         self.slot = Default::default();
@@ -110,12 +124,15 @@ impl Panel {
         self.package = None;
         self.copy = None;
         self.snapshot = None;
-        self.screen = Screen::Closed;
         self.notice = None;
         self.generation += 1;
     }
 
     fn choices(&self) -> Vec<Choice> {
+        self.controls()
+    }
+
+    fn workflow(&self) -> Vec<Choice> {
         use Choice::*;
         if self.owner.is_none() {
             return vec![];
@@ -221,6 +238,9 @@ impl Panel {
     }
 
     fn fail(&mut self, note: &'static str) {
+        self.contact.finish(false);
+        self.approval = None;
+        self.settings.page = Page::Main;
         self.screen = if self.host.is_some() {
             Screen::Recover
         } else {
@@ -234,6 +254,20 @@ impl Panel {
     }
 
     fn start(&mut self, intent: Intent) {
+        if self.settings.prefs.mode == Mode::Off || self.settings.prefs.paused {
+            return;
+        }
+        if let Intent::Once(scope, call) = &intent {
+            if !self.settings.prefs.allows(scope.route.local, *call)
+                || self.owner != Some(scope.route.desktop)
+            {
+                self.fail("Request blocked. Review the active mailbox mode and local identity.");
+                return;
+            }
+            self.contact = Contact::Waiting(*call);
+        }
+        self.approval = None;
+        self.settings.page = Page::Main;
         if let Some(host) = self.host.as_deref_mut() {
             self.invitation = None;
             self.package = None;
@@ -248,8 +282,14 @@ impl Panel {
         if let Screen::Local(work) = &self.screen {
             match work.check(){
                 None=>self.notice=Some("Local storage is still working. Check again shortly."),
-                Some(onboarding::Reply::Failed)=>self.fail("Could not verify local setup. Check the saved device and profile before continuing. A write may have completed."),
-                Some(onboarding::Reply::Public(public))=>self.screen=Screen::Exchange(public),
+                Some(onboarding::Reply::Failed)=>self.fail("Local setup failed. Check your saved device and unlock storage. A write may have completed; try Exchange public endpoints or Open paired profile before creating anything."),
+                Some(onboarding::Reply::Public(public))=>{
+                    if public.local.role==Role::Sender && self.settings.prefs.mode==Mode::ReceiveOnly {
+                        self.fail("This endpoint is a sender. Choose Local only or Manual to continue setup.");
+                    } else {
+                        self.screen=Screen::Exchange(public);
+                    }
+                }
                 Some(onboarding::Reply::Connected{host,slot,setup})=>{
                     self.host=Some(host);
                     self.slot=slot;
@@ -263,10 +303,16 @@ impl Panel {
         };
         match work.check(owner, self.snapshot.as_ref()) {
             None => self.notice = Some("Still working. Check again or stop waiting."),
+            Some(Event::Candidate(scope))
+                if scope.route.local==Role::Sender && self.settings.prefs.mode==Mode::ReceiveOnly =>
+            {
+                self.fail("This paired profile sends only. Choose Local only to inspect it or Manual to review a submission.");
+            }
             Some(Event::Candidate(scope)) => {
                 self.screen = Screen::Compare(*scope, matches!(work.step, Step::Inspect(true)));
             }
             Some(Event::Loaded(snapshot)) => {
+                self.contact.finish(true);
                 if let Some(Decision::Export(bytes))=self.slot.take()
                     && snapshot.published && let Some(id)=snapshot.floor.checked_add(1) {
                     self.package=Some(Package{id,bytes});
@@ -276,12 +322,12 @@ impl Panel {
                 self.screen = Screen::Manage;
             }
             Some(Event::Reviewed(review)) => self.screen = Screen::Removal(*review),
-            Some(Event::Unavailable) => self.fail("Endpoint unavailable. Check local provisioning and restore the saved device."),
-            Some(Event::NeedsNewSession) => self.fail("Private session unavailable. Arrange a new verified session. Keep the existing store."),
-            Some(Event::Changed) => self.fail("Identity or store changed. Compare the route again."),
-            Some(Event::Full) => self.fail("Capacity reached. Reopen to review older local receipts."),
+            Some(Event::Unavailable) => self.fail("Local worker unavailable. Close the panel, restore the original saved device and open its paired profile again."),
+            Some(Event::NeedsNewSession) => self.fail("This package cannot be opened again. Reopen the profile and independently review replacement with your peer. Do not acknowledge an interrupted opening."),
+            Some(Event::Changed) => self.fail("Review expired or the route, message or store changed. Reopen and compare all fingerprints. Stop if any differ."),
+            Some(Event::Full) => self.fail("Capacity reached. Reopen and check Retention. If the sender cannot retire more packages, stop and arrange a new profile."),
             Some(Event::Uncertain) => self.fail(UNSURE),
-            Some(Event::MissingInput) => self.fail("Fresh invitation or reviewed package unavailable. Reopen after local provisioning."),
+            Some(Event::MissingInput) => self.fail("Missing or reused invitation or package. Reopen, request a fresh code from its issuer and check the route."),
             Some(Event::Reconcile) => self.fail("Storage outcome uncertain. The host must reconcile the independent revision before reuse. Never roll it back."),
         }
     }
@@ -290,6 +336,9 @@ impl Panel {
         use Choice::*;
         let Op::Choose(generation, choice) = op else {
             if !self.visible() {
+                if let Some(pin) = owner {
+                    self.restore_preferences(pin, self.preferences(pin));
+                }
                 self.owner = owner;
                 self.screen = Screen::Start;
                 self.generation += 1;
@@ -300,12 +349,26 @@ impl Panel {
             return;
         }
         self.generation += 1;
-        self.notice = None;
+        if !matches!(choice, PageTo(_) | ToggleReminder) {
+            self.notice = None;
+        }
         let Some(owner) = owner.filter(|p| Some(*p) == self.owner) else {
             self.close();
             return;
         };
         match choice {
+            SetMode(mode) => {
+                if mode != self.settings.prefs.mode {
+                    self.configure(owner, mode, false);
+                } else {
+                    self.settings.page = Page::Main;
+                }
+            }
+            Pause | Unpause => self.configure(owner, self.settings.prefs.mode, choice == Pause),
+            PageTo(page) => self.settings.page = page,
+            ToggleReminder => {
+                self.settings.prefs.warn_last_slot = !self.settings.prefs.warn_last_slot
+            }
             Select(role) => self.screen = Screen::Create(role),
             Create | LocalCard | OpenLocal | Pair => {
                 let request = match (choice, std::mem::take(&mut self.screen)) {
@@ -353,13 +416,18 @@ impl Panel {
                 }
             }
             PasteInvite => {
-                self.invitation = self
+                self.approval = None;
+                self.invitation = None;
+                if let Some(invitation) = self
                     .snapshot
                     .as_ref()
-                    .and_then(|s| Invitation::parse(paste()?, s.scope.route));
+                    .and_then(|s| Invitation::parse(paste()?, s.scope.route))
+                {
+                    self.stage_invitation(invitation);
+                }
                 if self.invitation.is_none() {
                     self.notice = Some(
-                        "Use a fresh loopback invitation for this service and mailbox TLS identity.",
+                        "Invitation refused. Check expiry, permitted network, service and mailbox TLS identity. Ask the operator for a fresh invitation.",
                     );
                 }
             }
@@ -393,6 +461,7 @@ impl Panel {
                 }
             }
             Back => {
+                self.approval = None;
                 self.invitation = None;
                 self.screen = if self.snapshot.is_some() {
                     Screen::Manage
@@ -404,7 +473,11 @@ impl Panel {
                 Some(body) => self.screen = Screen::Draft(body),
                 None => self.notice = Some("Paste nonblank message text up to 4,096 UTF-8 bytes."),
             },
-            Plan(call) => self.screen = Screen::Network(call),
+            Plan(call) => {
+                self.invitation = None;
+                self.approval = None;
+                self.screen = Screen::Network(call);
+            }
             Publish => {
                 if let Some(s) = &self.snapshot {
                     self.start(Intent::Publish(s.scope));
@@ -444,7 +517,7 @@ impl Panel {
                         if self
                             .invitation
                             .take()
-                            .is_some_and(|i| self.slot.put(Decision::Contact(call, i.text))) =>
+                            .is_some_and(|i| self.slot.put(Decision::Contact(call, i))) =>
                     {
                         self.start(Intent::Once(scope, call))
                     }
