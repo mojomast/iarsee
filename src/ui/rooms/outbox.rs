@@ -34,6 +34,7 @@ pub(in crate::ui) enum Op {
     Forget,
     QueueText,
     RetryWrite,
+    ForgetWrite,
     History,
     Page(usize),
     Toggle,
@@ -223,29 +224,57 @@ fn history_order(page: usize, pages: usize) -> Vec<Target> {
     order
 }
 
-// Retain the exact request and the lease until an ambiguous write can be
-// checked. A retry must never allocate the next sequence or a second attempt.
-struct LocalWrite {
-    loaded: Box<Loaded>,
+// Keep the recovery copy independent of the worker so Stop waiting cannot
+// destroy it. A retry reopens the original binding under a fresh lease.
+#[derive(Clone)]
+pub(super) struct LocalWrite {
+    binding: Binding,
+    sequence: u64,
+    revision: u64,
     attempt: iarsee_delivery::Attempt,
     text: Zeroizing<String>,
 }
 
 impl LocalWrite {
-    fn commit(mut self) -> Reply {
-        let loaded = &mut self.loaded;
-        let result = loaded.queue.enqueue(
-            loaded.state.next_sequence,
-            self.attempt,
-            self.text.as_bytes(),
-            false,
-        );
+    fn saved(&self, state: &Checkpoint) -> bool {
+        state.binding == self.binding
+            && state.pending.iter().any(|item| {
+                item.sequence == self.sequence
+                    && item.attempt == self.attempt
+                    && item.body.as_bytes() == self.text.as_bytes()
+            })
+    }
+
+    fn retry(self) -> Reply {
+        match store::open(self.binding.local_pin, self.binding, false)
+            .and_then(|(queue, lease)| Loaded::read(queue, lease))
+        {
+            Ok(loaded) => self.commit(loaded),
+            Err(_) => Reply::RetryWrite(self),
+        }
+    }
+
+    fn commit(self, mut loaded: Box<Loaded>) -> Reply {
+        if self.saved(&loaded.state) {
+            loaded.send = false;
+            return Reply::Queued(loaded);
+        }
+        if loaded.state.binding != self.binding
+            || loaded.state.revision != self.revision
+            || loaded.state.next_sequence != self.sequence
+        {
+            return Reply::RetryWrite(self);
+        }
+        let result = loaded
+            .queue
+            .enqueue(self.sequence, self.attempt, self.text.as_bytes(), false);
         if matches!(result, Ok(OutboundStatus::Queued))
             && let Ok(state) = Loaded::snapshot(&loaded.queue)
+            && self.saved(&state)
         {
             loaded.state = state;
             loaded.send = false;
-            Reply::Queued(self.loaded)
+            Reply::Queued(loaded)
         } else {
             Reply::RetryWrite(self)
         }
@@ -365,7 +394,7 @@ impl Screen {
             State::Create(_, None) => vec![b(Create)],
             State::Review(_) => vec![b(Reveal)],
             State::Preview(state, page) => history_order(*page, pages(state)),
-            State::RetryWrite(_) => vec![b(RetryWrite)],
+            State::RetryWrite(_) => vec![b(RetryWrite), b(ForgetWrite)],
             State::Ready(loaded) => {
                 let mut order = Vec::new();
                 if let Some(page) = loaded.page {
@@ -449,7 +478,11 @@ impl Rooms {
                         self.identity
                             .track_cancelled_outbox(job.task.abort_handle());
                     }
-                    Some(job.work.stopped().into())
+                    if self.unconfirmed_save.is_some() {
+                        Some("Save unconfirmed. Reopen the same outbox this launch to check the text.".into())
+                    } else {
+                        Some(job.work.stopped().into())
+                    }
                 }
                 State::RetryWrite(_) => Some(format!("Local save unconfirmed. {UNCERTAIN}")),
                 _ => None,
@@ -593,14 +626,22 @@ impl Rooms {
                     store::delete(pin, binding, revision).map(|()| Reply::Deleted)
                 });
             }
-            (RetryWrite, Some(State::RetryWrite(_))) => {
+            (ForgetWrite, Some(State::RetryWrite(_))) => {
+                self.unconfirmed_save = None;
+                self.close_outbox(window, cx);
+                self.status = Some(
+                    "Forgot the in-memory copy. Check the outbox before entering the text again."
+                        .into(),
+                );
+            }
+            (RetryWrite, Some(State::RetryWrite(write))) if write.binding.local_pin == pin => {
                 let Some(screen) = self.outbox.take() else {
                     return Err(INVALID.into());
                 };
                 let State::RetryWrite(write) = screen.0 else {
                     return Err(INVALID.into());
                 };
-                self.outbox_work(move || Ok(write.commit()));
+                self.outbox_work(move || Ok(write.retry()));
             }
             (QueueText | Host | Join, Some(State::Ready(loaded))) => {
                 let text = Zeroizing::new(self.name.read(cx).value().to_string());
@@ -628,11 +669,14 @@ impl Rooms {
                 };
                 if op == QueueText {
                     let write = LocalWrite {
-                        loaded,
+                        binding: loaded.state.binding,
+                        sequence: loaded.state.next_sequence,
+                        revision: loaded.state.revision,
                         attempt,
                         text,
                     };
-                    self.outbox_work(move || Ok(write.commit()));
+                    self.unconfirmed_save = Some(write.clone());
+                    self.outbox_work(move || Ok(write.commit(loaded)));
                 } else {
                     self.clear_setup(window, cx);
                     let Loaded {
@@ -699,6 +743,12 @@ impl Rooms {
         window: &mut Window,
         cx: &mut Context<Iarsee>,
     ) -> bool {
+        if self.unconfirmed_save.as_ref().is_some_and(|w| {
+            !self.identity.saved(&self.service)
+                || self.service.device_pin() != Some(w.binding.local_pin)
+        }) {
+            self.unconfirmed_save = None;
+        }
         let Some(screen) = self.outbox.as_deref_mut() else {
             return false;
         };
@@ -749,10 +799,24 @@ impl Rooms {
             }
             Ok(Reply::Loaded(loaded)) => {
                 self.clear_setup(window, cx);
-                self.show_outbox(State::Ready(loaded));
-                "Offline · Opening the outbox sends nothing.".into()
+                if let Some(write) = &self.unconfirmed_save
+                    && write.binding == loaded.state.binding && !write.saved(&loaded.state)
+                {
+                    self.identity.offline_review.forget();
+                    self.show_outbox(State::RetryWrite(write.clone()));
+                    "Needs attention · The previous local save is unconfirmed. Nothing was retried.".into()
+                } else {
+                    let confirmed = self.unconfirmed_save.take().is_some_and(|w| w.saved(&loaded.state));
+                    self.show_outbox(State::Ready(loaded));
+                    if confirmed {
+                        "Previous save confirmed · The original message is in the queue.".into()
+                    } else {
+                        "Offline · Opening the outbox sends nothing.".into()
+                    }
+                }
             }
             Ok(Reply::Queued(loaded)) => {
+                self.unconfirmed_save = None;
                 self.clear_setup(window, cx);
                 self.show_outbox(State::Ready(loaded));
                 "Queued locally · Nothing sent. The next exchange starts in receive-only mode.".into()
@@ -797,6 +861,79 @@ mod tests {
         local_pin: [2; 32],
         peer_pin: [3; 32],
     };
+
+    #[test]
+    fn cancelled_save_reopens_without_reusing_a_sequence_or_replacing_other_text() {
+        use super::{Loaded, LocalWrite, Queue, Zeroizing};
+        use iarsee_private_store::Store;
+        use std::{fs, path::Path};
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("outbox-test-{:032x}", rand::random::<u128>()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("queue");
+        let key = [41; 32];
+        let initial = Queue::open(Store::open(&path, key).unwrap(), OUTBOX, true).unwrap();
+        let request = LocalWrite {
+            binding: OUTBOX,
+            sequence: 1,
+            revision: initial.checkpoint().unwrap().revision,
+            attempt: [7; 16],
+            text: Zeroizing::new("one local save".to_owned()),
+        };
+        drop(initial);
+        let reopen = || {
+            let lease = fs::File::options()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(dir.join("lock"))
+                .unwrap();
+            lease.try_lock().unwrap();
+            let store = Store::open_existing(&path, key).unwrap();
+            Loaded::read(Queue::open(store, OUTBOX, false).unwrap(), lease).unwrap()
+        };
+        // Cancellation before commit: retained text is available, no automatic save.
+        let first = reopen();
+        assert!(first.state.pending.is_empty());
+        assert!(!request.saved(&first.state));
+        // Lost completion after commit: the same retry only confirms the original.
+        drop(request.clone().commit(first));
+        let Reply::Queued(confirmed) = request.clone().commit(reopen()) else {
+            panic!()
+        };
+        assert!(!confirmed.send);
+        assert_eq!(confirmed.state.revision, request.revision + 1);
+        assert_eq!(confirmed.state.pending.len(), 1);
+        assert!(request.saved(&confirmed.state));
+        drop(confirmed);
+        for changed in [
+            LocalWrite {
+                attempt: [8; 16],
+                ..request.clone()
+            },
+            LocalWrite {
+                text: Zeroizing::new("changed".to_owned()),
+                ..request.clone()
+            },
+            LocalWrite {
+                binding: Binding {
+                    room: [9; 32],
+                    ..OUTBOX
+                },
+                ..request.clone()
+            },
+            LocalWrite {
+                sequence: 2,
+                ..request.clone()
+            },
+        ] {
+            assert!(matches!(changed.commit(reopen()), Reply::RetryWrite(_)));
+        }
+        assert_eq!(reopen().state.pending.len(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn remembered_preview_requires_the_same_pair_in_a_chat() {

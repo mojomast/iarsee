@@ -126,9 +126,11 @@ impl Iarsee {
                 })
                 .child(history(state, *page, false)),
             State::RetryWrite(write) => panel
-                .child(note("Retry the same save to avoid a duplicate. Closing discards this unsaved view. Check the queue before entering the text again."))
+                .child(devices(&write.binding))
+                .child(note("Retry checks the original save and writes only if the outbox is unchanged. Closing keeps this copy in memory for this launch. Forgetting it cannot undo a completed save."))
                 .child(Label::new(write.text.to_string()).selectable(true))
-                .child(button("Retry local save", RetryWrite, true)),
+                .child(button("Retry local save", RetryWrite, true))
+                .child(button("Forget unsaved copy", ForgetWrite, false)),
             State::Ready(loaded) => {
                 let state = &loaded.state;
                 if let Some(page) = loaded.page {
