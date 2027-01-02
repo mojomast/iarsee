@@ -1,5 +1,13 @@
 use super::*;
 
+#[derive(Clone, Copy)]
+enum ChatCopy {
+    Saved,
+    Previous,
+    Live,
+    Disconnected,
+}
+
 impl Iarsee {
     pub(in crate::ui) fn room_panel(&self, cx: &Context<Self>) -> Div {
         let rooms = &self.rooms;
@@ -35,6 +43,34 @@ impl Iarsee {
         if let Some(screen) = &rooms.outbox {
             return self.outbox_panel(panel, screen, cx);
         }
+        if let Some(review) = &rooms.chat_review {
+            let kind = if matches!(rooms.stage, Stage::Chat(_)) {
+                ChatCopy::Live
+            } else {
+                ChatCopy::Disconnected
+            };
+            return panel
+                .child(tag("CURRENT CHAT · READ ONLY", t.accent))
+                .child(note(
+                    "← Newer · → Older · Page Up and Page Down scroll within a page.",
+                ))
+                .when(rooms.unread, |panel| {
+                    panel.child(
+                        note("New messages arrived. Go back to chat and choose Show unread.")
+                            .text_color(rgb(t.warning)),
+                    )
+                })
+                .when(
+                    matches!(rooms.sharing, Sharing::Active | Sharing::Pending),
+                    |panel| {
+                        panel.child(
+                            note("App sharing is still active or awaiting approval.")
+                                .text_color(rgb(t.warning)),
+                        )
+                    },
+                )
+                .child(self.chat_copy(&review.lines, review.page, kind, cx));
+        }
         if let Some((previous, page)) = rooms.previous_view() {
             return panel
                 .child(tag("PREVIOUS CHAT · READ ONLY", t.accent))
@@ -54,7 +90,7 @@ impl Iarsee {
                             .child(Label::new(previous.draft.to_string()).selectable(true)),
                     )
                 })
-                .child(self.chat_copy(&previous.lines, page, false, cx));
+                .child(self.chat_copy(&previous.lines, page, ChatCopy::Previous, cx));
         }
         match &rooms.stage {
             Stage::Home if rooms.identity.recovery.is_some() && rooms.identity.busy().is_none() => {
@@ -72,7 +108,7 @@ impl Iarsee {
                         Recovery::Visible(_, Content::Draft(text), _) => callout()
                             .child(Label::new(text.to_string()).selectable(true))
                             .child(note("Copying text may leave it in clipboard history.")),
-                        Recovery::Visible(_, Content::Chat(lines), page) => self.chat_copy(lines, *page, true, cx),
+                        Recovery::Visible(_, Content::Chat(lines), page) => self.chat_copy(lines, *page, ChatCopy::Saved, cx),
                         Recovery::ConfirmDelete(_, content) => note(match content {
                             Content::Draft(_) => "Delete this local draft and its vault key? This cannot be undone. Backups may retain copies.",
                             Content::Chat(_) => "Delete the entire saved chat and its vault key? This cannot be undone. Backups may retain copies.",
@@ -187,6 +223,7 @@ impl Iarsee {
             Stage::Connecting => panel.child(note("Connecting to the verified host…")),
             Stage::Chat(peer) => panel
                 .child(tag(format!("{}  /  Direct TLS  ·  {peer}",rooms.preset.name()), t.accent).truncate())
+                .when(rooms.can_review_chat(), |panel| panel.child(self.review_chat_button(cx)))
                 .child(note("Hiding closes read-only windows while chat and app sharing continue. Return with /rooms. Leaving clears live chat and the composer. Saved copies stay on this device."))
                 .child(self.room_tabs(cx))
                 .child(match rooms.apps.tab {
@@ -208,10 +245,11 @@ impl Iarsee {
                 let draft = rooms.message.read(cx).value();
                 panel
                     .child(tag(format!("Disconnected from {peer}"), t.warning))
+                    .when(rooms.can_review_chat(), |panel| panel.child(self.review_chat_button(cx)))
                     .child(self.panel_note(reason.to_string()))
                     .child(note("The last 128 chat lines and draft stay in memory until discarded. Unconfirmed messages may already have arrived."))
                     .when(rooms.can_review_unconfirmed(), |panel| panel.child(button("Review unconfirmed messages", Action::ReviewUnconfirmed, false)))
-                    .when(rooms.previous.is_some(), |panel| panel.child(button("Previous chat", Action::PreviousChat, false)))
+                    .when_some(rooms.previous.as_ref(), |panel, previous| panel.child(self.previous_chat_button(previous, cx)))
                     .when(rooms.can_retry(), |panel| panel
                         .child(self.panel_note(format!("Reconnect within 10 minutes using the same devices and a fresh invitation. Attempts left on this device: {}. Cancelled connections count.", rooms.service.retry_attempts_left())))
                         .child(row().gap_2()
@@ -257,17 +295,65 @@ impl Iarsee {
             .child(crate::native::display_pin(binding.peer_pin))
     }
 
-    fn chat_copy(&self, lines: &[Line], page: usize, saved: bool, cx: &Context<Self>) -> Div {
+    fn review_chat_button(&self, cx: &Context<Self>) -> Div {
+        let unread = self.rooms.unread;
+        let expired = unread
+            && !self
+                .rooms
+                .lines
+                .iter()
+                .any(|line| matches!(line.source, LineSource::Peer));
+        row()
+            .flex_wrap()
+            .gap_2()
+            .child(self.room_button(
+                if unread && !expired {
+                    "Show unread"
+                } else {
+                    "Review chat"
+                },
+                Action::ReviewChat,
+                unread,
+                cx,
+            ))
+            .child(self.panel_note(if expired {
+                "Unread text is outside the last 128 messages. Review clears the marker."
+            } else if unread {
+                "Open a read-only review and clear this chat’s unread marker."
+            } else {
+                "Read the last 128 messages by page."
+            }))
+    }
+
+    fn previous_chat_button(&self, previous: &PreviousChat, cx: &Context<Self>) -> Stateful<Div> {
+        self.room_button(
+            if previous.unread {
+                "Previous chat · Unread"
+            } else {
+                "Previous chat"
+            },
+            Action::PreviousChat,
+            false,
+            cx,
+        )
+    }
+
+    fn chat_copy(&self, lines: &[Line], page: usize, kind: ChatCopy, cx: &Context<Self>) -> Div {
         let t = &self.ws.theme;
         let pages = lines.len().div_ceil(CHAT_PAGE).max(1);
-        let title = if saved {
-            "Saved chat"
-        } else {
-            "Interrupted chat"
+        let title = match kind {
+            ChatCopy::Saved => "Saved chat",
+            ChatCopy::Previous => "Interrupted chat",
+            ChatCopy::Live => "Connected · Snapshot",
+            ChatCopy::Disconnected => "Disconnected · Snapshot",
         };
         col().flex_none().gap_2()
             .child(self.panel_note(format!("{title} · {} messages · Newest first · Page {} of {pages}", lines.len(), page + 1)))
-            .child(self.panel_note("Receipts here won’t update. Unconfirmed messages may have arrived. Copying text may leave it in clipboard history."))
+            .child(self.panel_note(if matches!(kind, ChatCopy::Live) {
+                "Chat continues. Go back to see new messages and receipts. Copying text may leave it in clipboard history."
+            } else {
+                "Receipts here won’t update. Unconfirmed messages may have arrived. Copying text may leave it in clipboard history."
+            }))
             .child(row().gap_2()
                 .when(page > 0, |row| row.child(self.room_button("Newer", Action::ChatPage(page - 1), false, cx)))
                 .when(page + 1 < pages, |row| row.child(self.room_button("Older", Action::ChatPage(page + 1), false, cx))))
@@ -275,6 +361,8 @@ impl Iarsee {
                 let label = match line.source {
                     Source::Peer => "Peer",
                     Source::LocalDelivered => "You · Delivered to device",
+                    Source::LocalUnconfirmed if matches!(kind, ChatCopy::Live) => "You · Sent · Awaiting device receipt",
+                    Source::LocalQueued if matches!(kind, ChatCopy::Live) => "You · Queued · Waiting to send",
                     Source::LocalUnconfirmed => "You · Sent · Delivery unconfirmed",
                     Source::LocalQueued => "You · Submission unconfirmed",
                 };
@@ -290,8 +378,8 @@ impl Iarsee {
             .when(self.rooms.preset == BundledTemplate::Friends, |panel| {
                 panel.child(self.panel_note("Planning together? Open Checklist to share tasks once both devices approve."))
             })
-            .when(self.rooms.previous.is_some(), |panel| {
-                panel.child(self.room_button("Previous chat", Action::PreviousChat, false, cx))
+            .when_some(self.rooms.previous.as_ref(), |panel, previous| {
+                panel.child(self.previous_chat_button(previous, cx))
             })
             .child(self.room_messages(peer, false))
             .child(self.panel_field(
@@ -390,7 +478,7 @@ impl Iarsee {
                 )
                 .into_any_element();
         }
-        if self.rooms.previous_view().is_some() {
+        if self.rooms.chat_review.is_some() || self.rooms.previous_view().is_some() {
             return self
                 .room_button("Back to current chat", Action::Cancel, false, cx)
                 .into_any_element();

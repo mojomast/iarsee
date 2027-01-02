@@ -36,6 +36,18 @@ fn chat_pages(len: usize, page: usize) -> Vec<Target> {
     buttons
 }
 
+impl ChatReview {
+    fn arrow(&self, key: &str) -> Option<Action> {
+        match key {
+            "left" if self.page > 0 => Some(Action::ChatPage(self.page - 1)),
+            "right" if self.page + 1 < self.lines.len().div_ceil(CHAT_PAGE) => {
+                Some(Action::ChatPage(self.page + 1))
+            }
+            _ => None,
+        }
+    }
+}
+
 fn grid_step(action: Action, key: &str) -> Option<Action> {
     let (mut x, mut y, side) = match action {
         Action::Paint(x, y) => (x, y, 16),
@@ -128,6 +140,9 @@ impl Rooms {
         if let Some(op) = control {
             order.push(Target::Button(Action::Outbox(op)));
         }
+        if self.can_review_chat() {
+            order.push(Target::Button(Action::ReviewChat));
+        }
         order
     }
 
@@ -137,8 +152,16 @@ impl Rooms {
         if let Some(screen) = &self.outbox {
             return screen.order();
         }
-        if let Some((previous, page)) = self.previous_view() {
-            let mut order = chat_pages(previous.lines.len(), page);
+        if let Some((len, page)) = self
+            .chat_review
+            .as_ref()
+            .map(|review| (review.lines.len(), review.page))
+            .or_else(|| {
+                self.previous_view()
+                    .map(|(previous, page)| (previous.lines.len(), page))
+            })
+        {
+            let mut order = chat_pages(len, page);
             order.push(Button(Cancel));
             return order;
         }
@@ -321,8 +344,8 @@ impl Iarsee {
                 | Recover(_) | RevealCopy | DeleteCopy | ConfirmDeleteCopy => {
                     Some(-self.dialog_scroll.max_offset().y)
                 }
-                Create | Join | ChatPage(_) | ReviewUnconfirmed | PreviousChat | HostAgain
-                | JoinAgain | Tab(_) => Some(px(0.)),
+                Create | Join | ChatPage(_) | ReviewChat | ReviewUnconfirmed | PreviousChat
+                | HostAgain | JoinAgain | Tab(_) => Some(px(0.)),
                 _ => None,
             };
             if let Some(y) = y {
@@ -367,6 +390,8 @@ impl Iarsee {
             | (Action::Join | Action::JoinAgain, Stage::Join) => Some(Target::Input(Field::Name)),
             (Action::Edit, Stage::Create) => Some(Target::Input(Field::Card)),
             (Action::Edit, Stage::Join) => Some(Target::Input(Field::Invite)),
+            // The first send adds Review chat. Keep focus in the new composer.
+            (Action::Send, Stage::Chat(_)) => Some(Target::Input(Field::Message)),
             (Action::Tab(tab), Stage::Chat(_)) => Some(Target::Button(Action::Tab(tab))),
             _ => self.rooms.keyboard.filter(|target| order.contains(target)),
         };
@@ -393,6 +418,13 @@ impl Iarsee {
                 true
             }
             name if !key.modifiers.shift => {
+                if self.menu.is_none()
+                    && let Some(review) = &self.rooms.chat_review
+                    && let Some(action) = review.arrow(name)
+                {
+                    self.room_action(action, window, cx);
+                    return true;
+                }
                 if let Some(target @ Target::Button(action)) = self.rooms.keyboard
                     && self.rooms.focus_order().contains(&target)
                 {
@@ -439,5 +471,32 @@ impl Iarsee {
                 self.rooms.keyboard == Some(Target::Button(action)),
                 |button| button.border_1().border_color(rgb(self.ws.theme.text)),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn review_arrows_and_tab_buttons_agree_at_both_ends_and_in_the_middle() {
+        let lines = (0..2 * CHAT_PAGE + 1)
+            .map(|i| RoomLine {
+                source: LineSource::Peer,
+                text: i.to_string(),
+            })
+            .collect();
+        let mut review = ChatReview::open(&lines, &mut false).unwrap();
+        for page in [0, 1, 2, 1, 0] {
+            review.navigate(Action::ChatPage(page));
+            let actions = [review.arrow("left"), review.arrow("right")]
+                .into_iter()
+                .flatten()
+                .map(Target::Button)
+                .collect::<Vec<_>>();
+            assert!(actions == chat_pages(review.lines.len(), page));
+            assert_eq!(actions.len(), if page == 1 { 2 } else { 1 });
+            assert!(review.arrow("pagedown").is_none());
+        }
     }
 }

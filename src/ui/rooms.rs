@@ -58,6 +58,7 @@ pub(super) enum Action {
     DeleteCopy,
     ConfirmDeleteCopy,
     ReviewUnconfirmed,
+    ReviewChat,
     HostAgain,
     JoinAgain,
     PreviousChat,
@@ -148,20 +149,6 @@ impl Stage {
         }
     }
 
-    fn shows_transcript(&self, visible: bool, tab: Option<Panel>, reviewing_copy: bool) -> bool {
-        visible
-            && tab.is_none()
-            && !reviewing_copy
-            && matches!(
-                self,
-                Self::Chat(_)
-                    | Self::Disconnected {
-                        reviewing: false,
-                        ..
-                    }
-            )
-    }
-
     fn active(&self) -> bool {
         matches!(
             self,
@@ -230,16 +217,56 @@ impl RoomLine {
     }
 }
 
+// Keep page boundaries stable while live text and receipts continue to arrive.
+struct ChatReview {
+    lines: Vec<Line>,
+    page: usize,
+}
+
+impl ChatReview {
+    fn open(lines: &VecDeque<RoomLine>, unread: &mut bool) -> Option<Self> {
+        if lines.is_empty() {
+            return None;
+        }
+        let lines: Vec<_> = lines.iter().map(RoomLine::snapshot).collect();
+        let page = review_start(&lines, unread);
+        Some(Self { lines, page })
+    }
+
+    fn navigate(&mut self, action: Action) {
+        if let Action::ChatPage(page) = action
+            && page < self.lines.len().div_ceil(CHAT_PAGE)
+        {
+            self.page = page;
+        }
+    }
+}
+
+// Only an explicit review consumes the local hint. Newer outgoing messages
+// may have pushed even the newest peer message beyond the first page.
+fn review_start(lines: &[Line], unread: &mut bool) -> usize {
+    if std::mem::take(unread) {
+        return lines
+            .iter()
+            .rev()
+            .position(|line| line.source == Source::Peer)
+            .unwrap_or(0)
+            / CHAT_PAGE;
+    }
+    0
+}
+
 // Never reuse the previous session's local message IDs or composer. In
 // particular a receipt for message 1 in a new session cannot settle an old 1.
 struct PreviousChat {
     lines: Vec<Line>,
     draft: Zeroizing<String>,
     page: Option<usize>,
+    unread: bool,
 }
 
 impl PreviousChat {
-    fn capture(lines: &mut VecDeque<RoomLine>, draft: &str) -> Option<Self> {
+    fn capture(lines: &mut VecDeque<RoomLine>, draft: &str, unread: bool) -> Option<Self> {
         if lines.is_empty() && draft.is_empty() {
             return None;
         }
@@ -247,6 +274,7 @@ impl PreviousChat {
             lines: lines.drain(..).map(|line| line.snapshot()).collect(),
             draft: Zeroizing::new(draft.to_owned()),
             page: None,
+            unread,
         })
     }
 }
@@ -259,6 +287,7 @@ pub(super) struct Rooms {
     binding: Option<Binding>,
     retry_peer: Option<String>,
     previous: Option<PreviousChat>,
+    chat_review: Option<ChatReview>,
     stage: Stage,
     name: Entity<InputState>,
     ip: Entity<InputState>,
@@ -293,6 +322,22 @@ impl Rooms {
         Some((previous, previous.page?))
     }
 
+    fn can_review_chat(&self) -> bool {
+        !self.lines.is_empty()
+            && self.chat_review.is_none()
+            && self.previous_view().is_none()
+            && self.outbox.is_none()
+            && self.apps.tab.is_none()
+            && matches!(
+                self.stage,
+                Stage::Chat(_)
+                    | Stage::Disconnected {
+                        reviewing: false,
+                        ..
+                    }
+            )
+    }
+
     fn can_review_unconfirmed(&self) -> bool {
         matches!(
             self.stage,
@@ -315,6 +360,7 @@ impl Rooms {
                 && this.overlay == Some(Overlay::Rooms)
                 && matches!(this.rooms.stage, Stage::Chat(_))
                 && this.rooms.apps.tab.is_none()
+                && this.rooms.chat_review.is_none()
                 && this.rooms.previous_view().is_none()
                 && this.rooms.outbox.is_none()
             {
@@ -330,6 +376,7 @@ impl Rooms {
             binding: None,
             retry_peer: None,
             previous: None,
+            chat_review: None,
             stage: Stage::Home,
             name: cx.new(|cx| InputState::new(window, cx)),
             ip: cx.new(|cx| InputState::new(window, cx)),
@@ -384,6 +431,7 @@ impl Rooms {
         self.identity.discard_result();
         self.keyboard = None;
         self.back_to_interruption(window, cx);
+        self.chat_review = None;
         if let Some(previous) = &mut self.previous {
             previous.page = None;
         }
@@ -413,6 +461,7 @@ impl Rooms {
         self.binding = None;
         self.retry_peer = None;
         self.previous = None;
+        self.chat_review = None;
         self.preset = BundledTemplate::Classic;
         self.stage = Stage::Home;
         self.unread = false;
@@ -460,6 +509,14 @@ impl Rooms {
         window: &mut Window,
         cx: &mut Context<Iarsee>,
     ) -> Result<(), String> {
+        if let Some(review) = &mut self.chat_review {
+            if action == Action::Cancel {
+                self.chat_review = None;
+            } else {
+                review.navigate(action);
+            }
+            return Ok(());
+        }
         if let Some(previous) = &mut self.previous
             && previous.page.is_some()
         {
@@ -518,6 +575,9 @@ impl Rooms {
             });
         }
         match (action, &self.stage) {
+            (Action::ReviewChat, _) if self.can_review_chat() => {
+                self.chat_review = ChatReview::open(&self.lines, &mut self.unread);
+            }
             (
                 Action::PreviousChat,
                 Stage::Chat(_)
@@ -526,7 +586,7 @@ impl Rooms {
                 },
             ) if self.apps.tab.is_none() => {
                 if let Some(previous) = &mut self.previous {
-                    previous.page = Some(0);
+                    previous.page = Some(review_start(&previous.lines, &mut previous.unread));
                 }
             }
             (Action::HostAgain | Action::JoinAgain, Stage::Disconnected { peer, .. })
@@ -742,9 +802,9 @@ impl Iarsee {
         if self.room_visible() {
             return None;
         }
-        self.rooms
-            .stage
-            .shell_status(self.rooms.sharing, self.rooms.unread)
+        let unread =
+            self.rooms.unread || self.rooms.previous.as_ref().is_some_and(|chat| chat.unread);
+        self.rooms.stage.shell_status(self.rooms.sharing, unread)
     }
 
     pub(super) fn room_action(
@@ -775,6 +835,7 @@ impl Iarsee {
                     | Action::DeleteCopy
                     | Action::Cancel
                     | Action::ReviewUnconfirmed
+                    | Action::ReviewChat
                     | Action::PreviousChat
             )
             || self.rooms.status.is_some()
@@ -842,7 +903,8 @@ impl Iarsee {
                     let retried = rooms.retry_peer.take().is_some();
                     if retried {
                         let draft = rooms.message.read(cx).value();
-                        rooms.previous = PreviousChat::capture(&mut rooms.lines, &draft);
+                        rooms.previous =
+                            PreviousChat::capture(&mut rooms.lines, &draft, rooms.unread);
                         rooms.clear_composer(window, cx);
                     }
                     rooms.binding = rooms.service.session_binding().map(copies::binding);
@@ -919,18 +981,6 @@ impl Iarsee {
             }
             changed = true;
         }
-        // A local navigation hint only. Keep it across a hidden disconnect;
-        // showing an app, the previous chat or the outbox does not clear it.
-        if rooms.unread
-            && rooms.stage.shows_transcript(
-                visible,
-                rooms.apps.tab,
-                rooms.previous_view().is_some() || rooms.outbox.is_some(),
-            )
-        {
-            rooms.unread = false;
-            changed = true;
-        }
         if visible && initial_stage != std::mem::discriminant(&rooms.stage) {
             self.dialog_scroll = ScrollHandle::default();
         }
@@ -943,15 +993,16 @@ impl Iarsee {
 #[cfg(test)]
 mod tests {
     use super::{
-        BundledTemplate, Delivery, EndReason, LineSource, PRESETS, Panel, PreviousChat, RoomLine,
-        Sharing, Snapshot, Source, Stage, Tool, WorkspacePanel, first_tool,
+        Action, BundledTemplate, CHAT_PAGE, ChatReview, Delivery, EndReason, LineSource, PRESETS,
+        Panel, PreviousChat, RoomLine, Sharing, Snapshot, Source, Stage, Tool, WorkspacePanel,
+        first_tool, review_start,
     };
 
     #[test]
     fn reconnect_separates_old_receipts_and_unsent_text_from_new_messages() {
         let mut lines = std::collections::VecDeque::new();
-        assert!(PreviousChat::capture(&mut lines, "").is_none());
-        let only_draft = PreviousChat::capture(&mut lines, "unsent").unwrap();
+        assert!(PreviousChat::capture(&mut lines, "", false).is_none());
+        let only_draft = PreviousChat::capture(&mut lines, "unsent", false).unwrap();
         assert!(only_draft.lines.is_empty() && only_draft.draft.as_str() == "unsent");
         let local = |delivery| RoomLine {
             source: LineSource::Local { id: 1, delivery },
@@ -962,8 +1013,11 @@ mod tests {
             source: LineSource::Peer,
             text: "old reply".into(),
         });
-        let old = PreviousChat::capture(&mut lines, " draft ").unwrap();
+        let mut old = PreviousChat::capture(&mut lines, " draft ", true).unwrap();
         assert!(lines.is_empty() && old.page.is_none());
+        assert!(old.unread);
+        assert_eq!(review_start(&old.lines, &mut old.unread), 0);
+        assert!(!old.unread);
         lines.push_back(local(Delivery::Delivered));
         assert!(old.lines[0].source == Source::LocalUnconfirmed);
         assert!(old.lines[1].source == Source::Peer);
@@ -1044,20 +1098,53 @@ mod tests {
     }
 
     #[test]
-    fn only_the_visible_current_transcript_clears_unread() {
-        let chat = Stage::Chat("private name".into());
-        assert!(!chat.shows_transcript(false, None, false));
-        assert!(!chat.shows_transcript(true, Some(Panel::Board), false));
-        assert!(!chat.shows_transcript(true, None, true));
-        assert!(chat.shows_transcript(true, None, false));
+    fn explicit_review_finds_the_peer_and_preserves_later_unread_text() {
+        let mut lines = std::collections::VecDeque::new();
+        let mut unread = true;
+        assert!(ChatReview::open(&lines, &mut unread).is_none());
+        assert!(unread);
+        lines.push_back(RoomLine {
+            source: LineSource::Peer,
+            text: "reply".into(),
+        });
+        for id in 0..CHAT_PAGE {
+            lines.push_back(RoomLine {
+                source: LineSource::Local {
+                    id: id as u64,
+                    delivery: Delivery::Sent,
+                },
+                text: id.to_string(),
+            });
+        }
+        let mut review = ChatReview::open(&lines, &mut unread).unwrap();
+        assert!(!unread);
+        assert_eq!(review.page, 1);
+        assert_eq!(ChatReview::open(&lines, &mut unread).unwrap().page, 0);
+        lines.pop_front();
+        lines.push_back(RoomLine {
+            source: LineSource::Peer,
+            text: "new".into(),
+        });
+        unread = true;
+        review.navigate(Action::ChatPage(0));
+        review.navigate(Action::ChatPage(2));
+        review.navigate(Action::Send);
+        assert_eq!(review.page, 0);
+        assert_eq!(review.lines[0].text.as_str(), "reply");
+        assert!(unread);
+        let updated = ChatReview::open(&lines, &mut unread).unwrap();
+        assert_eq!(updated.lines.last().unwrap().text.as_str(), "new");
+        assert!(!unread);
+    }
+
+    #[test]
+    fn disconnected_hint_survives_unconfirmed_message_review() {
         for reviewing in [true, false] {
             let ended = Stage::Disconnected {
                 peer: "private name".into(),
                 reason: EndReason::Interrupted,
                 reviewing,
             };
-            assert!(!ended.shows_transcript(false, None, false));
-            assert_eq!(ended.shows_transcript(true, None, false), !reviewing);
             assert_eq!(
                 ended.shell_status(Sharing::Off, true),
                 Some("Unread · Disconnected")
