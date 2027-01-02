@@ -1091,11 +1091,20 @@ impl Iarsee {
             .identity
             .poll(&mut rooms.service, &mut rooms.status, current);
         if stored && device_before.is_some_and(|old| old != rooms.service.device_pin()) {
+            rooms.groups.close();
+            rooms.groups.host = None;
+            rooms.mailbox.close();
+            rooms.mailbox = Default::default();
             rooms.apps.placements = companion::Placements::default();
             rooms.preferred_view = None;
             rooms.layout_review = None;
         }
         let mut changed = rooms.poll_layout(visible) || stored;
+        if rooms.groups.poll() {
+            rooms.keyboard = None;
+            self.dialog_scroll = ScrollHandle::default();
+            changed = true;
+        }
         let outbox_changed = rooms.poll_outbox(visible, window, cx);
         if outbox_changed {
             let keep_cancel = visible

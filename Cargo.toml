@@ -7,6 +7,10 @@ edition = "2024"
 publish = false
 
 [dependencies]
+iarsee-direct = { path = "crates/direct" }
+irc-mailbox = { path = "experiments/mailbox" }
+irc-mls-feasibility = { path = "experiments/mls" }
+openmls = "=0.10.0"
 iarsee-native = { path = "crates/native" }
 iarsee-delivery = { path = "crates/delivery" }
 iarsee-room-core = { path = "crates/room-core" }
