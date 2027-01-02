@@ -1,8 +1,9 @@
-"""Exercise SDK staging with synthetic products only, without invoking Cargo."""
+"""Exercise SDK staging and the customized starter without invoking Cargo."""
 
 from pathlib import Path
 import runpy
 import stat
+import subprocess
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -11,7 +12,8 @@ from zipfile import ZipFile, ZipInfo
 
 
 SCRIPT = Path(__file__).resolve().with_name("check_packaged_sdk.py")
-stage = runpy.run_path(str(SCRIPT))["stage"]
+checker = runpy.run_path(str(SCRIPT))
+stage = checker["stage"]
 
 # Independent of the checker's allowlist so dropping a shipped file fails the test.
 INVENTORY = {
@@ -29,7 +31,8 @@ INVENTORY = {
 
 class PackagedSdkTests(unittest.TestCase):
     def setUp(self):
-        self.enterContext(patch("subprocess.run", side_effect=AssertionError("unexpected subprocess")))
+        self.run_process = self.enterContext(
+            patch("subprocess.run", side_effect=AssertionError("unexpected subprocess")))
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory(dir=SCRIPT.parents[1])))
         self.destination = self.root / "cold" / "sdk"
         self.files = {name: f"fixture: {name}\n".encode() for name in INVENTORY}
@@ -62,6 +65,91 @@ class PackagedSdkTests(unittest.TestCase):
 
     def test_zip_stages_only_the_sdk(self):
         self.assert_cold_copy(self.archive())
+
+    def prepare_starter(self):
+        self.files["examples/shared_poll.rs"] = b"use iarsee_sdk::shared::poll::{Choice, Poll};\n"
+        self.files["src/shared/poll.rs"] = (
+            b"use super::{Error, Participant, SharedApp};\n"
+            b'const PACKAGE: &str = "meeting-poll-v1";\n'
+        )
+        stage(self.archive(), self.destination)
+        self.starter = self.destination.parent / "meeting-demo"
+        self.target = self.root / "build outputs"
+        self.test_output = "Fresh withdrawal accepted at revision 5: morning 1, afternoon 1\n"
+        self.run_output = (
+            "Alice, Bob and Charlie converged: morning 1, afternoon 2\n"
+            "Charlie's old withdrawal was rejected during revocation and after regrant\n"
+        ) + self.test_output
+        self.run_process.side_effect = self.fake_cargo
+        self.enterContext(patch("builtins.print"))
+
+    def fake_cargo(self, command, *, cwd, env, **kwargs):
+        self.assertEqual(command[0], "cargo")
+        self.assertIn("--offline", command)
+        self.assertEqual(env["CARGO_NET_OFFLINE"], "true")
+        self.assertEqual(env["RUSTUP_AUTO_INSTALL"], "0")
+        verb = command[1]
+        output = None
+        if verb == "new":
+            self.assertEqual(cwd, self.starter.parent)
+            self.assertEqual(command[-3:], ["--vcs", "none", self.starter.name])
+            (self.starter / "src").mkdir(parents=True)
+            (self.starter / "Cargo.toml").write_text("[dependencies]\n", encoding="utf-8")
+        elif verb == "generate-lockfile":
+            self.assertEqual(cwd, self.starter)
+            with (cwd / "Cargo.lock").open("x", encoding="utf-8") as lock:
+                lock.write("starter lock")
+        else:
+            self.assertIn(verb, ("test", "run"))
+            self.assertIn("--locked", command)
+            self.assertIn("-j1", command)
+            self.assertEqual(command[command.index("--manifest-path") + 1], str(cwd / "Cargo.toml"))
+            if cwd == self.starter:
+                self.assertEqual(env["CARGO_TARGET_DIR"], str(self.target / "starter"))
+                self.assertEqual((cwd / "Cargo.lock").read_bytes(), b"starter lock")
+                if verb == "test":
+                    self.assertIn("replay_and_regrant", command)
+                    self.assertIn("--nocapture", command)
+                    output = self.test_output
+                else:
+                    output = self.run_output
+            else:
+                self.assertEqual(cwd, self.destination)
+                self.assertEqual(env["CARGO_TARGET_DIR"], str(self.target))
+        return subprocess.CompletedProcess(command, 0, stdout=output)
+
+    def test_starter_uses_local_model_and_leaves_sdk_intact(self):
+        self.prepare_starter()
+        checker["check"](self.destination, self.target)
+        self.assertEqual([call.args[0][1] for call in self.run_process.call_args_list],
+                         ["test", "run", "run", "new", "generate-lockfile", "test", "run"])
+        self.assertIn(b'iarsee-sdk = { path = "../sdk" }', (self.starter / "Cargo.toml").read_bytes())
+        self.assertEqual((self.starter / "src/main.rs").read_text(encoding="utf-8"),
+                         "mod poll;\nuse poll::{Choice, Poll};\n")
+        self.assertEqual((self.starter / "src/poll.rs").read_text(encoding="utf-8"),
+                         "use iarsee_sdk::shared::{Error, Participant, SharedApp};\n"
+                         'const PACKAGE: &str = "my-meeting-demo/1";\n')
+        self.assertEqual({path.relative_to(self.destination).as_posix(): path.read_bytes()
+                          for path in self.destination.rglob("*") if path.is_file()}, self.files)
+
+    def test_starter_rejects_ambiguous_model_edit(self):
+        self.prepare_starter()
+        with (self.destination / "src/shared/poll.rs").open("a", encoding="utf-8") as model:
+            model.write('const OTHER: &str = "meeting-poll-v1";\n')
+        with self.assertRaisesRegex(ValueError, "Expected exactly one"):
+            checker["check"](self.destination, self.target)
+
+    def test_starter_rejects_zero_matching_tests(self):
+        self.prepare_starter()
+        self.test_output = "test result: ok. 0 passed; 0 failed\n"
+        with self.assertRaisesRegex(ValueError, "replay_and_regrant"):
+            checker["check"](self.destination, self.target)
+
+    def test_starter_rejects_incorrect_final_tally(self):
+        self.prepare_starter()
+        self.run_output = self.run_output.replace("revision 5: morning 1", "revision 5: morning 0")
+        with self.assertRaisesRegex(ValueError, "Unexpected customized starter output"):
+            checker["check"](self.destination, self.target)
 
     def test_directory_excludes_local_cargo_outputs(self):
         sdk = self.directory()

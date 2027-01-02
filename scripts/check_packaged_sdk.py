@@ -121,16 +121,73 @@ def stage(product, destination):
         raise ValueError("Expected a Windows ZIP or an extracted SDK directory")
 
 
+def cargo(cwd, env, verb, *args, capture=False):
+    command = ["cargo", verb, "--offline", *args]
+    print(shlex.join(command), flush=True)
+    result = subprocess.run(command, cwd=cwd, env=env, stdout=subprocess.PIPE if capture else None,
+                            encoding="utf-8", errors="replace")
+    if capture:
+        print(result.stdout, end="", flush=True)
+    result.check_returncode()
+    return result.stdout
+
+
+def customize(source, replacements):
+    text = source.read_text(encoding="utf-8")
+    for old, new in replacements.items():
+        if text.count(old) != 1:
+            raise ValueError(f"Expected exactly one {old!r} in {source} for the SDK starter")
+        text = text.replace(old, new)
+    return text
+
+
+def check_starter(sdk, env):
+    # Follow README's "Start an app" using only the cold copy of the product.
+    starter = sdk.parent / "meeting-demo"
+    cargo(sdk.parent, env, "new", "--vcs", "none", starter.name)
+    manifest = starter / "Cargo.toml"
+    with manifest.open("a", encoding="utf-8") as output:
+        output.write('\niarsee-sdk = { path = "../sdk" }\n')
+    main = customize(sdk / "examples/shared_poll.rs", {
+        "use iarsee_sdk::shared::poll::{Choice, Poll};": "mod poll;\nuse poll::{Choice, Poll};",
+    })
+    model = customize(sdk / "src/shared/poll.rs", {
+        "use super::{Error, Participant, SharedApp};":
+            "use iarsee_sdk::shared::{Error, Participant, SharedApp};",
+        '"meeting-poll-v1"': '"my-meeting-demo/1"',
+    })
+    (starter / "src/main.rs").write_text(main, encoding="utf-8")
+    (starter / "src/poll.rs").write_text(model, encoding="utf-8")
+
+    # A path dependency's lockfile does not lock the consuming application.
+    cargo(starter, env, "generate-lockfile")
+    if not (starter / "Cargo.lock").is_file():
+        raise ValueError("Missing starter Cargo.lock")
+    options = ["--locked", "-j1", "--manifest-path", str(manifest)]
+    # An exact filter matching zero tests also exits successfully. Require the
+    # output printed after the model's last assertion inside the test itself.
+    final = "Fresh withdrawal accepted at revision 5: morning 1, afternoon 1"
+    tested = cargo(starter, env, "test", *options, "--", "--exact", "replay_and_regrant",
+                   "--nocapture", capture=True)
+    if final not in tested.splitlines():
+        raise ValueError("Starter replay_and_regrant did not reach the final tally")
+    lines = cargo(starter, env, "run", *options, capture=True).splitlines()
+    if lines[-3:] != [
+        "Alice, Bob and Charlie converged: morning 1, afternoon 2",
+        "Charlie's old withdrawal was rejected during revocation and after regrant",
+        final,
+    ]:
+        raise ValueError("Unexpected customized starter output")
+
+
 def check(sdk, target):
-    env = dict(os.environ, CARGO_NET_OFFLINE="true", CARGO_TARGET_DIR=str(target))
-    options = ["--offline", "--locked", "-j1", "--manifest-path", str(sdk / "Cargo.toml")]
-    for command in (
-        ["cargo", "test", *options, "--all-targets"],
-        ["cargo", "run", *options, "--example", "shared_poll"],
-        ["cargo", "run", *options, "--example", "shared_sequencer"],
-    ):
-        print(shlex.join(command), flush=True)
-        subprocess.run(command, cwd=sdk, env=env, check=True)
+    env = dict(os.environ, CARGO_NET_OFFLINE="true", CARGO_TARGET_DIR=str(target),
+               RUSTUP_AUTO_INSTALL="0")
+    options = ["--locked", "-j1", "--manifest-path", str(sdk / "Cargo.toml")]
+    cargo(sdk, env, "test", *options, "--all-targets")
+    for example in ("shared_poll", "shared_sequencer"):
+        cargo(sdk, env, "run", *options, "--example", example)
+    check_starter(sdk, dict(env, CARGO_TARGET_DIR=str(target / "starter")))
 
 
 def main():
