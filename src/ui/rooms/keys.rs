@@ -212,6 +212,9 @@ impl Rooms {
                     }
                 }
                 order.push(Button(Leave));
+                if let Some(action) = self.apps.companion_action() {
+                    order.push(Button(action));
+                }
                 order
             }
             Stage::Disconnected {
@@ -294,8 +297,10 @@ impl Iarsee {
                     Some(-self.dialog_scroll.max_offset().y)
                 }
                 CopyCard => Some(px(0.)),
-                SaveDraft | SaveChat | SaveIdentity | RestoreIdentity | Recover(_) | RevealCopy
-                | DeleteCopy | ConfirmDeleteCopy => Some(-self.dialog_scroll.max_offset().y),
+                Companion(..) | SaveDraft | SaveChat | SaveIdentity | RestoreIdentity
+                | Recover(_) | RevealCopy | DeleteCopy | ConfirmDeleteCopy => {
+                    Some(-self.dialog_scroll.max_offset().y)
+                }
                 Create | Join | ChatPage(_) | ReviewUnconfirmed | PreviousChat | HostAgain
                 | JoinAgain | Tab(_) => Some(px(0.)),
                 _ => None,

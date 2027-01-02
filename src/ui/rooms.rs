@@ -12,6 +12,7 @@ use std::{collections::VecDeque, net::Ipv4Addr};
 use zeroize::Zeroizing;
 
 mod apps;
+mod companion;
 mod identity;
 mod keys;
 mod outbox;
@@ -70,6 +71,7 @@ pub(super) enum Action {
     Send,
     Tab(Option<Panel>),
     Allow(Panel, bool),
+    Companion(Panel, [u8; 16]),
     SelectColor(u8),
     Paint(u8, u8),
     AddItem,
@@ -375,6 +377,7 @@ impl Rooms {
     }
 
     pub(super) fn hide(&mut self, window: &mut Window, cx: &mut Context<Iarsee>) {
+        self.apps.close_companions();
         let closing_outbox = self.outbox.is_some();
         self.close_outbox(window, cx);
         self.identity.discard_result();
@@ -681,6 +684,7 @@ impl Rooms {
             (
                 Action::Tab(_)
                 | Action::Allow(..)
+                | Action::Companion(..)
                 | Action::SelectColor(_)
                 | Action::Paint(..)
                 | Action::AddItem
@@ -771,6 +775,9 @@ impl Iarsee {
     pub(super) fn poll_rooms(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let visible = self.room_visible();
         let rooms = &mut self.rooms;
+        if !visible {
+            rooms.apps.close_companions();
+        }
         let initial_stage = std::mem::discriminant(&rooms.stage);
         let current = visible
             && (matches!(rooms.stage, Stage::Home)
@@ -850,10 +857,12 @@ impl Iarsee {
                 (Event::Apps(snapshot), Stage::Chat(_)) => {
                     rooms.sharing = Sharing::from_snapshot(&snapshot);
                     rooms.apps.apply(*snapshot, window, cx);
-                    let draft = keys::Target::Input(keys::Field::Item);
                     if visible
-                        && rooms.keyboard == Some(draft)
-                        && !rooms.focus_order().contains(&draft)
+                        && let Some(
+                            target @ (keys::Target::Input(keys::Field::Item)
+                            | keys::Target::Button(Action::Companion(..))),
+                        ) = rooms.keyboard
+                        && !rooms.focus_order().contains(&target)
                     {
                         rooms.keyboard = None;
                         window.focus(&self.panel_focus, cx);

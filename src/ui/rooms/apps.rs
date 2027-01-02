@@ -2,7 +2,7 @@ use super::keys::{Field, Target};
 use super::*;
 use crate::native::Snapshot;
 
-const COLORS: [u32; 16] = [
+pub(super) const COLORS: [u32; 16] = [
     0xf4f1e8, 0x242530, 0x686a78, 0xb8bdc8, 0x883c5c, 0xdf5252, 0xee8a42, 0xf2cc59, 0x2e694e,
     0x57aa58, 0x86c89b, 0x26627a, 0x4b97d5, 0x564ca2, 0xab69c3, 0xe99fbb,
 ];
@@ -34,13 +34,18 @@ impl Consent {
     fn can_revoke(self) -> bool {
         matches!(self, Self::Allowing | Self::Allowed)
     }
+
+    fn permits_view(self, allowed: bool, has_contents: bool) -> bool {
+        self == Self::Allowed && allowed && has_contents
+    }
 }
 
 pub(super) struct Apps {
     pub(super) tab: Option<Panel>,
     board_consent: Consent,
     list_consent: Consent,
-    contents: Snapshot,
+    pub(super) contents: Snapshot,
+    companions: [Option<Entity<()>>; 2],
     color: u8,
     swatch: u8,
     pixel: (u8, u8),
@@ -49,6 +54,27 @@ pub(super) struct Apps {
 }
 
 impl Apps {
+    pub(super) fn active_instance(&self, panel: Panel) -> Option<[u8; 16]> {
+        let ready = match panel {
+            Panel::Board => self
+                .board_consent
+                .permits_view(self.contents.board_allowed, self.contents.board.is_some()),
+            Panel::List => self
+                .list_consent
+                .permits_view(self.contents.list_allowed, self.contents.list.is_some()),
+        };
+        self.contents.instance_id(panel).filter(|_| ready)
+    }
+
+    pub(super) fn companion_action(&self) -> Option<Action> {
+        let panel = self.tab?;
+        Some(Action::Companion(panel, self.active_instance(panel)?))
+    }
+
+    pub(super) fn close_companions(&mut self) {
+        self.companions = [None, None];
+    }
+
     pub(super) fn label_field(&self) -> &Entity<InputState> {
         &self.label
     }
@@ -109,6 +135,7 @@ impl Apps {
             board_consent: Consent::Off,
             list_consent: Consent::Off,
             contents: Snapshot::default(),
+            companions: [None, None],
             color: 1,
             swatch: 1,
             pixel: (0, 0),
@@ -118,6 +145,7 @@ impl Apps {
     }
 
     pub(super) fn reset(&mut self, window: &mut Window, cx: &mut Context<Iarsee>) {
+        self.close_companions();
         self.tab = None;
         self.board_consent = Consent::Off;
         self.list_consent = Consent::Off;
@@ -152,10 +180,15 @@ impl Apps {
         if self.list_consent != Consent::Allowed {
             snapshot.list = None;
         }
-        if self.contents.board.is_some() && snapshot.board.is_none() {
+        let replaced = |panel| self.contents.instance_id(panel) != snapshot.instance_id(panel);
+        let board_changed = replaced(Panel::Board);
+        let list_changed = replaced(Panel::List);
+        if self.contents.board.is_some() && (snapshot.board.is_none() || board_changed) {
+            self.companions[Panel::Board as usize] = None;
             self.reset_board();
         }
-        if self.contents.list.is_some() && snapshot.list.is_none() {
+        if self.contents.list.is_some() && (snapshot.list.is_none() || list_changed) {
+            self.companions[Panel::List as usize] = None;
             self.clear_label(window, cx);
         }
         self.contents = snapshot;
@@ -170,6 +203,10 @@ impl Apps {
     ) -> Result<(), String> {
         match action {
             Action::Tab(tab) => self.tab = tab,
+            Action::Companion(panel, instance) if self.companion_action() == Some(action) => {
+                self.companions[panel as usize] =
+                    Some(companion::open(panel, instance, window, cx));
+            }
             Action::Allow(panel, enable) if self.tab == Some(panel) => {
                 let consent = match panel {
                     Panel::Board => &mut self.board_consent,
@@ -183,6 +220,7 @@ impl Apps {
                         Consent::Revoking
                     };
                     if !enable {
+                        self.companions[panel as usize] = None;
                         match panel {
                             Panel::Board => {
                                 self.contents.board = None;
@@ -320,6 +358,11 @@ impl Iarsee {
                 apps.contents.list.as_ref().filter(|_| panel == Panel::List),
                 |app, list| app.child(self.room_checklist(list, cx)),
             )
+            .when_some(apps.companion_action(), |app, action| {
+                app.child(row().gap_2()
+                    .child(self.room_button("Open read-only window", action, false, cx).flex_none())
+                    .child(self.panel_note("Keep this app in view while you switch tabs. Hiding Rooms closes these windows.").flex_1().min_w_0()))
+            })
     }
 
     fn room_board(&self, board: &[u8; 256], cx: &Context<Self>) -> Div {
@@ -446,6 +489,16 @@ impl Iarsee {
 #[cfg(test)]
 mod tests {
     use super::Consent;
+
+    #[test]
+    fn companion_requires_current_consent_and_shared_contents() {
+        for consent in [Consent::Off, Consent::Allowing, Consent::Revoking] {
+            assert!(!consent.permits_view(true, true));
+        }
+        assert!(!Consent::Allowed.permits_view(false, true));
+        assert!(!Consent::Allowed.permits_view(true, false));
+        assert!(Consent::Allowed.permits_view(true, true));
+    }
 
     #[test]
     fn peer_revoke_cancels_pending_allow() {

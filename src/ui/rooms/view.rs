@@ -183,7 +183,7 @@ impl Iarsee {
             Stage::Connecting => panel.child(note("Connecting to the verified host…")),
             Stage::Chat(peer) => panel
                 .child(tag(format!("{}  /  Direct TLS  ·  {peer}",rooms.preset.name()), t.accent).truncate())
-                .child(note("Hiding keeps chat and app sharing open. Return with /rooms. Leaving clears live chat and the composer. Saved copies stay on this device."))
+                .child(note("Hiding closes read-only windows while chat and app sharing continue. Return with /rooms. Leaving clears live chat and the composer. Saved copies stay on this device."))
                 .child(self.room_tabs(cx))
                 .child(match rooms.apps.tab {
                     Some(app) => self.room_app(app, cx),
