@@ -1,9 +1,9 @@
-//! Test-only queue persistence. Neither endpoint's MLS provider enters the snapshot.
-use super::{MAX_BYTES, MAX_ITEMS, Mailbox, Pin, TTL_SECONDS, valid_size};
+//! Persistence and restart fixtures for the queue.
+use super::codec::{MAX_ENCODED, Snapshot, VERSION};
+use super::{Broker, MAX_ITEMS, Mailbox, Pin, Status, TTL_SECONDS};
 use crate::{mls::Device, tests::opaque};
 use iarsee_private_store::{Error, Store};
 use ring::rand::{SecureRandom, SystemRandom};
-use serde::{Deserialize, Serialize};
 use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
@@ -16,17 +16,6 @@ use zeroize::Zeroizing;
 
 #[path = "inbox.rs"]
 mod inbox;
-
-// JSON byte arrays need at most four characters per byte, plus fixture metadata.
-const MAX_ENCODED: usize = MAX_BYTES * 4 + 4096;
-const VERSION: u8 = 1;
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Snapshot<T = Mailbox> {
-    version: u8,
-    mailbox: T,
-}
 
 // Only aggregate data crosses the reporting boundary.
 pub(crate) struct Metrics {
@@ -41,87 +30,9 @@ impl Mailbox {
         Metrics {
             now: self.now,
             pending: self.pending.len(),
-            wire_bytes: self.pending.iter().map(|e| e.envelope.size()).sum(),
+            wire_bytes: self.wire_bytes(),
             next_expiry_in: self.pending.front().map(|e| e.expires - self.now),
         }
-    }
-
-    fn validate(&self) -> Result<(), Error> {
-        if self.sender == self.recipient || self.pending.len() > MAX_ITEMS {
-            return Err(Error::InvalidSnapshot);
-        }
-        let mut previous_id = self.retired;
-        let mut previous_time = 0;
-        for entry in &self.pending {
-            let item = &entry.envelope;
-            let queued = entry
-                .expires
-                .checked_sub(TTL_SECONDS)
-                .ok_or(Error::InvalidSnapshot)?;
-            if queued < previous_time
-                || queued > self.now
-                || entry.expires <= self.now
-                || item.id <= previous_id
-                || !valid_size(item)
-            {
-                return Err(Error::InvalidSnapshot);
-            }
-            previous_time = queued;
-            previous_id = item.id;
-        }
-        if self.metrics().wire_bytes > MAX_BYTES || previous_id != self.highest {
-            return Err(Error::InvalidSnapshot);
-        }
-        Ok(())
-    }
-
-    // Serialize by reference so a fixture can independently predict the
-    // exact checkpoint a child should commit, using the same format.
-    pub(crate) fn encode_checkpoint(&self) -> Result<Zeroizing<Vec<u8>>, Error> {
-        self.validate()?;
-        let snapshot = Snapshot {
-            version: VERSION,
-            mailbox: self,
-        };
-        let bytes =
-            Zeroizing::new(serde_json::to_vec(&snapshot).map_err(|_| Error::InvalidSnapshot)?);
-        if bytes.len() > MAX_ENCODED {
-            return Err(Error::SnapshotTooLarge);
-        }
-        Ok(bytes)
-    }
-
-    pub(crate) fn commit_checkpoint(
-        &self,
-        store: &mut Store,
-        revision: u64,
-    ) -> Result<(u64, Zeroizing<Vec<u8>>), Error> {
-        let bytes = self.encode_checkpoint()?;
-        Ok((store.commit(revision, &bytes)?, bytes))
-    }
-
-    pub(crate) fn read_checkpoint(
-        store: &Store,
-        sender: &Pin,
-        recipient: &Pin,
-        expected: Option<(u64, &[u8])>,
-    ) -> Result<(u64, Self), Error> {
-        let (revision, bytes) = store.read()?.ok_or(Error::InvalidSnapshot)?;
-        let bytes = Zeroizing::new(bytes);
-        if bytes.len() > MAX_ENCODED {
-            return Err(Error::SnapshotTooLarge);
-        }
-        if expected.is_some_and(|(rev, reference)| rev != revision || reference != bytes.as_slice())
-        {
-            return Err(Error::InvalidSnapshot);
-        }
-        let Snapshot { version, mailbox }: Snapshot =
-            serde_json::from_slice(&bytes).map_err(|_| Error::InvalidSnapshot)?;
-        if version != VERSION || sender != &mailbox.sender || recipient != &mailbox.recipient {
-            return Err(Error::InvalidSnapshot);
-        }
-        mailbox.validate()?;
-        Ok((revision, mailbox))
     }
 }
 
@@ -526,4 +437,145 @@ fn authenticated_but_inconsistent_snapshots_are_rejected_before_delivery() {
     assert!(matches!(reopen(), Err(Error::InvalidSnapshot)));
     store.commit(revision, &vec![0; MAX_ENCODED + 1]).unwrap();
     assert!(matches!(reopen(), Err(Error::SnapshotTooLarge)));
+}
+
+#[test]
+fn broker_requires_committed_direction_and_monotonic_time() {
+    let (_dir, path) = database();
+    let key = secret();
+    let a = Device::new("alice");
+    let b = Device::new("bob");
+    let existing = || Store::open_existing(&path, *key).unwrap();
+    assert!(Store::open_existing(&path, *key).is_err());
+    assert!(!path.exists());
+    let empty = Store::open(&path, *key).unwrap();
+    assert!(Broker::open(empty, a.pin(), b.pin(), 0).is_err());
+    assert!(Broker::create(existing(), a.pin(), a.pin(), 0).is_err());
+    let mut broker = Broker::create(existing(), a.pin(), b.pin(), 10).unwrap();
+    assert!(Broker::create(existing(), a.pin(), b.pin(), 11).is_err());
+    assert!(Broker::open(existing(), b.pin(), a.pin(), 11).is_err());
+    assert!(Broker::open(existing(), Device::new("alice").pin(), b.pin(), 11).is_err());
+    assert!(matches!(
+        Broker::open(existing(), a.pin(), b.pin(), 9),
+        Err("clock moved backward")
+    ));
+    let item = opaque(7, 8);
+    assert_eq!(broker.health(9), Err("clock moved backward"));
+    assert!(broker.put(a.caller(), 9, &item).is_err());
+    assert!(broker.peek(b.caller(), 9).is_err());
+    assert!(broker.ack(b.caller(), 9, 7).is_err());
+    assert!(broker.put(b.caller(), 11, &item).is_err());
+    assert!(broker.put(a.caller(), u64::MAX, &item).is_err());
+    assert_eq!(broker.put(a.caller(), 10, &item), Ok(Status::Stored));
+    assert!(broker.peek(a.caller(), 11).is_err());
+    assert!(broker.ack(a.caller(), 11, 7).is_err());
+    assert!(broker.ack(b.caller(), 11, 8).is_err());
+    assert!(broker.put(a.caller(), 11, &opaque(7, 9)).is_err());
+    let (revision, queue) =
+        Mailbox::read_checkpoint(&existing(), &a.pin(), &b.pin(), None).unwrap();
+    assert_eq!((revision, queue.now), (2, 10));
+    assert!(queue.peek(b.caller()).unwrap() == Some(&item));
+}
+
+#[test]
+fn broker_commits_retries_peeks_health_and_downtime_expiry() {
+    let (_dir, path) = database();
+    let key = secret();
+    let a = Device::new("alice");
+    let b = Device::new("bob");
+    let existing = || Store::open_existing(&path, *key).unwrap();
+    let check = |revision, now, retired, pending| {
+        let (rev, queue) = Mailbox::read_checkpoint(&existing(), &a.pin(), &b.pin(), None).unwrap();
+        assert_eq!(
+            (rev, queue.now, queue.retired, queue.pending.len()),
+            (revision, now, retired, pending)
+        );
+    };
+    // Start with the existing v1 writer, then inspect each result independently.
+    let mut queue = Mailbox::new(a.pin(), b.pin());
+    queue.put(a.caller(), &opaque(1, 8)).unwrap();
+    Writer::create(&path, &key, queue)
+        .unwrap()
+        .commit()
+        .unwrap();
+    let mut broker = Broker::open(existing(), a.pin(), b.pin(), 1).unwrap();
+    check(2, 1, 0, 1);
+    assert_eq!(
+        broker.put(a.caller(), 2, &opaque(1, 8)),
+        Ok(Status::AlreadyPending)
+    );
+    check(3, 2, 0, 1);
+    let second = opaque(2, 9);
+    broker.put(a.caller(), 3, &second).unwrap();
+    broker.put(a.caller(), 4, &opaque(3, 10)).unwrap();
+    assert_eq!(broker.health(4), Ok((3, 27)));
+    check(6, 4, 0, 3);
+    assert!(broker.peek(b.caller(), TTL_SECONDS).unwrap() == Some(second));
+    check(7, TTL_SECONDS, 1, 2);
+    assert_eq!(broker.health(TTL_SECONDS + 3), Ok((1, 10)));
+    check(8, TTL_SECONDS + 3, 2, 1);
+    drop(broker);
+    let now = TTL_SECONDS + 4;
+    let mut reopened = Broker::open(existing(), a.pin(), b.pin(), now).unwrap();
+    check(9, now, 3, 0);
+    assert!(reopened.peek(b.caller(), now).unwrap().is_none());
+    check(10, now, 3, 0);
+    assert!(reopened.put(a.caller(), now, &opaque(3, 10)).is_err());
+}
+
+#[test]
+fn broker_withholds_stale_result_and_rereads_after_revision_conflict() {
+    let (_dir, path) = database();
+    let key = secret();
+    let a = Device::new("alice");
+    let b = Device::new("bob");
+    let store = Store::open(&path, *key).unwrap();
+    let mut broker = Broker::create(store, a.pin(), b.pin(), 0).unwrap();
+    broker.put(a.caller(), 0, &opaque(1, 8)).unwrap();
+    broker.put(a.caller(), 0, &opaque(2, 9)).unwrap();
+    let existing = || Store::open_existing(&path, *key).unwrap();
+    let mut other = Broker::open(existing(), a.pin(), b.pin(), 1).unwrap();
+    // Deterministically interleave the winning ACK between read and commit.
+    let stale = broker.transact(2, |queue| {
+        let id = queue.peek(b.caller())?.unwrap().id;
+        other.ack(b.caller(), 3, id).unwrap();
+        Ok(id)
+    });
+    assert_eq!(stale, Err("mailbox revision conflict"));
+    assert_eq!(broker.health(2), Err("clock moved backward"));
+    assert_eq!(broker.peek(b.caller(), 3).unwrap().unwrap().id, 2);
+    assert!(broker.ack(b.caller(), 3, 1).is_err());
+    broker.ack(b.caller(), 4, 2).unwrap();
+    drop((broker, other));
+    let mut reopened = Broker::open(existing(), a.pin(), b.pin(), 4).unwrap();
+    assert_eq!(reopened.health(4), Ok((0, 0)));
+    assert!(reopened.put(a.caller(), 4, &opaque(2, 9)).is_err());
+}
+
+#[test]
+fn broker_withholds_ack_and_requires_reopen_on_checkpoint_failure() {
+    let (_dir, path) = database();
+    let key = secret();
+    let a = Device::new("alice");
+    let b = Device::new("bob");
+    let store = Store::open(&path, *key).unwrap();
+    let mut broker = Broker::create(store, a.pin(), b.pin(), 0).unwrap();
+    broker.put(a.caller(), 0, &opaque(1, 8)).unwrap();
+    let failed = broker.transact(1, |queue| {
+        queue.ack(b.caller(), 1)?;
+        // Force the shared checkpoint writer to reject the staged queue.
+        queue.highest = 0;
+        Ok(())
+    });
+    assert!(failed.is_err());
+    assert_eq!(broker.health(1), Err("mailbox requires reopen"));
+    let existing = || Store::open_existing(&path, *key).unwrap();
+    let mut recovered = Broker::open(existing(), a.pin(), b.pin(), 1).unwrap();
+    assert_eq!(recovered.peek(b.caller(), 1).unwrap().unwrap().id, 1);
+    // Even an already open broker must validate the next authenticated read.
+    let mut store = existing();
+    let (revision, _) = Mailbox::read_checkpoint(&store, &a.pin(), &b.pin(), None).unwrap();
+    store.commit(revision, b"{}").unwrap();
+    assert!(recovered.peek(b.caller(), 1).is_err());
+    assert!(Broker::open(existing(), a.pin(), b.pin(), 1).is_err());
 }
