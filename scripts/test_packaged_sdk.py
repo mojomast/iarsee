@@ -23,7 +23,7 @@ INVENTORY = {
     "src/host.rs", "src/host/tests.rs",
     "src/lifecycle.rs", "src/transfer.rs", "examples/shared_boards.rs",
     "examples/shared_decisions.rs", "examples/lifecycle_review.rs",
-    "examples/permission_journey.rs",
+    "examples/permission_journey.rs", "examples/shared_notes.rs",
     "examples/poll.rs", "examples/spark.rs", "examples/shared_poll.rs",
     "examples/shared_sequencer.rs", "examples/shared_dashboard.rs",
     "tests/shared.rs", "tests/checkpoints.rs",
@@ -128,7 +128,7 @@ class PackagedSdkTests(unittest.TestCase):
         checker["check"](self.destination, self.target)
         commands = [call.args[0] for call in self.run_process.call_args_list]
         self.assertEqual([cmd[1] for cmd in commands],
-                         ["test", *["run"] * 7, "new", "generate-lockfile", "test", "run"])
+                         ["test", *["run"] * 8, "new", "generate-lockfile", "test", "run"])
         self.assertIn("--all-targets", commands[0])
         self.assertEqual([cmd[-2:] for cmd in commands[1:-4]], [
             ["--example", "shared_poll"],
@@ -138,6 +138,7 @@ class PackagedSdkTests(unittest.TestCase):
             ["--example", "shared_decisions"],
             ["--example", "lifecycle_review"],
             ["--example", "permission_journey"],
+            ["--example", "shared_notes"],
         ])
         self.assertIn(b'iarsee-sdk = { path = "../sdk" }', (self.starter / "Cargo.toml").read_bytes())
         self.assertEqual((self.starter / "src/main.rs").read_text(encoding="utf-8"),
