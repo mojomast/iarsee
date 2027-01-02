@@ -10,6 +10,7 @@ use zeroize::Zeroizing;
 
 pub(crate) mod copies;
 pub(crate) mod outbox;
+pub(crate) mod room_layout;
 
 const SERVICE: &str = "com.mojomast.iarsee.native-rooms.v1";
 const KEY_TAG: &[u8; 32] = b"iarsee-native-rooms-store-key-v1";
