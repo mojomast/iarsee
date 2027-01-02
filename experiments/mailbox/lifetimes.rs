@@ -3,6 +3,9 @@ use super::*;
 use crate::queue::Status;
 use iarsee_private_store::Error;
 
+#[path = "service_lifetimes.rs"]
+mod service_lifetimes;
+
 const FILTER: &str =
     "queue::checkpoint::inbox::lifetimes::nonoverlapping_clients_deliver_one_prekey_message";
 const FOLDER: &str = "IARSEE_TEST_MAILBOX_LIFETIMES";
