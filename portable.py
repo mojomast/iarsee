@@ -65,7 +65,7 @@ def main():
             "Cargo.toml", "Cargo.lock", "README.md", "src/lib.rs", "src/shared.rs",
             "src/shared/poll.rs", "src/shared/pixel_board.rs", "src/shared/checklist.rs",
             "src/shared/sequencer.rs", "examples/shared_poll.rs", "examples/shared_sequencer.rs",
-            "tests/shared.rs", "tests/checkpoints.rs")),
+            "examples/shared_dashboard.rs", "tests/shared.rs", "tests/checkpoints.rs")),
         *(f"themes/{theme}.json" for theme in
           ("aurora", "ember", "graphite", "orbit", "paper", "vermont", "ritz")),
         *(f"plugins/{app}/plugin.toml" for app in

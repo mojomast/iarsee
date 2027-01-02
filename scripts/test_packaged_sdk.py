@@ -21,7 +21,8 @@ INVENTORY = {
     "src/lib.rs", "src/shared.rs", "src/shared/checklist.rs", "src/shared/pixel_board.rs",
     "src/shared/poll.rs", "src/shared/sequencer.rs",
     "examples/poll.rs", "examples/spark.rs", "examples/shared_poll.rs",
-    "examples/shared_sequencer.rs", "tests/shared.rs", "tests/checkpoints.rs",
+    "examples/shared_sequencer.rs", "examples/shared_dashboard.rs",
+    "tests/shared.rs", "tests/checkpoints.rs",
     "spark/LICENSE.md", "spark/README.md",
     "beacon/Cargo.toml", "beacon/Cargo.lock", "beacon/README.md", "beacon/LICENSE",
     "beacon/THIRD_PARTY_NOTICES.md", "beacon/DEPENDENCY_LICENSES.txt",
@@ -121,8 +122,15 @@ class PackagedSdkTests(unittest.TestCase):
     def test_starter_uses_local_model_and_leaves_sdk_intact(self):
         self.prepare_starter()
         checker["check"](self.destination, self.target)
-        self.assertEqual([call.args[0][1] for call in self.run_process.call_args_list],
-                         ["test", "run", "run", "new", "generate-lockfile", "test", "run"])
+        commands = [call.args[0] for call in self.run_process.call_args_list]
+        self.assertEqual([cmd[1] for cmd in commands],
+                         ["test", "run", "run", "run", "new", "generate-lockfile", "test", "run"])
+        self.assertIn("--all-targets", commands[0])
+        self.assertEqual([cmd[-2:] for cmd in commands[1:4]], [
+            ["--example", "shared_poll"],
+            ["--example", "shared_sequencer"],
+            ["--example", "shared_dashboard"],
+        ])
         self.assertIn(b'iarsee-sdk = { path = "../sdk" }', (self.starter / "Cargo.toml").read_bytes())
         self.assertEqual((self.starter / "src/main.rs").read_text(encoding="utf-8"),
                          "mod poll;\nuse poll::{Choice, Poll};\n")
@@ -158,11 +166,13 @@ class PackagedSdkTests(unittest.TestCase):
             (target / "stale").write_bytes(b"local build")
         self.assert_cold_copy(sdk)
 
-    def test_missing_integration_test_rejected_before_copy(self):
+    def test_missing_cargo_targets_rejected_before_copy(self):
+        del self.files["examples/shared_dashboard.rs"]
         del self.files["tests/checkpoints.rs"]
+        missing = r"Missing SDK files: examples/shared_dashboard\.rs, tests/checkpoints\.rs"
         for product in (self.archive(), self.directory()):
             with self.subTest(product=product.name):
-                with self.assertRaisesRegex(ValueError, r"Missing SDK files: tests/checkpoints\.rs"):
+                with self.assertRaisesRegex(ValueError, missing):
                     stage(product, self.destination)
                 self.assertFalse(self.destination.exists())
 
